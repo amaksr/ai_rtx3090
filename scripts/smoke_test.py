@@ -25,6 +25,16 @@ PROMPT = (
 TIMEOUT_S = 420
 
 
+def scrub_home(log_path: Path) -> None:
+    """Replace the home folder in the log with ~ so logs can be published."""
+    home = str(Path.home())
+    text = log_path.read_text(encoding="utf-8")
+    # Paths appear both as plain text and JSON-escaped (backslashes doubled).
+    for variant in (home.replace("\\", "\\\\"), home, home.replace("\\", "/")):
+        text = text.replace(variant, "~")
+    log_path.write_text(text, encoding="utf-8")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
@@ -64,6 +74,7 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             print(f"timeout after {TIMEOUT_S} s")
     seconds = round(time.time() - start)
+    scrub_home(log_path)
 
     # Judge by our own pytest run, not by what the model says it did.
     files_ok = (workdir / "add.py").exists() and (workdir / "test_add.py").exists()

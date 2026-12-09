@@ -19,9 +19,10 @@
 - Агент-харнесс для локальной модели: OpenCode 2.2.7, конфиг [opencode.json](opencode.json), запуск `opencode run --standalone --auto` из venv проекта
 - Spec Kit (`specify`) 0.12.14
 - Проверка tool calling ([scripts/smoke_test.py](scripts/smoke_test.py), 2026-12-09, задача «создай `add.py`, тест к нему, запусти pytest»):
-  - `gpt-oss:20b` — прошла, 51 с, тест зелёный
-  - `qwen3-coder:latest` — прошла, 103 с, тест зелёный
-  - `qwen2.5-coder:14b` — не прошла дважды: печатает вызовы инструментов текстом в блоке JSON вместо tool call
+  - `gpt-oss:20b` — прошла, 43 с, тест зелёный
+  - `qwen3-coder:latest` — прошла, 92 с, тест зелёный
+  - `qwen2.5-coder:14b` — не прошла ни разу из трёх попыток: печатает вызовы инструментов текстом в блоке JSON вместо tool call
+  - логи — в [runs/smoke/](runs/smoke/)
 - Оркестратор и эталон: Claude Code
 
 ## Приложение
