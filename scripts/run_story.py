@@ -55,7 +55,9 @@ STAGE_ARGS = {
                    "the template to fill in).\n{stop}",
         "plan": "{stop}",
         "tasks": "{stop}",
-        "implement": "",
+        "implement": "Write every file with the file tools; do not print code in your reply. "
+                     "Do not ask questions: the run is non-interactive. Work until every task in "
+                     "`{feature_dir}/tasks.md` is done, then report and stop.",
     },
     "ru": {
         "specify": "{story}\n\n---\nИсходные файлы: `stories/{id}.md` и `stories/CONTRACT.md`.\n"
@@ -63,7 +65,9 @@ STAGE_ARGS = {
                    "шаблон, который нужно заполнить).\n{stop}",
         "plan": "{stop}",
         "tasks": "{stop}",
-        "implement": "",
+        "implement": "Записывай каждый файл инструментами для файлов; не печатай код в ответе. "
+                     "Не задавай вопросов: прогон неинтерактивный. Работай, пока не выполнены все "
+                     "задачи в `{feature_dir}/tasks.md`, потом отчитайся и остановись.",
     },
 }
 # Appended to the specify, plan and tasks arguments: where the stage ends.
