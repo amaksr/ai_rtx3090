@@ -116,10 +116,13 @@ def git(project: Path, *args) -> str:
 
 
 def repo_status() -> set[str]:
-    """Changed and untracked files of this repo, to catch an agent writing outside its project."""
+    """Changed and untracked files of this repo, to catch an agent writing outside its project.
+
+    runs/ and local/ are left out: the runner itself writes there.
+    """
     out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=REPO,
                          capture_output=True, text=True, encoding="utf-8", check=True).stdout
-    return set(out.splitlines())
+    return {line for line in out.splitlines() if not line[3:].startswith(("runs/", "local/"))}
 
 
 def tool(name: str) -> str:
