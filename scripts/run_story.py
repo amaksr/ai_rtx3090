@@ -1,7 +1,10 @@
 """Run one attempt of one story on a local model through the Spec Kit stages.
 
-Usage (from the activated project venv, with OLLAMA_URL set):
+Usage (with OLLAMA_URL set and the image from docker/Dockerfile built):
     python scripts/run_story.py --model gpt-oss:20b --frontend vanilla --lang en --run 1 --story US-01
+
+The agent, Spec Kit, npm and the tests run in Docker containers; only the
+model's project is mounted into the agent's, at /workspace (see Sandbox).
 
 Every (model, frontend, lang, run) has its own project in the work folder
 (default ~/.cache/sdd-rtx3090). It lies outside the repo, so a relative path
@@ -108,12 +111,20 @@ def kill_tree(proc: subprocess.Popen) -> None:
 STOPPED = "stopped"
 
 
-def run_logged(cmd, cwd, log_path, timeout, env=None, stdin_text=None, stop_when=None):
+def run_logged(cmd, cwd, log_path, timeout, env=None, stdin_text=None, stop_when=None,
+               container=None):
     """Run a command with output to a file.
 
     Returns the exit code, None on timeout, or STOPPED if stop_when(), checked
     every WATCH_INTERVAL_S seconds, returned True and the process was killed.
+    A command run in a container is stopped by removing the container: killing
+    the docker client leaves the container running.
     """
+    def kill(proc):
+        if container:
+            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+        kill_tree(proc)
+
     with open(log_path, "wb") as log:
         proc = subprocess.Popen(
             cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -130,10 +141,10 @@ def run_logged(cmd, cwd, log_path, timeout, env=None, stdin_text=None, stop_when
             except subprocess.TimeoutExpired:
                 pass
             if time.time() >= deadline:
-                kill_tree(proc)
+                kill(proc)
                 return None
             if stop_when and stop_when():
-                kill_tree(proc)
+                kill(proc)
                 return STOPPED
 
 
@@ -160,10 +171,108 @@ def tool(name: str) -> str:
     return path
 
 
-def version_of(cmd: str) -> str:
-    out = subprocess.run([cmd, "--version"], capture_output=True, text=True).stdout
-    match = re.search(r"\d+\.\d+\.\d+", out)
-    return match.group(0) if match else "?"
+def bash() -> str:
+    """Git Bash on Windows (not the WSL bash.exe in System32), plain bash elsewhere."""
+    if os.name == "nt":
+        # git.exe lives in cmd\, bin\ or mingw64\bin\ of the Git folder.
+        for folder in Path(tool("git")).resolve().parents:
+            if (folder / "bin" / "bash.exe").exists() and (folder / "usr").exists():
+                return str(folder / "bin" / "bash.exe")
+        sys.exit("Git Bash not found next to git")
+    return tool("bash")
+
+
+class Sandbox:
+    """Where the agent, Spec Kit, npm and the tests run.
+
+    docker: every command in a fresh container of the image built from
+    docker/Dockerfile. Only the model's project is mounted, at /workspace, so
+    the agent cannot reach the repo or the tests, and every run sees the same
+    short Linux paths. Git stays on the host: the runner commits the project.
+    none: on this machine, in the project folder (the Windows runs before
+    2026-12-10 used it).
+    """
+
+    WORKSPACE = "/workspace"
+    HOME = "/home/agent"
+
+    def __init__(self, kind: str, image: str, home: Path):
+        self.kind, self.image, self.home = kind, image, home
+        home.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def docker(self) -> bool:
+        return self.kind == "docker"
+
+    def path(self, project: Path) -> str:
+        """The project folder as the tools see it."""
+        return self.WORKSPACE if self.docker else str(project)
+
+    def command(self, argv, project: Path, subdir="", env=None, mounts=(), network="host",
+                stdin=False):
+        """(cmd, cwd, env, container name) for subprocess."""
+        env = dict(env or {})
+        if not self.docker:
+            exe = bash() if argv[0] == "bash" else (sys.executable if argv[0] == "python"
+                                                    else tool(argv[0]))
+            full = dict(os.environ, **env)
+            full["PATH"] = str(Path(sys.executable).parent) + os.pathsep + full["PATH"]
+            return [exe] + list(argv[1:]), project / subdir, full, None
+        name = f"sdd-{os.getpid()}-{time.time_ns()}"
+        cmd = ["docker", "run", "--rm", "--name", name, "--network", network, "--shm-size", "1g",
+               "-v", f"{project}:{self.WORKSPACE}:z", "-v", f"{self.home}:{self.HOME}:z",
+               "-w", f"{self.WORKSPACE}/{subdir}".rstrip("/")]
+        if hasattr(os, "getuid"):  # files in the project stay the host user's
+            cmd += ["--user", f"{os.getuid()}:{os.getgid()}"]
+        for host, inside in mounts:
+            cmd += ["-v", f"{host}:{inside}"]
+        if stdin:
+            cmd.append("-i")
+        for key, value in env.items():
+            cmd += ["-e", f"{key}={value}"]
+        return cmd + [self.image] + list(argv), project, None, name
+
+    def run(self, argv, project: Path, subdir="", env=None) -> str:
+        """Run to the end, fail on an error, return stdout."""
+        cmd, cwd, full_env, _ = self.command(argv, project, subdir, env)
+        result = subprocess.run(cmd, cwd=cwd, env=full_env, capture_output=True, text=True,
+                                encoding="utf-8")
+        if result.returncode:
+            sys.exit(f"{' '.join(argv)} failed:\n{result.stdout}\n{result.stderr}")
+        return result.stdout
+
+    def run_logged(self, argv, project: Path, log_path, timeout, subdir="", env=None,
+                   mounts=(), network="host", stdin_text=None, stop_when=None):
+        cmd, cwd, full_env, name = self.command(argv, project, subdir, env, mounts, network,
+                                                stdin=stdin_text is not None)
+        return run_logged(cmd, cwd, log_path, timeout, env=full_env, stdin_text=stdin_text,
+                          stop_when=stop_when, container=name)
+
+    def version(self, name: str) -> str:
+        if self.docker:
+            cmd = ["docker", "run", "--rm", self.image, name, "--version"]
+        else:
+            cmd = [tool(name), "--version"]
+        out = subprocess.run(cmd, capture_output=True, text=True).stdout
+        match = re.search(r"\d+\.\d+\.\d+", out)
+        return match.group(0) if match else "?"
+
+    def opencode_env(self, project: Path) -> dict:
+        """OpenCode sees only the project config: no global config, skills or CLAUDE.md.
+
+        OpenCode takes its working folder from PWD when it is set (as in Git
+        Bash), not from the process cwd.
+        """
+        if self.docker:
+            config, xdg = "/etc/sdd/opencode.json", f"{self.HOME}/.config"
+        else:
+            config, xdg = str(REPO / "opencode.json"), str(self.home / ".config")
+        return {"OPENCODE_CONFIG": config, "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+                "XDG_CONFIG_HOME": xdg, "PWD": self.path(project),
+                "OLLAMA_URL": os.environ["OLLAMA_URL"]}
+
+    def opencode_mounts(self):
+        return [(REPO / "opencode.json", "/etc/sdd/opencode.json:ro,z")] if self.docker else []
 
 
 # ---------- Ollama ----------
@@ -193,8 +302,13 @@ def loaded_context(ollama_url: str, model: str) -> int | None:
 
 # ---------- project ----------
 
-def init_project(project: Path, frontend: str, lang: str) -> None:
-    """Scaffold + Spec Kit + constitution, committed and tagged `scaffold`."""
+# Files the runner puts into the project: not the model's work, left out of the
+# diff and the export.
+RUNNER_FILES = (".specify/", ".opencode/", "AGENTS.md")
+
+
+def init_project(sb: Sandbox, project: Path, frontend: str, lang: str) -> None:
+    """Scaffold + Spec Kit + constitution + AGENTS.md, committed and tagged `scaffold`."""
     print(f"init project {project}")
     shutil.copytree(REPO / "scaffold" / frontend, project, ignore=shutil.ignore_patterns(
         "node_modules", "dist", "__pycache__", "*.db"))
@@ -202,31 +316,20 @@ def init_project(project: Path, frontend: str, lang: str) -> None:
     (project / "stories").mkdir()
     (project / ".gitignore").write_text(PROJECT_GITIGNORE, encoding="utf-8")
     git(project, "init", "-q")
-    subprocess.run([tool("specify"), "init", "--here", "--integration", "opencode",
-                    "--script", "sh", "--force", "--ignore-agent-tools"],
-                   cwd=project, capture_output=True, check=True)
+    sb.run(["specify", "init", "--here", "--integration", "opencode",
+            "--script", "sh", "--force", "--ignore-agent-tools"], project)
     shutil.copy(REPO / "speckit" / "constitution" / f"{frontend}-{lang}.md",
                 project / ".specify" / "memory" / "constitution.md")
+    # OpenCode reads AGENTS.md from the project root into every session.
+    shutil.copy(REPO / "speckit" / "agents" / f"{frontend}-{lang}.md", project / "AGENTS.md")
     if frontend == "react":
-        subprocess.run([tool("npm"), "ci", "--no-audit", "--no-fund"],
-                       cwd=project / "frontend", capture_output=True, check=True)
+        sb.run(["npm", "ci", "--no-audit", "--no-fund"], project, subdir="frontend")
     git(project, "add", "-A")
     git(project, "commit", "-q", "-m", "scaffold")
     git(project, "tag", "scaffold")
 
 
-def bash() -> str:
-    """Git Bash on Windows (not the WSL bash.exe in System32), plain bash elsewhere."""
-    if os.name == "nt":
-        # git.exe lives in cmd\, bin\ or mingw64\bin\ of the Git folder.
-        for folder in Path(tool("git")).resolve().parents:
-            if (folder / "bin" / "bash.exe").exists() and (folder / "usr").exists():
-                return str(folder / "bin" / "bash.exe")
-        sys.exit("Git Bash not found next to git")
-    return tool("bash")
-
-
-def create_feature(project: Path, story_id: str, title: str) -> str:
+def create_feature(sb: Sandbox, project: Path, story_id: str, title: str) -> str:
     """Create the feature folder with Spec Kit's own script, before specify.
 
     The script makes specs/NNN-<story>/ with the spec template and writes
@@ -234,11 +337,9 @@ def create_feature(project: Path, story_id: str, title: str) -> str:
     folder is given; local models fail at it (an empty file instead of a folder,
     feature.json in the wrong place) whatever the story size.
     """
-    result = subprocess.run(
-        [bash(), ".specify/scripts/bash/create-new-feature.sh", "--json",
-         "--short-name", story_id.lower(), title],
-        cwd=project, capture_output=True, text=True, encoding="utf-8", check=True)
-    spec_file = json.loads(result.stdout.strip().splitlines()[-1])["SPEC_FILE"]
+    out = sb.run(["bash", ".specify/scripts/bash/create-new-feature.sh", "--json",
+                  "--short-name", story_id.lower(), title], project)
+    spec_file = json.loads(out.strip().splitlines()[-1])["SPEC_FILE"]
     return Path(spec_file.replace("\\", "/")).parent.name
 
 
@@ -280,7 +381,7 @@ def export_project(project: Path, dest: Path) -> None:
     if dest.exists():
         shutil.rmtree(dest)
     for name in git(project, "ls-files", "-z").split("\0"):
-        if not name or name.startswith((".specify/", ".opencode/")):
+        if not name or name.startswith(RUNNER_FILES):
             continue
         target = dest / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -319,6 +420,21 @@ def revert_out_of_scope(project: Path, head: str) -> list[str]:
                 break
             folder.rmdir()
     return sorted(changed + new)
+
+
+def layout_of(project: Path, base: str) -> dict:
+    """Where the attempt put its Python code: in app/, as the constitution says, or elsewhere.
+
+    ok: app/ changed; wrong: app/ untouched while Python files appeared
+    elsewhere (src/, backend/ ...); none: no Python code written. stray lists
+    the Python files outside app/ and tests/.
+    """
+    changed = [p for p in git(project, "diff", "--name-only", base, "HEAD").splitlines()
+               if p.endswith(".py")]
+    in_app = [p for p in changed if p.startswith("app/")]
+    stray = [p for p in changed if not p.startswith(("app/", "tests/"))]
+    kind = "ok" if in_app else ("wrong" if stray else "none")
+    return {"layout": kind, "stray_py": stray[:20]}
 
 
 # ---------- one stage ----------
@@ -362,15 +478,27 @@ def read_events(log_path: Path) -> dict:
 
 # ---------- tests ----------
 
-def run_tests(project: Path, lang: str, criteria: list[str], log_path: Path) -> dict:
-    junit = Path(tempfile.mkdtemp(prefix="junit-")) / "junit.xml"
-    code = run_logged(
-        # --impl=<path> in one argument: pytest takes a separate argument for a test path
-        # and would load the conftest.py the model wrote in its project.
-        [sys.executable, "-m", "pytest", "stories/tests", f"--impl={project}",
-         "--lang", lang, "--ac", ",".join(criteria), "-q", "-p", "no:cacheprovider",
-         f"--junitxml={junit}"],
-        cwd=REPO, log_path=log_path, timeout=TEST_TIMEOUT_S)
+def run_tests(sb: Sandbox, project: Path, lang: str, criteria: list[str],
+              log_path: Path) -> dict:
+    """The acceptance tests against the project. In Docker the tests are mounted
+    into this container only, never into the agent's."""
+    out_dir = Path(tempfile.mkdtemp(prefix="junit-"))
+    junit = out_dir / "junit.xml"
+    args = ["--lang", lang, "--ac", ",".join(criteria), "-q", "-p", "no:cacheprovider"]
+    # --impl=<path> in one argument: pytest takes a separate argument for a test path
+    # and would load the conftest.py the model wrote in its project.
+    if sb.docker:
+        code = sb.run_logged(
+            ["python", "-m", "pytest", "/tests", f"--impl={sb.WORKSPACE}", *args,
+             "--junitxml=/out/junit.xml"],
+            project, log_path, TEST_TIMEOUT_S, env={"PYTHONDONTWRITEBYTECODE": "1"},
+            mounts=[(REPO / "stories" / "tests", "/tests:ro,z"), (out_dir, "/out:z")],
+            network="none")
+    else:
+        code = run_logged(
+            [sys.executable, "-m", "pytest", "stories/tests", f"--impl={project}", *args,
+             f"--junitxml={junit}"],
+            cwd=REPO, log_path=log_path, timeout=TEST_TIMEOUT_S)
     result = {"passed": 0, "failed": 0, "failed_tests": [], "timeout": code is None}
     if junit.exists():
         for case in ET.parse(junit).iter("testcase"):
@@ -380,7 +508,7 @@ def run_tests(project: Path, lang: str, criteria: list[str], log_path: Path) -> 
                 result["failed_tests"].append(name)
             elif case.find("skipped") is None:
                 result["passed"] += 1
-        shutil.rmtree(junit.parent, ignore_errors=True)
+    shutil.rmtree(out_dir, ignore_errors=True)
     result["ok"] = code == 0 and result["failed"] == 0 and result["passed"] > 0
     return result
 
@@ -399,6 +527,9 @@ def parse_args():
                    help="folder for the model projects (outside the repo)")
     p.add_argument("--out", type=Path, default=REPO,
                    help="where runs/ and local/ go; another folder for trial runs")
+    p.add_argument("--sandbox", choices=["docker", "none"], default="docker",
+                   help="run the agent and the tests in Docker (default) or on this machine")
+    p.add_argument("--image", default="sdd-rtx3090", help="Docker image from docker/Dockerfile")
     return p.parse_args()
 
 
@@ -412,21 +543,21 @@ def main() -> int:
     story_file = REPO / "stories" / a.lang / f"{a.story}.md"
     if not story_file.exists():
         sys.exit(f"no story file {story_file}")
-    for name, want in (("specify", SPECKIT_VERSION), ("opencode", OPENCODE_VERSION)):
-        got = version_of(tool(name))
-        if got != want:
-            sys.exit(f"{name} {got} found, the experiment uses {want}")
-
     combo = f"{a.frontend}-{a.lang}"
     slug = a.model.replace(":", "_").replace("/", "_")
     root = a.work.resolve() / slug / combo / f"run{a.run}"
     project = root / "project"
     if REPO in project.parents:
         sys.exit("the work folder must be outside the repo")
+    sb = Sandbox(a.sandbox, a.image, root / "home")
+    for name, want in (("specify", SPECKIT_VERSION), ("opencode", OPENCODE_VERSION)):
+        got = sb.version(name)
+        if got != want:
+            sys.exit(f"{name} {got} found, the experiment uses {want}")
     state_path = root / "state.json"
     root.mkdir(parents=True, exist_ok=True)
     if not project.exists():
-        init_project(project, a.frontend, a.lang)
+        init_project(sb, project, a.frontend, a.lang)
     state = json.loads(state_path.read_text()) if state_path.exists() else {
         "closed": [], "attempts": {}}
 
@@ -454,21 +585,13 @@ def main() -> int:
     shutil.copy(REPO / "stories" / a.lang / "CONTRACT.md", project / "stories" / "CONTRACT.md")
     title = story_text.splitlines()[0].lstrip("# ").strip()
     old_features = feature_dirs(project)
-    feature = create_feature(project, a.story, title)
+    feature = create_feature(sb, project, a.story, title)
     prefix = f"{a.story}-a{attempt}"
     # Commit the input, so that a document stage's overrun is measured against it.
     git(project, "add", "-A")
     git(project, "commit", "-q", "-m", f"{prefix} input")
 
-    # OpenCode sees only the project config: no global config, skills or CLAUDE.md.
-    xdg = root / "xdg-config"
-    xdg.mkdir(exist_ok=True)
-    # OpenCode takes its working folder from PWD when it is set (as in Git Bash),
-    # not from the process cwd.
-    env = dict(os.environ, OPENCODE_CONFIG=str(REPO / "opencode.json"),
-               OPENCODE_DISABLE_CLAUDE_CODE="1", XDG_CONFIG_HOME=str(xdg),
-               PWD=str(project))
-    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+    env = sb.opencode_env(project)
 
     log_dir = a.out / "runs" / slug / combo / f"run{a.run}"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -492,11 +615,11 @@ def main() -> int:
                     and any(out_of_scope(project, head)))
 
         t0 = time.time()
-        code = run_logged(
-            [tool("opencode"), "run", "--standalone", "--auto", "--format", "json",
+        code = sb.run_logged(
+            ["opencode", "run", "--standalone", "--auto", "--format", "json",
              "-m", f"ollama/{a.model}", "--title", f"{prefix} {stage}"],
-            cwd=project, log_path=log_path, timeout=STAGE_TIMEOUT_S[stage],
-            env=env, stdin_text=prompt, stop_when=ran_ahead if doc_stage else None)
+            project, log_path, STAGE_TIMEOUT_S[stage], env=env, mounts=sb.opencode_mounts(),
+            stdin_text=prompt, stop_when=ran_ahead if doc_stage else None)
         stats = read_events(log_path)
         scrub_home(log_path)
         stats["duration_s"] = round(time.time() - t0)
@@ -542,12 +665,13 @@ def main() -> int:
             break
 
     num_ctx = loaded_context(ollama_url, a.model)
+    layout = layout_of(project, base) if "implement" in stages else None
     tests = None
     if not outcome and a.frontend == "react":
         last_stage = "build"
         log_path = log_dir / f"{prefix}-build.txt"
-        code = run_logged([tool("npm"), "run", "build"], cwd=project / "frontend",
-                          log_path=log_path, timeout=BUILD_TIMEOUT_S)
+        code = sb.run_logged(["npm", "run", "build"], project, log_path, BUILD_TIMEOUT_S,
+                             subdir="frontend")
         scrub_home(log_path)
         if code != 0:
             outcome = "build_failed"
@@ -555,14 +679,14 @@ def main() -> int:
         last_stage = "test"
         all_criteria = [c for closed in state["closed"] for c in closed["criteria"]] + criteria
         log_path = log_dir / f"{prefix}-tests.txt"
-        tests = run_tests(project, a.lang, all_criteria, log_path)
+        tests = run_tests(sb, project, a.lang, all_criteria, log_path)
         scrub_home(log_path)
         outcome = "pass" if tests["ok"] else ("timeout" if tests["timeout"] else "fail")
         print(f"  tests: {tests['passed']} passed, {tests['failed']} failed")
 
     diff_path = log_dir / f"{prefix}.diff"
-    diff_path.write_text(git(project, "diff", base, "HEAD", "--", ".", ":!.specify", ":!.opencode"),
-                         encoding="utf-8")
+    diff_path.write_text(git(project, "diff", base, "HEAD", "--", ".",
+                             *(f":!{f.rstrip('/')}" for f in RUNNER_FILES)), encoding="utf-8")
     scrub_home(diff_path)
     if outcome == "pass":
         tag = f"closed/{a.story}"
@@ -585,6 +709,8 @@ def main() -> int:
         "peak_ctx": max((s["peak_ctx"] for s in stages.values()), default=0),
         "stages": stages,
         "tests": tests and {k: tests[k] for k in ("passed", "failed", "failed_tests")},
+        "layout": layout and layout["layout"], "stray_py": layout and layout["stray_py"],
+        "sandbox": a.sandbox,
         "leaks": leaks,
         "claude_tokens": None,
         "note": a.note,
@@ -592,6 +718,8 @@ def main() -> int:
     with open(a.out / "runs" / f"{slug}.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+    if layout and layout["layout"] != "ok":
+        print(f"  layout {layout['layout']}: {layout['stray_py']}")
     print(f"{outcome.upper()} at {last_stage}, {record['duration_s']} s, log {log_dir}")
     if leaks:
         print(f"WARNING: {len(leaks)} tool calls touched the tests or the repo, see the log")

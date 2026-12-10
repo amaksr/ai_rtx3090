@@ -20,6 +20,24 @@ Earlier stories are already implemented. Extend the existing code; do not rewrit
 
 Make the smallest change that satisfies the story. No extra layers, services or abstractions.
 
+### V. Project structure
+
+The project root is the working directory. Code goes into this tree; more modules may be added inside `app/`:
+
+```text
+app/
+  main.py      the FastAPI instance `app`; started as `uvicorn app.main:app` from the project root
+  db.py        SQLite connection: get_db()
+  routes.py    API routes: APIRouter with prefix /api, included in main.py
+static/
+  index.html, app.js, style.css
+tests/         the project's own tests, if any
+specs/         Spec Kit documents, one folder per feature
+stories/       the stories and CONTRACT.md (read only)
+```
+
+There is no `src/` or `backend/` folder. The plan's Project Structure section uses this tree, not the options in the plan template.
+
 ## Development Workflow
 
 - Each `/speckit.*` command does only its own stage. `/speckit.specify`, `/speckit.plan` and `/speckit.tasks` write only into the feature folder under `specs/`; application code and tests are written only by `/speckit.implement`. When the stage's documents are written, report and stop.
@@ -32,4 +50,4 @@ Make the smallest change that satisfies the story. No extra layers, services or 
 
 This constitution overrides templates and defaults. It is not amended during a run.
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-09 | **Last Amended**: 2026-12-10
+**Version**: 1.2.0 | **Ratified**: 2026-12-09 | **Last Amended**: 2026-12-10
