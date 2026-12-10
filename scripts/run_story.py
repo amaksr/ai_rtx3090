@@ -90,7 +90,7 @@ STORY_ID = re.compile(r"^US-\d\d[a-z]*$")
 CRITERION = re.compile(r"^- \*\*(US-\d\d\.\d+)\*\*", re.MULTILINE)
 # Signs in a tool call that the model looked at the answers.
 LEAK_MARKERS = [re.escape(m) for m in ("stories/tests", "stories\\\\tests", "test_us0")]
-LEAK_MARKERS += [re.escape(v) + r"[\\/]+(?!\.venv)" for v in path_variants(REPO)]
+LEAK_MARKERS += [re.escape(v) + r"[\\/]++(?!\.venv)" for v in path_variants(REPO)]
 LEAK = re.compile("|".join(LEAK_MARKERS))
 
 
