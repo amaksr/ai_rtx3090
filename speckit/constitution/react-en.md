@@ -22,6 +22,7 @@ Make the smallest change that satisfies the story. No extra layers, services or 
 
 ## Development Workflow
 
+- Each `/speckit.*` command does only its own stage. `/speckit.specify`, `/speckit.plan` and `/speckit.tasks` write only into the feature folder under `specs/`; application code and tests are written only by `/speckit.implement`. When the stage's documents are written, report and stop.
 - Runs are non-interactive: never ask questions and never wait for confirmation. Make informed guesses and record them under Assumptions.
 - Work only inside this project directory.
 - Never start a server in the foreground: a command that does not exit blocks the session. To check the API, use `fastapi.testclient.TestClient` in a short script or a pytest test. To check the frontend, run `npm run build` in `frontend/`.
@@ -31,4 +32,4 @@ Make the smallest change that satisfies the story. No extra layers, services or 
 
 This constitution overrides templates and defaults. It is not amended during a run.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-09 | **Last Amended**: 2026-12-09
+**Version**: 1.1.0 | **Ratified**: 2026-12-09 | **Last Amended**: 2026-12-10

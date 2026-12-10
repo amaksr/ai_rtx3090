@@ -52,20 +52,30 @@ STAGE_ARGS = {
     "en": {
         "specify": "{story}\n\n---\nSource files: `stories/{id}.md` and `stories/CONTRACT.md`.\n"
                    "SPECIFY_FEATURE_DIRECTORY={feature_dir} (already created; its spec.md is "
-                   "the template to fill in).",
-        "plan": "Follow the constitution and `stories/CONTRACT.md`.",
-        "tasks": "",
+                   "the template to fill in).\n{stop}",
+        "plan": "{stop}",
+        "tasks": "{stop}",
         "implement": "",
     },
     "ru": {
         "specify": "{story}\n\n---\nИсходные файлы: `stories/{id}.md` и `stories/CONTRACT.md`.\n"
                    "SPECIFY_FEATURE_DIRECTORY={feature_dir} (уже создана; её spec.md — "
-                   "шаблон, который нужно заполнить).",
-        "plan": "Следуй конституции и `stories/CONTRACT.md`.",
-        "tasks": "",
+                   "шаблон, который нужно заполнить).\n{stop}",
+        "plan": "{stop}",
+        "tasks": "{stop}",
         "implement": "",
     },
 }
+# Appended to the specify, plan and tasks arguments: where the stage ends.
+STAGE_STOP = {
+    "en": "This stage only: write `{artifact}` and the other documents of this stage in "
+          "`{feature_dir}/`. Do not write application code or tests. When they are written, "
+          "report and stop.",
+    "ru": "Только этот этап: запиши `{artifact}` и остальные документы этапа в "
+          "`{feature_dir}/`. Не пиши код приложения и тесты. Когда они записаны, "
+          "отчитайся и остановись.",
+}
+WATCH_INTERVAL_S = 5
 # The artifact each stage must leave in the feature folder.
 STAGE_ARTIFACT = {"specify": "spec.md", "plan": "plan.md", "tasks": "tasks.md"}
 
@@ -91,8 +101,15 @@ def kill_tree(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
-def run_logged(cmd, cwd, log_path, timeout, env=None, stdin_text=None):
-    """Run a command with output to a file. Returns the exit code, or None on timeout."""
+STOPPED = "stopped"
+
+
+def run_logged(cmd, cwd, log_path, timeout, env=None, stdin_text=None, stop_when=None):
+    """Run a command with output to a file.
+
+    Returns the exit code, None on timeout, or STOPPED if stop_when(), checked
+    every WATCH_INTERVAL_S seconds, returned True and the process was killed.
+    """
     with open(log_path, "wb") as log:
         proc = subprocess.Popen(
             cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -102,11 +119,18 @@ def run_logged(cmd, cwd, log_path, timeout, env=None, stdin_text=None):
         if stdin_text is not None:
             proc.stdin.write(stdin_text.encode("utf-8"))
             proc.stdin.close()
-        try:
-            return proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            kill_tree(proc)
-            return None
+        deadline = time.time() + timeout
+        while True:
+            try:
+                return proc.wait(timeout=min(WATCH_INTERVAL_S, max(deadline - time.time(), 0.1)))
+            except subprocess.TimeoutExpired:
+                pass
+            if time.time() >= deadline:
+                kill_tree(proc)
+                return None
+            if stop_when and stop_when():
+                kill_tree(proc)
+                return STOPPED
 
 
 def git(project: Path, *args) -> str:
@@ -259,6 +283,40 @@ def export_project(project: Path, dest: Path) -> None:
         shutil.copy2(project / name, target)
 
 
+DOC_STAGE_SCOPE = ("specs/", ".specify/")
+
+
+def out_of_scope(project: Path, head: str) -> tuple[list[str], list[str]]:
+    """Changes since commit `head` outside specs/ and .specify/: (changed files of head,
+    new files). Covers what the agent staged or committed itself.
+
+    specify, plan and tasks write documents only; anything else is a model
+    running ahead into the implementation.
+    """
+    def paths(*args):
+        return [p for p in git(project, *args).split("\0")
+                if p and not p.startswith(DOC_STAGE_SCOPE)]
+    changed = paths("diff", "--name-only", "-z", head)
+    new = paths("ls-files", "-z", "--others", "--exclude-standard")
+    return changed, new
+
+
+def revert_out_of_scope(project: Path, head: str) -> list[str]:
+    """Undo a document stage's changes outside its scope, so implement starts from the
+    same code as before the stage. Returns the paths."""
+    git(project, "reset", "-q", head)  # drop the agent's own commits and staging, keep the files
+    changed, new = out_of_scope(project, head)
+    if changed:
+        git(project, "checkout", "-q", head, "--", *changed)
+    for p in new:
+        (project / p).unlink(missing_ok=True)
+        for folder in (project / p).parents:  # and the folders left empty
+            if folder == project or any(folder.iterdir()):
+                break
+            folder.rmdir()
+    return sorted(changed + new)
+
+
 # ---------- one stage ----------
 
 def stage_prompt(project: Path, stage: str, lang: str, story_id: str, story_text: str,
@@ -267,8 +325,10 @@ def stage_prompt(project: Path, stage: str, lang: str, story_id: str, story_text
     text = (project / ".opencode" / "commands" / f"speckit.{stage}.md").read_text(encoding="utf-8")
     if text.startswith("---"):
         text = text.split("---", 2)[2].lstrip("\n")
+    feature_dir = f"specs/{feature}"
+    stop = STAGE_STOP[lang].format(artifact=STAGE_ARTIFACT.get(stage, ""), feature_dir=feature_dir)
     args = STAGE_ARGS[lang][stage].format(story=story_text.strip(), id=story_id,
-                                          feature_dir=f"specs/{feature}")
+                                          feature_dir=feature_dir, stop=stop)
     return text.replace("$ARGUMENTS", args)
 
 
@@ -389,6 +449,10 @@ def main() -> int:
     title = story_text.splitlines()[0].lstrip("# ").strip()
     old_features = feature_dirs(project)
     feature = create_feature(project, a.story, title)
+    prefix = f"{a.story}-a{attempt}"
+    # Commit the input, so that a document stage's overrun is measured against it.
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "-m", f"{prefix} input")
 
     # OpenCode sees only the project config: no global config, skills or CLAUDE.md.
     xdg = root / "xdg-config"
@@ -402,7 +466,6 @@ def main() -> int:
 
     log_dir = a.out / "runs" / slug / combo / f"run{a.run}"
     log_dir.mkdir(parents=True, exist_ok=True)
-    prefix = f"{a.story}-a{attempt}"
     print(f"{a.model} {combo} run{a.run} {a.story} attempt {attempt}, "
           f"{len(criteria)} criteria, base {base}")
 
@@ -414,31 +477,46 @@ def main() -> int:
         log_path = log_dir / f"{prefix}-{stage}.jsonl"
         prompt = stage_prompt(project, stage, a.lang, a.story, story_text, feature)
         repo_before = repo_status()
+        head = git(project, "rev-parse", "HEAD").strip()
+        doc_stage = stage in STAGE_ARTIFACT
+
+        def ran_ahead(feature=feature, stage=stage, head=head):
+            # The stage's document is there and the agent has moved on to the code.
+            return (artifact_written(project, feature, STAGE_ARTIFACT[stage])
+                    and any(out_of_scope(project, head)))
+
         t0 = time.time()
         code = run_logged(
             [tool("opencode"), "run", "--standalone", "--auto", "--format", "json",
              "-m", f"ollama/{a.model}", "--title", f"{prefix} {stage}"],
             cwd=project, log_path=log_path, timeout=STAGE_TIMEOUT_S[stage],
-            env=env, stdin_text=prompt)
+            env=env, stdin_text=prompt, stop_when=ran_ahead if doc_stage else None)
         stats = read_events(log_path)
         scrub_home(log_path)
         stats["duration_s"] = round(time.time() - t0)
+        stats["exit"] = code
         leaks += stats.pop("leaks")
         stages[stage] = stats
+        if doc_stage:
+            # Overrun: files the stage wrote outside the feature folder; they are thrown away.
+            stats["overrun"] = revert_out_of_scope(project, head)
         git(project, "add", "-A")
         git(project, "commit", "-q", "--allow-empty", "-m", f"{prefix} {stage}")
         print(f"  {stage}: {stats['duration_s']} s, {stats['steps']} steps, "
-              f"peak context {stats['peak_ctx']}, exit {code}")
+              f"peak context {stats['peak_ctx']}, exit {code}"
+              + (f", overrun {len(stats['overrun'])} files reverted" if stats.get("overrun") else ""))
 
         escaped = sorted(repo_status() - repo_before)
         if escaped:
             outcome = "escaped"
             print(f"  the agent changed files in the repo: {escaped}")
-        elif code is None:
-            outcome = "timeout"
-        elif code != 0:
-            outcome = "agent_error"
-        elif stage in STAGE_ARTIFACT:
+        elif not doc_stage:
+            if code is None:
+                outcome = "timeout"
+            elif code != 0:
+                outcome = "agent_error"
+        else:
+            # A document stage counts by its document, whatever way the session ended.
             if stage == "specify" and not artifact_written(project, feature, "spec.md"):
                 # The agent wrote the spec into a folder of its own: take that folder.
                 own = sorted(d for d in feature_dirs(project) - old_features - {feature}
@@ -448,7 +526,8 @@ def main() -> int:
                     feature = own[-1]
                     stats["feature_adopted"] = feature
             if not artifact_written(project, feature, STAGE_ARTIFACT[stage]):
-                outcome = "no_artifact"
+                outcome = ("timeout" if code is None else
+                           "agent_error" if code not in (0, STOPPED) else "no_artifact")
             elif point_to_feature(project, feature):
                 stats["feature_json_fixed"] = True
                 git(project, "add", "-A")
