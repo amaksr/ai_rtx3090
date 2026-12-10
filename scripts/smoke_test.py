@@ -16,6 +16,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from common import scrub_home
+
 REPO = Path(__file__).resolve().parent.parent
 PROMPT = (
     "Create a file add.py with a function add(a, b) that returns a + b. "
@@ -23,16 +25,6 @@ PROMPT = (
     "Then run pytest and tell me the result."
 )
 TIMEOUT_S = 420
-
-
-def scrub_home(log_path: Path) -> None:
-    """Replace the home folder in the log with ~ so logs can be published."""
-    home = str(Path.home())
-    text = log_path.read_text(encoding="utf-8")
-    # Paths appear both as plain text and JSON-escaped (backslashes doubled).
-    for variant in (home.replace("\\", "\\\\"), home, home.replace("\\", "/")):
-        text = text.replace(variant, "~")
-    log_path.write_text(text, encoding="utf-8")
 
 
 def main() -> int:
@@ -49,12 +41,16 @@ def main() -> int:
         print("opencode not found in PATH")
         return 2
 
-    # The agent must see the project venv's python and pytest first.
-    env = dict(os.environ)
-    env["OPENCODE_CONFIG"] = str(REPO / "opencode.json")
-    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
-
     workdir = Path(tempfile.mkdtemp(prefix="smoke-"))
+
+    # Only the project config: no global OpenCode config, skills or CLAUDE.md.
+    # OpenCode takes its working folder from PWD when it is set (as in Git Bash).
+    # The agent must see the project venv's python and pytest first.
+    env = dict(os.environ, OPENCODE_CONFIG=str(REPO / "opencode.json"),
+               OPENCODE_DISABLE_CLAUDE_CODE="1",
+               XDG_CONFIG_HOME=tempfile.mkdtemp(prefix="smoke-xdg-"),
+               PWD=str(workdir))
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
     log_dir = REPO / "runs" / "smoke"
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

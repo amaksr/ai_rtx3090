@@ -1,0 +1,516 @@
+"""Run one attempt of one story on a local model through the Spec Kit stages.
+
+Usage (from the activated project venv, with OLLAMA_URL set):
+    python scripts/run_story.py --model gpt-oss:20b --frontend vanilla --lang en --run 1 --story US-01
+
+Every (model, frontend, lang, run) has its own project in the work folder
+(default ~/.cache/sdd-rtx3090). It lies outside the repo, so a relative path
+from the project does not lead to the reference or the acceptance tests.
+The project is a git repo: an attempt starts from the last closed story, and
+every stage is committed.
+
+An attempt runs specify, plan, tasks and implement, each in a fresh OpenCode
+session. Then, for react, `npm run build`, then the acceptance tests of this
+story and of every story closed before it. Results:
+    runs/<model>.jsonl                  one line per attempt
+    runs/<model>/<combo>/run<N>/        OpenCode event logs, test output, diff
+    local/<model>/<combo>/run<N>/       the project after the last closed story
+
+A story id is US-NN for a story from the backlog. A story split by Claude adds
+a letter per level: US-02a and US-02b are the children of US-02, US-02ab is a
+child of US-02a. Its file lists the criteria it covers, as `- **US-02.3** ...`.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+
+from common import path_variants, scrub_home
+
+REPO = Path(__file__).resolve().parent.parent
+SPECKIT_VERSION = "0.12.14"
+OPENCODE_VERSION = "2.2.7"
+STAGES = ["specify", "plan", "tasks", "implement"]
+STAGE_TIMEOUT_S = {"specify": 900, "plan": 900, "tasks": 900, "implement": 2400}
+BUILD_TIMEOUT_S = 300
+TEST_TIMEOUT_S = 1800
+MAX_ATTEMPTS = 3
+
+# Text passed to each Spec Kit command in place of $ARGUMENTS.
+STAGE_ARGS = {
+    "en": {
+        "specify": "{story}\n\n---\nSource files: `stories/{id}.md` and `stories/CONTRACT.md`.\n"
+                   "SPECIFY_FEATURE_DIRECTORY={feature_dir} (already created; its spec.md is "
+                   "the template to fill in).",
+        "plan": "Follow the constitution and `stories/CONTRACT.md`.",
+        "tasks": "",
+        "implement": "",
+    },
+    "ru": {
+        "specify": "{story}\n\n---\nИсходные файлы: `stories/{id}.md` и `stories/CONTRACT.md`.\n"
+                   "SPECIFY_FEATURE_DIRECTORY={feature_dir} (уже создана; её spec.md — "
+                   "шаблон, который нужно заполнить).",
+        "plan": "Следуй конституции и `stories/CONTRACT.md`.",
+        "tasks": "",
+        "implement": "",
+    },
+}
+# The artifact each stage must leave in the feature folder.
+STAGE_ARTIFACT = {"specify": "spec.md", "plan": "plan.md", "tasks": "tasks.md"}
+
+PROJECT_GITIGNORE = "node_modules/\ndist/\n*.db\n__pycache__/\n.pytest_cache/\n"
+GIT = ["git", "-c", "user.name=sdd-runner", "-c", "user.email=sdd-runner@localhost",
+       "-c", "core.autocrlf=false"]
+STORY_ID = re.compile(r"^US-\d\d[a-z]*$")
+CRITERION = re.compile(r"^- \*\*(US-\d\d\.\d+)\*\*", re.MULTILINE)
+# Signs in a tool call that the model looked at the answers.
+LEAK_MARKERS = [re.escape(m) for m in ("stories/tests", "stories\\\\tests", "test_us0")]
+LEAK_MARKERS += [re.escape(v) + r"[\\/]+(?!\.venv)" for v in path_variants(REPO)]
+LEAK = re.compile("|".join(LEAK_MARKERS))
+
+
+# ---------- processes ----------
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the process with its children: opencode and npm start through wrappers."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        os.killpg(proc.pid, 9)
+    proc.wait()
+
+
+def run_logged(cmd, cwd, log_path, timeout, env=None, stdin_text=None):
+    """Run a command with output to a file. Returns the exit code, or None on timeout."""
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
+        )
+        if stdin_text is not None:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+            proc.stdin.close()
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_tree(proc)
+            return None
+
+
+def git(project: Path, *args) -> str:
+    result = subprocess.run(GIT + list(args), cwd=project, capture_output=True,
+                            text=True, encoding="utf-8", check=True)
+    return result.stdout
+
+
+def repo_status() -> set[str]:
+    """Changed and untracked files of this repo, to catch an agent writing outside its project."""
+    out = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=REPO,
+                         capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    return set(out.splitlines())
+
+
+def tool(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        sys.exit(f"{name} not found in PATH")
+    return path
+
+
+def version_of(cmd: str) -> str:
+    out = subprocess.run([cmd, "--version"], capture_output=True, text=True).stdout
+    match = re.search(r"\d+\.\d+\.\d+", out)
+    return match.group(0) if match else "?"
+
+
+# ---------- Ollama ----------
+
+def count_tokens(ollama_url: str, model: str, text: str) -> int | None:
+    """Tokens of the text in the model's own tokenizer (prompt_eval_count of a raw prompt)."""
+    try:
+        r = httpx.post(f"{ollama_url}/api/generate", timeout=600, json={
+            "model": model, "prompt": text, "raw": True, "stream": False,
+            "options": {"num_predict": 1}})
+        return r.json().get("prompt_eval_count")
+    except httpx.HTTPError:
+        return None
+
+
+def loaded_context(ollama_url: str, model: str) -> int | None:
+    """Context length the server gave the loaded model."""
+    try:
+        models = httpx.get(f"{ollama_url}/api/ps", timeout=30).json().get("models", [])
+    except httpx.HTTPError:
+        return None
+    for m in models:
+        if m.get("name") == model or m.get("model") == model:
+            return m.get("context_length")
+    return None
+
+
+# ---------- project ----------
+
+def init_project(project: Path, frontend: str, lang: str) -> None:
+    """Scaffold + Spec Kit + constitution, committed and tagged `scaffold`."""
+    print(f"init project {project}")
+    shutil.copytree(REPO / "scaffold" / frontend, project, ignore=shutil.ignore_patterns(
+        "node_modules", "dist", "__pycache__", "*.db"))
+    shutil.copy(REPO / "requirements.txt", project)
+    (project / "stories").mkdir()
+    (project / ".gitignore").write_text(PROJECT_GITIGNORE, encoding="utf-8")
+    git(project, "init", "-q")
+    subprocess.run([tool("specify"), "init", "--here", "--integration", "opencode",
+                    "--script", "sh", "--force", "--ignore-agent-tools"],
+                   cwd=project, capture_output=True, check=True)
+    shutil.copy(REPO / "speckit" / "constitution" / f"{frontend}-{lang}.md",
+                project / ".specify" / "memory" / "constitution.md")
+    if frontend == "react":
+        subprocess.run([tool("npm"), "ci", "--no-audit", "--no-fund"],
+                       cwd=project / "frontend", capture_output=True, check=True)
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "-m", "scaffold")
+    git(project, "tag", "scaffold")
+
+
+def bash() -> str:
+    """Git Bash on Windows (not the WSL bash.exe in System32), plain bash elsewhere."""
+    if os.name == "nt":
+        # git.exe lives in cmd\, bin\ or mingw64\bin\ of the Git folder.
+        for folder in Path(tool("git")).resolve().parents:
+            if (folder / "bin" / "bash.exe").exists() and (folder / "usr").exists():
+                return str(folder / "bin" / "bash.exe")
+        sys.exit("Git Bash not found next to git")
+    return tool("bash")
+
+
+def create_feature(project: Path, story_id: str, title: str) -> str:
+    """Create the feature folder with Spec Kit's own script, before specify.
+
+    The script makes specs/NNN-<story>/ with the spec template and writes
+    .specify/feature.json. The specify command leaves this to the agent when no
+    folder is given; local models fail at it (an empty file instead of a folder,
+    feature.json in the wrong place) whatever the story size.
+    """
+    result = subprocess.run(
+        [bash(), ".specify/scripts/bash/create-new-feature.sh", "--json",
+         "--short-name", story_id.lower(), title],
+        cwd=project, capture_output=True, text=True, encoding="utf-8", check=True)
+    spec_file = json.loads(result.stdout.strip().splitlines()[-1])["SPEC_FILE"]
+    return Path(spec_file.replace("\\", "/")).parent.name
+
+
+def artifact_written(project: Path, feature: str, name: str) -> bool:
+    """The stage's file exists and is not the bare Spec Kit template (the scripts copy it in)."""
+    path = project / "specs" / feature / name
+    template = project / ".specify" / "templates" / name.replace(".md", "-template.md")
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    return bool(text) and not (template.exists()
+                               and text == template.read_text(encoding="utf-8").strip())
+
+
+def feature_dirs(project: Path) -> set[str]:
+    specs = project / "specs"
+    return {p.name for p in specs.iterdir() if p.is_dir()} if specs.exists() else set()
+
+
+def point_to_feature(project: Path, feature: str) -> bool:
+    """Make .specify/feature.json name the feature folder again, as plan and tasks expect.
+
+    Returns True if the agent had changed it and the runner had to fix it.
+    """
+    path = project / ".specify" / "feature.json"
+    want = f"specs/{feature}"
+    try:
+        got = json.loads(path.read_text(encoding="utf-8")).get("feature_directory", "")
+    except (OSError, ValueError, AttributeError):
+        got = ""
+    if got.replace("\\", "/").rstrip("/").endswith(want):
+        return False
+    path.write_text(json.dumps({"feature_directory": want}, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+def export_project(project: Path, dest: Path) -> None:
+    """Copy the committed files, without the generated Spec Kit and OpenCode files."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    for name in git(project, "ls-files", "-z").split("\0"):
+        if not name or name.startswith((".specify/", ".opencode/")):
+            continue
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(project / name, target)
+
+
+# ---------- one stage ----------
+
+def stage_prompt(project: Path, stage: str, lang: str, story_id: str, story_text: str,
+                 feature: str) -> str:
+    """The Spec Kit command with $ARGUMENTS filled in, as OpenCode does for /speckit.<stage>."""
+    text = (project / ".opencode" / "commands" / f"speckit.{stage}.md").read_text(encoding="utf-8")
+    if text.startswith("---"):
+        text = text.split("---", 2)[2].lstrip("\n")
+    args = STAGE_ARGS[lang][stage].format(story=story_text.strip(), id=story_id,
+                                          feature_dir=f"specs/{feature}")
+    return text.replace("$ARGUMENTS", args)
+
+
+def read_events(log_path: Path) -> dict:
+    """Tokens, steps and leak hits from an OpenCode JSON event log."""
+    stats = {"steps": 0, "input": 0, "output": 0, "peak_ctx": 0, "leaks": []}
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "step_finish":
+            t = event["part"].get("tokens", {})
+            prompt = t.get("input", 0) + t.get("cache", {}).get("read", 0)
+            output = t.get("output", 0) + t.get("reasoning", 0)
+            stats["steps"] += 1
+            stats["input"] += prompt
+            stats["output"] += output
+            stats["peak_ctx"] = max(stats["peak_ctx"], prompt + output)
+        elif event.get("type") == "tool_use":
+            state = event["part"].get("state", {})
+            call = json.dumps(state.get("input", {}), ensure_ascii=False)
+            if LEAK.search(call) or LEAK.search(str(state.get("output", ""))):
+                stats["leaks"].append(call[:300])
+    return stats
+
+
+# ---------- tests ----------
+
+def run_tests(project: Path, lang: str, criteria: list[str], log_path: Path) -> dict:
+    junit = Path(tempfile.mkdtemp(prefix="junit-")) / "junit.xml"
+    code = run_logged(
+        [sys.executable, "-m", "pytest", "stories/tests", "--impl", str(project),
+         "--lang", lang, "--ac", ",".join(criteria), "-q", "-p", "no:cacheprovider",
+         f"--junitxml={junit}"],
+        cwd=REPO, log_path=log_path, timeout=TEST_TIMEOUT_S)
+    result = {"passed": 0, "failed": 0, "failed_tests": [], "timeout": code is None}
+    if junit.exists():
+        for case in ET.parse(junit).iter("testcase"):
+            name = case.get("classname", "").split(".")[-1] + "::" + case.get("name", "")
+            if case.find("failure") is not None or case.find("error") is not None:
+                result["failed"] += 1
+                result["failed_tests"].append(name)
+            elif case.find("skipped") is None:
+                result["passed"] += 1
+        shutil.rmtree(junit.parent, ignore_errors=True)
+    result["ok"] = code == 0 and result["failed"] == 0 and result["passed"] > 0
+    return result
+
+
+# ---------- main ----------
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--model", required=True, help="Ollama model, e.g. gpt-oss:20b")
+    p.add_argument("--frontend", required=True, choices=["vanilla", "react"])
+    p.add_argument("--lang", required=True, choices=["en", "ru"])
+    p.add_argument("--run", type=int, required=True, help="run number, 1 to 3")
+    p.add_argument("--story", required=True, help="story id, e.g. US-01 or US-02a")
+    p.add_argument("--note", default="", help="free text for the log")
+    p.add_argument("--work", type=Path, default=Path.home() / ".cache" / "sdd-rtx3090",
+                   help="folder for the model projects (outside the repo)")
+    p.add_argument("--out", type=Path, default=REPO,
+                   help="where runs/ and local/ go; another folder for trial runs")
+    return p.parse_args()
+
+
+def main() -> int:
+    a = parse_args()
+    ollama_url = os.environ.get("OLLAMA_URL", "").rstrip("/")
+    if not ollama_url:
+        sys.exit("Set OLLAMA_URL, e.g. http://localhost:11434")
+    if not STORY_ID.match(a.story):
+        sys.exit(f"bad story id {a.story}")
+    story_file = REPO / "stories" / a.lang / f"{a.story}.md"
+    if not story_file.exists():
+        sys.exit(f"no story file {story_file}")
+    for name, want in (("specify", SPECKIT_VERSION), ("opencode", OPENCODE_VERSION)):
+        got = version_of(tool(name))
+        if got != want:
+            sys.exit(f"{name} {got} found, the experiment uses {want}")
+
+    combo = f"{a.frontend}-{a.lang}"
+    slug = a.model.replace(":", "_").replace("/", "_")
+    root = a.work.resolve() / slug / combo / f"run{a.run}"
+    project = root / "project"
+    if REPO in project.parents:
+        sys.exit("the work folder must be outside the repo")
+    state_path = root / "state.json"
+    root.mkdir(parents=True, exist_ok=True)
+    if not project.exists():
+        init_project(project, a.frontend, a.lang)
+    state = json.loads(state_path.read_text()) if state_path.exists() else {
+        "closed": [], "attempts": {}}
+
+    if any(c["story"] == a.story for c in state["closed"]):
+        sys.exit(f"{a.story} is already closed in this run")
+    attempt = state["attempts"].get(a.story, 0) + 1
+    if attempt > MAX_ATTEMPTS:
+        sys.exit(f"{a.story} failed {MAX_ATTEMPTS} times: split it")
+    state["attempts"][a.story] = attempt
+    state_path.write_text(json.dumps(state, indent=2))
+
+    story_text = story_file.read_text(encoding="utf-8")
+    criteria = CRITERION.findall(story_text)
+    if not criteria:
+        sys.exit(f"no acceptance criteria found in {story_file}")
+    suffix = a.story[5:]
+    parent_id = a.story[:-1] if suffix else None
+
+    # Start from the last closed story with this story's input in place.
+    base = state["closed"][-1]["tag"] if state["closed"] else "scaffold"
+    git(project, "reset", "-q", "--hard", base)
+    git(project, "clean", "-q", "-fd")
+    (project / "stories").mkdir(exist_ok=True)
+    shutil.copy(story_file, project / "stories" / story_file.name)
+    shutil.copy(REPO / "stories" / a.lang / "CONTRACT.md", project / "stories" / "CONTRACT.md")
+    title = story_text.splitlines()[0].lstrip("# ").strip()
+    old_features = feature_dirs(project)
+    feature = create_feature(project, a.story, title)
+
+    # OpenCode sees only the project config: no global config, skills or CLAUDE.md.
+    xdg = root / "xdg-config"
+    xdg.mkdir(exist_ok=True)
+    # OpenCode takes its working folder from PWD when it is set (as in Git Bash),
+    # not from the process cwd.
+    env = dict(os.environ, OPENCODE_CONFIG=str(REPO / "opencode.json"),
+               OPENCODE_DISABLE_CLAUDE_CODE="1", XDG_CONFIG_HOME=str(xdg),
+               PWD=str(project))
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+
+    log_dir = a.out / "runs" / slug / combo / f"run{a.run}"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"{a.story}-a{attempt}"
+    print(f"{a.model} {combo} run{a.run} {a.story} attempt {attempt}, "
+          f"{len(criteria)} criteria, base {base}")
+
+    spec_tokens = count_tokens(ollama_url, a.model, story_text)
+    started = time.time()
+    stages, outcome, last_stage, leaks = {}, None, None, []
+    for stage in STAGES:
+        last_stage = stage
+        log_path = log_dir / f"{prefix}-{stage}.jsonl"
+        prompt = stage_prompt(project, stage, a.lang, a.story, story_text, feature)
+        repo_before = repo_status()
+        t0 = time.time()
+        code = run_logged(
+            [tool("opencode"), "run", "--standalone", "--auto", "--format", "json",
+             "-m", f"ollama/{a.model}", "--title", f"{prefix} {stage}"],
+            cwd=project, log_path=log_path, timeout=STAGE_TIMEOUT_S[stage],
+            env=env, stdin_text=prompt)
+        stats = read_events(log_path)
+        scrub_home(log_path)
+        stats["duration_s"] = round(time.time() - t0)
+        leaks += stats.pop("leaks")
+        stages[stage] = stats
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "--allow-empty", "-m", f"{prefix} {stage}")
+        print(f"  {stage}: {stats['duration_s']} s, {stats['steps']} steps, "
+              f"peak context {stats['peak_ctx']}, exit {code}")
+
+        escaped = sorted(repo_status() - repo_before)
+        if escaped:
+            outcome = "escaped"
+            print(f"  the agent changed files in the repo: {escaped}")
+        elif code is None:
+            outcome = "timeout"
+        elif code != 0:
+            outcome = "agent_error"
+        elif stage in STAGE_ARTIFACT:
+            if stage == "specify" and not artifact_written(project, feature, "spec.md"):
+                # The agent wrote the spec into a folder of its own: take that folder.
+                own = sorted(d for d in feature_dirs(project) - old_features - {feature}
+                             if artifact_written(project, d, "spec.md"))
+                if own:
+                    shutil.rmtree(project / "specs" / feature)
+                    feature = own[-1]
+                    stats["feature_adopted"] = feature
+            if not artifact_written(project, feature, STAGE_ARTIFACT[stage]):
+                outcome = "no_artifact"
+            elif point_to_feature(project, feature):
+                stats["feature_json_fixed"] = True
+                git(project, "add", "-A")
+                git(project, "commit", "-q", "-m", f"{prefix} {stage}: feature.json restored")
+        if outcome:
+            break
+
+    num_ctx = loaded_context(ollama_url, a.model)
+    tests = None
+    if not outcome and a.frontend == "react":
+        last_stage = "build"
+        log_path = log_dir / f"{prefix}-build.txt"
+        code = run_logged([tool("npm"), "run", "build"], cwd=project / "frontend",
+                          log_path=log_path, timeout=BUILD_TIMEOUT_S)
+        scrub_home(log_path)
+        if code != 0:
+            outcome = "build_failed"
+    if not outcome:
+        last_stage = "test"
+        all_criteria = [c for closed in state["closed"] for c in closed["criteria"]] + criteria
+        log_path = log_dir / f"{prefix}-tests.txt"
+        tests = run_tests(project, a.lang, all_criteria, log_path)
+        scrub_home(log_path)
+        outcome = "pass" if tests["ok"] else ("timeout" if tests["timeout"] else "fail")
+        print(f"  tests: {tests['passed']} passed, {tests['failed']} failed")
+
+    diff_path = log_dir / f"{prefix}.diff"
+    diff_path.write_text(git(project, "diff", base, "HEAD", "--", ".", ":!.specify", ":!.opencode"),
+                         encoding="utf-8")
+    scrub_home(diff_path)
+    if outcome == "pass":
+        tag = f"closed/{a.story}"
+        state["closed"].append({"story": a.story, "criteria": criteria, "tag": tag})
+        state_path.write_text(json.dumps(state, indent=2))
+        export_project(project, a.out / "local" / slug / combo / f"run{a.run}")
+    else:
+        tag = f"attempt/{prefix}"
+    git(project, "tag", "-f", tag)
+
+    record = {
+        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "story_id": a.story, "parent_id": parent_id, "depth": len(suffix),
+        "model": a.model, "frontend": a.frontend, "lang": a.lang, "run": a.run,
+        "num_ctx": num_ctx, "stage": last_stage, "attempt": attempt, "outcome": outcome,
+        "spec_tokens": spec_tokens, "criteria_count": len(criteria),
+        "duration_s": round(time.time() - started),
+        "local_tokens": {"input": sum(s["input"] for s in stages.values()),
+                         "output": sum(s["output"] for s in stages.values())},
+        "peak_ctx": max((s["peak_ctx"] for s in stages.values()), default=0),
+        "stages": stages,
+        "tests": tests and {k: tests[k] for k in ("passed", "failed", "failed_tests")},
+        "leaks": leaks,
+        "claude_tokens": None,
+        "note": a.note,
+    }
+    with open(a.out / "runs" / f"{slug}.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    print(f"{outcome.upper()} at {last_stage}, {record['duration_s']} s, log {log_dir}")
+    if leaks:
+        print(f"WARNING: {len(leaks)} tool calls touched the tests or the repo, see the log")
+    if num_ctx and num_ctx != 32768:
+        print(f"WARNING: the server runs the model with context {num_ctx}, not 32768")
+    return 0 if outcome == "pass" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

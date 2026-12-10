@@ -2,7 +2,7 @@
 
 Эксперимент в области Spec Driven Development (Spec Kit): какого размера должны быть user stories и спеки, чтобы с ними справлялась локальная модель на RTX 3090.
 
-**Статус:** user stories (en, ru) и приёмочные тесты написаны; следующий шаг — каркас и reference-имплементация.
+**Статус:** stories, тесты, каркас и reference готовы; reference проходит все 39 тестов в трёх комбинациях. Скрипт прогона story через Spec Kit готов и проверен: на живых моделях — этапы specify и plan, провалы и таймауты; заглушкой вместо OpenCode — закрытие story, регрессия и сборка `react`. Следующий шаг — первые прогоны локальных моделей.
 
 ## Вопрос
 
@@ -17,7 +17,11 @@
   - ~~`qwen2.5-coder:14b`~~ — выбыла: не прошла проверку tool calling (см. ниже)
 - Контекст: 32768 токенов, пишется в лог; обе модели при нём целиком на GPU (`gpt-oss` 12.9 ГБ, `qwen3-coder` 21.7 ГБ). OpenCode ходит в Ollama через OpenAI-совместимый API, где размер контекста задаёт сервер, а не запрос
 - Агент-харнесс для локальной модели: OpenCode 2.2.7, конфиг [opencode.json](opencode.json), запуск `opencode run --standalone --auto` из venv проекта
-- Spec Kit (`specify`) 0.12.14
+  - модель видит только конфиг проекта: глобальный конфиг OpenCode отключён (`XDG_CONFIG_HOME` на пустую папку), `~/.claude/CLAUDE.md` тоже (`OPENCODE_DISABLE_CLAUDE_CODE=1`), скиллы запрещены. Без этого личные настройки машины добавляли около 2800 токенов к системному промпту и меняли компакцию контекста
+  - системный промпт OpenCode с описанием инструментов — около 4600 токенов из 32768
+  - чтение файлов вне проекта запрещено (`external_directory: deny`), интернет тоже (`webfetch: deny`). Через shell модель технически может выйти из папки, поэтому проекты лежат вне репо, а скрипт ищет в вызовах инструментов обращения к тестам и к репо и пишет их в поле `leaks`
+  - температура и seed не фиксируются: три прогона должны различаться, иначе «2 из 3» не имеет смысла
+- Spec Kit (`specify`) 0.12.14, `specify init --integration opencode --script sh`: OpenCode и на Windows выполняет команды в bash. Команды Spec Kit не меняются; constitution — своя для каждой комбинации, в [speckit/constitution/](speckit/constitution/)
 - Проверка tool calling ([scripts/smoke_test.py](scripts/smoke_test.py), 2026-12-09, задача «создай `add.py`, тест к нему, запусти pytest»):
   - `gpt-oss:20b` — прошла, 43 с, тест зелёный
   - `qwen3-coder:latest` — прошла, 92 с, тест зелёный
@@ -33,7 +37,8 @@
 - Бэкенд: Python 3.13, FastAPI, pydantic 2, `sqlite3` из стандартной библиотеки, без ORM
 - Фронтенд, два варианта на одних и тех же stories и одном бэкенде:
   - `vanilla` — статические HTML, CSS и JS без сборки
-  - `react` — React + Vite на JavaScript (JSX), без TypeScript; собранный `dist/` отдаёт FastAPI. Каркас (`package.json`, `package-lock.json`, `vite.config.js`) готовит Claude и замораживает
+  - `react` — React 19.3.1 + Vite 8.4.2 на JavaScript (JSX), без TypeScript; собранный `dist/` отдаёт FastAPI. `package.json`, `package-lock.json` и `vite.config.js` заморожены
+- Каркас в [scaffold/](scaffold/) — с него начинает каждая модель: заготовка `app/main.py` (FastAPI, подключение к SQLite, отдача интерфейса) и пустой интерфейс; для `react` — Vite-проект с закреплёнными версиями
 - Приёмочные тесты, общие для обоих вариантов:
   - API — pytest и httpx поверх HTTP против запущенного сервера
   - UI — Playwright (pytest-playwright, headless Chromium). Тесты ищут элементы по подписям и ролям (`get_by_label`, `get_by_role`), а не по разметке; нужные подписи кнопок и полей заданы в самой story
@@ -45,8 +50,8 @@
 ## Протокол
 
 1. Claude пишет user stories и black-box приёмочные тесты (API). После этого они заморожены.
-2. Claude в отдельной сессии делает reference-имплементацию через Spec Kit. Она подтверждает, что stories и тесты выполнимы.
-3. Локальная модель проходит по каждой story этапы Spec Kit: specify → plan → tasks → implement.
+2. Claude делает reference-имплементацию. Она подтверждает, что stories и тесты выполнимы. Reference написан напрямую по stories, без артефактов Spec Kit; прогон Claude через Spec Kit как базовая линия для сравнения — отдельный шаг.
+3. Локальная модель проходит по каждой story этапы Spec Kit: specify → plan → tasks → implement. Каждый этап — новая сессия OpenCode, этапы связаны только артефактами в `specs/`. `opencode run` не раскрывает слеш-команды, поэтому скрипт сам подставляет story в шаблон команды Spec Kit вместо `$ARGUMENTS`, как это делает интерактивный OpenCode. Единственное вмешательство в Spec Kit — служебная часть specify. Перед этапом скрипт сам запускает штатный `create-new-feature.sh`: он создаёт `specs/NNN-us-xx/` с шаблоном спеки и `.specify/feature.json`; модель получает папку через штатный параметр `SPECIFY_FEATURE_DIRECTORY`. Если модель потом испортит `feature.json`, скрипт его восстанавливает (в логе — `feature_json_fixed`). Если модель написала спеку не в выданную папку, а в свою новую, скрипт принимает её папку (`feature_adopted`): так в пробном прогоне сделал `qwen3-coder`. Без этого команда specify поручает создание папки модели, и в пробных прогонах `gpt-oss:20b` провалил это три раза из трёх: `feature.json` не там или нигде, пустой файл вместо папки. Такой провал не зависит от размера story и заслонил бы вопрос эксперимента. Этап засчитывается, только если `spec.md`, `plan.md` и `tasks.md` отличаются от шаблонов Spec Kit. Таймауты: specify, plan и tasks — по 15 минут, implement — 40 минут.
 4. Story закрыта, если проходят её приёмочные тесты и тесты всех ранее закрытых stories (регрессия). Тесты, написанные самой моделью, не считаются.
 5. Провал — это красные тесты, таймаут или зацикливание. После 3 провалов Claude делит story на 2+ меньших, и они идут с шага 3. Глубина разбиения — не более 3.
 6. Claude не правит код и спеки локальной модели, он только делит stories и ведёт лог.
@@ -59,20 +64,27 @@
 
 ## Лог
 
-`runs/<дата>-<модель>.jsonl`, одна строка на попытку:
+`runs/<модель>.jsonl`, одна строка на попытку:
 
-`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `num_ctx`, `stage`, `attempt`, `outcome`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `claude_tokens`, `note`
+`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `run`, `num_ctx`, `stage`, `attempt`, `outcome`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `peak_ctx`, `stages`, `tests`, `leaks`, `claude_tokens`, `note`
 
-`claude_tokens` нужны, чтобы посчитать цену оркестрации и сравнить её с ценой reference.
+- `stage` — этап, на котором попытка закончилась (`specify` … `implement`, `build`, `test`); `outcome` — `pass`, `fail`, `timeout`, `no_artifact` (этап не создал `spec.md`, `plan.md` или `tasks.md`), `agent_error`, `build_failed`
+- `spec_tokens` — токены story в токенизаторе самой модели (Ollama `prompt_eval_count`); `num_ctx` — контекст, с которым сервер реально загрузил модель (`/api/ps`)
+- `peak_ctx` — наибольшее заполнение контекста за шаг: показывает, упёрлась ли модель в 32768
+- `claude_tokens` вписывает Claude для stories, полученных разбиением: это цена оркестрации, её сравниваем с ценой reference
+
+Рядом, в `runs/<модель>/<комбинация>/run<N>/`, — сырые логи OpenCode по этапам, вывод тестов и diff попытки.
 
 ## Структура репо
 
 - `stories/en/`, `stories/ru/` — user stories `US-01`…`US-06` и общий контракт (`CONTRACT.md`) на английском и на русском
 - `stories/tests/` — приёмочные тесты, общие для обоих языков, по одному на каждый критерий (39 штук); язык подписей выбирается флагом `--lang`. Каждый тест помечен id критерия, например `@pytest.mark.ac("US-03.2")`, поэтому при разбиении story её дочерние stories получают подмножество тех же тестов
-- `reference/<вариант>-<язык>/` — имплементация Claude (`vanilla-en`, `vanilla-ru`, `react-en`)
-- `local/<модель>/<вариант>-<язык>/` — спеки и код локальных моделей
+- `scaffold/vanilla/`, `scaffold/react/` — каркас, с которого стартуют модели
+- `reference/<вариант>-<язык>/` — имплементация Claude (`vanilla-en`, `vanilla-ru`, `react-en`), проходит все приёмочные тесты
+- `speckit/constitution/` — constitution Spec Kit для каждой комбинации
+- `local/<модель>/<вариант>-<язык>/run<N>/` — спеки и код локальной модели после последней закрытой story
 - `runs/` — логи, коммитятся в репо
-- `scripts/` — скрипты запуска
+- `scripts/` — проверка tool calling (`smoke_test.py`) и прогон story (`run_story.py`)
 
 ## Как повторить
 
@@ -82,7 +94,8 @@
 2. В клоне репо: `uv venv .venv --python 3.13` и `uv pip install --python .venv -r requirements.txt`, затем активировать venv и поставить браузер для UI-тестов: `python -m playwright install chromium`.
 3. Указать адрес Ollama: `export OLLAMA_URL=http://<host>:11434` (PowerShell: `$env:OLLAMA_URL = "..."`).
 4. Проверить tool calling: `python scripts/smoke_test.py gpt-oss:20b`. Должно быть `PASS`.
-5. Прогнать приёмочные тесты на имплементации: `pytest stories/tests --impl <папка имплементации> --lang ru --story US-01,US-02` (или `--ac US-03.1,US-03.4` для отдельных критериев; `--lang` по умолчанию `en`). Каждый тест поднимает свой сервер с пустой базой; для `react` сначала `npm run build`.
+5. Прогнать приёмочные тесты на имплементации: `pytest stories/tests --impl <папка имплементации> --lang ru --story US-01,US-02` (или `--ac US-03.1,US-03.4` для отдельных критериев; `--lang` по умолчанию `en`). Каждый тест поднимает свой сервер с пустой базой; для `react` сначала `npm ci` и `npm run build` в `frontend/`. Проверка на эталоне: `pytest stories/tests --impl reference/vanilla-en` — 39 passed, около 80 секунд.
+6. Прогнать story на модели: `python scripts/run_story.py --model gpt-oss:20b --frontend vanilla --lang en --run 1 --story US-01`. Нужен `specify` 0.12.14 в PATH. Проект модели создаётся в `~/.cache/sdd-rtx3090/` (`--work`), это git-репо: каждая попытка начинается с последней закрытой story, каждый этап — коммит. Stories идут по порядку; после трёх провалов скрипт откажется запускать story снова — её нужно разбить. Дочерние stories называются `US-02a`, `US-02b` (следующий уровень — `US-02ab`) и перечисляют свои критерии в том же формате `- **US-02.3** …`. Для пробных прогонов — `--out <папка>`, чтобы не писать в `runs/` и `local/`.
 
 Работу Claude-оркестратора точно не повторить: она недетерминирована. Поэтому все stories, включая полученные разбиением, лежат в `stories/` — на них можно прогнать локальные модели без Claude.
 
