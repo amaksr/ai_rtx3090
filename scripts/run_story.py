@@ -361,7 +361,9 @@ def read_events(log_path: Path) -> dict:
 def run_tests(project: Path, lang: str, criteria: list[str], log_path: Path) -> dict:
     junit = Path(tempfile.mkdtemp(prefix="junit-")) / "junit.xml"
     code = run_logged(
-        [sys.executable, "-m", "pytest", "stories/tests", "--impl", str(project),
+        # --impl=<path> in one argument: pytest takes a separate argument for a test path
+        # and would load the conftest.py the model wrote in its project.
+        [sys.executable, "-m", "pytest", "stories/tests", f"--impl={project}",
          "--lang", lang, "--ac", ",".join(criteria), "-q", "-p", "no:cacheprovider",
          f"--junitxml={junit}"],
         cwd=REPO, log_path=log_path, timeout=TEST_TIMEOUT_S)
