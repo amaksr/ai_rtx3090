@@ -2,7 +2,7 @@
 
 Эксперимент в области Spec Driven Development (Spec Kit): какого размера должны быть user stories и спеки, чтобы с ними справлялась локальная модель на RTX 3090.
 
-**Статус:** stories, тесты, каркас и reference готовы; reference проходит все 39 тестов в трёх комбинациях. Скрипт прогона story через Spec Kit готов и проверен: на живых моделях — этапы specify и plan, провалы и таймауты; заглушкой вместо OpenCode — закрытие story, регрессия и сборка `react`. Следующий шаг — первые прогоны локальных моделей.
+**Статус:** stories, тесты, каркас и reference готовы; reference проходит все 39 тестов в трёх комбинациях. Скрипт прогона story через Spec Kit готов; прогоны идут в Docker на машине с Ollama. Первые пробные прогоны US-01 выявили путаницу моделей в путях и структуре проекта; по ним добавлены граница этапов, `AGENTS.md`, дерево проекта в конституции и песочница Docker. Прогоны US-01 до этих изменений удалены.
 
 ## Вопрос
 
@@ -16,12 +16,14 @@
   - `gpt-oss:20b` — 20.9B, MXFP4, 13.8 ГБ, дайджест `f38aa0c53da5`
   - ~~`qwen2.5-coder:14b`~~ — выбыла: не прошла проверку tool calling (см. ниже)
 - Контекст: 32768 токенов, пишется в лог; обе модели при нём целиком на GPU (`gpt-oss` 12.9 ГБ, `qwen3-coder` 21.7 ГБ). OpenCode ходит в Ollama через OpenAI-совместимый API, где размер контекста задаёт сервер, а не запрос
-- Агент-харнесс для локальной модели: OpenCode 2.2.7, конфиг [opencode.json](opencode.json), запуск `opencode run --standalone --auto` из venv проекта
+- Агент-харнесс для локальной модели: OpenCode 2.2.7, конфиг [opencode.json](opencode.json), запуск `opencode run --standalone --auto`
+  - песочница: каждый этап — отдельный контейнер Docker из [docker/Dockerfile](docker/Dockerfile) (Debian, Python 3.13, Node.js 24, OpenCode, Spec Kit, пакеты из `requirements.txt`, Chromium). В контейнер смонтирован только проект модели, в `/workspace`: пути у всех прогонов одинаковые, короткие и в стиле Linux, а репо с тестами агенту физически недоступно. Приёмочные тесты идут в другом контейнере того же образа, куда смонтированы проект и `stories/tests`, без сети. Git проекта ведёт скрипт на хосте. Первые пробы шли на Windows без песочницы: `gpt-oss:20b` путался в путях (`\.specify\…` от корня диска, `../.specify`, запуск bash-скрипта через `cmd /c`), а машина дважды упала с ошибкой памяти
   - модель видит только конфиг проекта: глобальный конфиг OpenCode отключён (`XDG_CONFIG_HOME` на пустую папку), `~/.claude/CLAUDE.md` тоже (`OPENCODE_DISABLE_CLAUDE_CODE=1`), скиллы запрещены. Без этого личные настройки машины добавляли около 2800 токенов к системному промпту и меняли компакцию контекста
   - системный промпт OpenCode с описанием инструментов — около 4600 токенов из 32768
   - чтение файлов вне проекта запрещено (`external_directory: deny`), интернет тоже (`webfetch: deny`). Через shell модель технически может выйти из папки, поэтому проекты лежат вне репо, а скрипт ищет в вызовах инструментов обращения к тестам и к репо и пишет их в поле `leaks`
   - температура и seed не фиксируются: три прогона должны различаться, иначе «2 из 3» не имеет смысла
-- Spec Kit (`specify`) 0.12.14, `specify init --integration opencode --script sh`: OpenCode и на Windows выполняет команды в bash. Команды Spec Kit не меняются; constitution — своя для каждой комбинации, в [speckit/constitution/](speckit/constitution/)
+- Spec Kit (`specify`) 0.12.14, `specify init --integration opencode --script sh`. Команды Spec Kit не меняются; constitution — своя для каждой комбинации, в [speckit/constitution/](speckit/constitution/). Конституция задаёт дерево проекта (`app/main.py`, `app/db.py`, `app/routes.py`, без `src/`): шаблон плана Spec Kit предлагает `src/`, и `qwen3-coder` в пробном прогоне положил туда весь код, не тронув `app/main.py`
+- `AGENTS.md` в корне проекта ([speckit/agents/](speckit/agents/)), OpenCode читает его в каждой сессии: корень проекта — рабочая папка, пути относительные через `/`, `.specify/` открывать по точному пути, скрипты Spec Kit — через `bash`, то же дерево проекта. Файлы, которые кладёт скрипт (`.specify/`, `.opencode/`, `AGENTS.md`), не входят в diff и экспорт
 - Проверка tool calling ([scripts/smoke_test.py](scripts/smoke_test.py), 2026-12-09, задача «создай `add.py`, тест к нему, запусти pytest»):
   - `gpt-oss:20b` — прошла, 43 с, тест зелёный
   - `qwen3-coder:latest` — прошла, 92 с, тест зелёный
@@ -38,7 +40,7 @@
 - Фронтенд, два варианта на одних и тех же stories и одном бэкенде:
   - `vanilla` — статические HTML, CSS и JS без сборки
   - `react` — React 19.3.1 + Vite 8.4.2 на JavaScript (JSX), без TypeScript; собранный `dist/` отдаёт FastAPI. `package.json`, `package-lock.json` и `vite.config.js` заморожены
-- Каркас в [scaffold/](scaffold/) — с него начинает каждая модель: заготовка `app/main.py` (FastAPI, подключение к SQLite, отдача интерфейса) и пустой интерфейс; для `react` — Vite-проект с закреплёнными версиями
+- Каркас в [scaffold/](scaffold/) — с него начинает каждая модель: `app/main.py` (FastAPI, отдача интерфейса), `app/db.py` (подключение к SQLite), `app/routes.py` (пустой `APIRouter` с префиксом `/api`, подключён в `main.py`) и пустой интерфейс; для `react` — Vite-проект с закреплёнными версиями
 - Приёмочные тесты, общие для обоих вариантов:
   - API — pytest и httpx поверх HTTP против запущенного сервера
   - UI — Playwright (pytest-playwright, headless Chromium). Тесты ищут элементы по подписям и ролям (`get_by_label`, `get_by_role`), а не по разметке; нужные подписи кнопок и полей заданы в самой story
@@ -75,10 +77,12 @@
 
 `runs/<модель>.jsonl`, одна строка на попытку:
 
-`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `run`, `num_ctx`, `stage`, `attempt`, `outcome`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `peak_ctx`, `stages`, `tests`, `leaks`, `claude_tokens`, `note`
+`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `run`, `num_ctx`, `stage`, `attempt`, `outcome`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `peak_ctx`, `stages`, `tests`, `layout`, `stray_py`, `sandbox`, `leaks`, `claude_tokens`, `note`
 
 - `stage` — этап, на котором попытка закончилась (`specify` … `implement`, `build`, `test`); `outcome` — `pass`, `fail`, `timeout`, `no_artifact` (этап не создал `spec.md`, `plan.md` или `tasks.md`), `agent_error`, `build_failed`
 - `stages.<этап>` — шаги, токены, длительность и `exit`: код выхода OpenCode, `null` при таймауте, `stopped`, если сессию остановил скрипт; для specify, plan и tasks — `overrun`, список откаченных файлов
+- `layout` — куда попытка положила код: `ok` — изменён `app/`, `wrong` — `app/` не тронут, а Python-файлы появились в другом месте (`src/`, `backend/`), `none` — кода нет; `stray_py` — Python-файлы вне `app/` и `tests/`. Это измерение, на исход попытки оно не влияет
+- `sandbox` — `docker` или `none` (локальный запуск без песочницы)
 - `spec_tokens` — токены story в токенизаторе самой модели (Ollama `prompt_eval_count`); `num_ctx` — контекст, с которым сервер реально загрузил модель (`/api/ps`)
 - `peak_ctx` — наибольшее заполнение контекста за шаг: показывает, упёрлась ли модель в 32768
 - `claude_tokens` вписывает Claude для stories, полученных разбиением: это цена оркестрации, её сравниваем с ценой reference
@@ -91,21 +95,23 @@
 - `stories/tests/` — приёмочные тесты, общие для обоих языков, по одному на каждый критерий (39 штук); язык подписей выбирается флагом `--lang`. Каждый тест помечен id критерия, например `@pytest.mark.ac("US-03.2")`, поэтому при разбиении story её дочерние stories получают подмножество тех же тестов
 - `scaffold/vanilla/`, `scaffold/react/` — каркас, с которого стартуют модели
 - `reference/<вариант>-<язык>/` — имплементация Claude (`vanilla-en`, `vanilla-ru`, `react-en`), проходит все приёмочные тесты
-- `speckit/constitution/` — constitution Spec Kit для каждой комбинации
+- `speckit/constitution/` — constitution Spec Kit для каждой комбинации; `speckit/agents/` — `AGENTS.md` для проекта модели
+- `docker/Dockerfile` — песочница для агента и тестов
 - `local/<модель>/<вариант>-<язык>/run<N>/` — спеки и код локальной модели после последней закрытой story
 - `runs/` — логи, коммитятся в репо
 - `scripts/` — проверка tool calling (`smoke_test.py`) и прогон story (`run_story.py`)
 
 ## Как повторить
 
-Нужно: GPU с 24 ГБ VRAM, [Ollama](https://ollama.com), [uv](https://docs.astral.sh/uv/), Node.js 24, [OpenCode](https://opencode.ai) 2.2.7.
+Нужно: GPU с 24 ГБ VRAM, [Ollama](https://ollama.com), Docker и Python 3.11+ для скрипта прогона (Linux; мы гоняем его на той же машине, где Ollama). Для шагов 4 и 5 без Docker — [uv](https://docs.astral.sh/uv/), Node.js 24, [OpenCode](https://opencode.ai) 2.2.7.
 
 1. На машине с Ollama: задать контекст `OLLAMA_CONTEXT_LENGTH=32768` и скачать модели (`ollama pull gpt-oss:20b`, `ollama pull qwen3-coder`). Сверить дайджесты с разделом «Условия» (`ollama list`): с другой версией модели результаты несравнимы.
 2. В клоне репо: `uv venv .venv --python 3.13` и `uv pip install --python .venv -r requirements.txt`, затем активировать venv и поставить браузер для UI-тестов: `python -m playwright install chromium`.
 3. Указать адрес Ollama: `export OLLAMA_URL=http://<host>:11434` (PowerShell: `$env:OLLAMA_URL = "..."`).
 4. Проверить tool calling: `python scripts/smoke_test.py gpt-oss:20b`. Должно быть `PASS`.
 5. Прогнать приёмочные тесты на имплементации: `pytest stories/tests --impl <папка имплементации> --lang ru --story US-01,US-02` (или `--ac US-03.1,US-03.4` для отдельных критериев; `--lang` по умолчанию `en`). Каждый тест поднимает свой сервер с пустой базой; для `react` сначала `npm ci` и `npm run build` в `frontend/`. Проверка на эталоне: `pytest stories/tests --impl reference/vanilla-en` — 39 passed, около 80 секунд.
-6. Прогнать story на модели: `python scripts/run_story.py --model gpt-oss:20b --frontend vanilla --lang en --run 1 --story US-01`. Нужен `specify` 0.12.14 в PATH. Проект модели создаётся в `~/.cache/sdd-rtx3090/` (`--work`), это git-репо: каждая попытка начинается с последней закрытой story, каждый этап — коммит. Stories идут по порядку; после трёх провалов скрипт откажется запускать story снова — её нужно разбить. Дочерние stories называются `US-02a`, `US-02b` (следующий уровень — `US-02ab`) и перечисляют свои критерии в том же формате `- **US-02.3** …`. Для пробных прогонов — `--out <папка>`, чтобы не писать в `runs/` и `local/`.
+6. Собрать песочницу: `docker build -t sdd-rtx3090 -f docker/Dockerfile .`. Скрипту прогона нужен только `httpx`: `python3 -m venv .venv-runner && .venv-runner/bin/pip install httpx==0.28.1`.
+7. Прогнать story на модели: `.venv-runner/bin/python scripts/run_story.py --model gpt-oss:20b --frontend vanilla --lang en --run 1 --story US-01` (`OLLAMA_URL=http://localhost:11434`, контейнеры работают в сети хоста). Без Docker — `--sandbox none`, тогда нужны `specify` 0.12.14 и `opencode` 2.2.7 в PATH. Проект модели создаётся в `~/.cache/sdd-rtx3090/` (`--work`), это git-репо: каждая попытка начинается с последней закрытой story, каждый этап — коммит. Stories идут по порядку; после трёх провалов скрипт откажется запускать story снова — её нужно разбить. Дочерние stories называются `US-02a`, `US-02b` (следующий уровень — `US-02ab`) и перечисляют свои критерии в том же формате `- **US-02.3** …`. Для пробных прогонов — `--out <папка>`, чтобы не писать в `runs/` и `local/`.
 
 Работу Claude-оркестратора точно не повторить: она недетерминирована. Поэтому все stories, включая полученные разбиением, лежат в `stories/` — на них можно прогнать локальные модели без Claude.
 

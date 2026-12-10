@@ -18,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_TOOL_BIN_DIR=/usr/local/bin
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git curl ca-certificates xz-utils \
+    && apt-get install -y --no-install-recommends git curl ca-certificates xz-utils libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js 24, the version the runs on Windows used.
