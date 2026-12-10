@@ -1,15 +1,16 @@
 """Tool-calling check: can a local model create files and run pytest through OpenCode?
 
-Usage (from the activated project venv):
+Usage (with OLLAMA_URL set, e.g. http://localhost:11434):
     python scripts/smoke_test.py gpt-oss:20b
+    python scripts/smoke_test.py gpt-oss:20b --sandbox none   # without Docker
 
-Needs the OLLAMA_URL environment variable, e.g. http://localhost:11434.
+OpenCode runs in the same sandbox as the story runs (see run_story.Sandbox).
 The OpenCode event log is saved to runs/smoke/. Exit code 0 means the model passed.
 """
 
+import argparse
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -17,8 +18,8 @@ from datetime import datetime
 from pathlib import Path
 
 from common import scrub_home
+from run_story import REPO, Sandbox
 
-REPO = Path(__file__).resolve().parent.parent
 PROMPT = (
     "Create a file add.py with a function add(a, b) that returns a + b. "
     "Create test_add.py with a pytest test for it. "
@@ -28,47 +29,34 @@ TIMEOUT_S = 420
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(__doc__)
-        return 2
-    model = sys.argv[1]
-
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("model")
+    p.add_argument("--sandbox", choices=["docker", "none"], default="docker")
+    p.add_argument("--image", default="sdd-rtx3090")
+    a = p.parse_args()
     if not os.environ.get("OLLAMA_URL"):
         print("Set OLLAMA_URL, e.g. http://localhost:11434")
         return 2
-    opencode = shutil.which("opencode")
-    if not opencode:
-        print("opencode not found in PATH")
-        return 2
 
-    workdir = Path(tempfile.mkdtemp(prefix="smoke-"))
-
-    # Only the project config: no global OpenCode config, skills or CLAUDE.md.
-    # OpenCode takes its working folder from PWD when it is set (as in Git Bash).
-    # The agent must see the project venv's python and pytest first.
-    env = dict(os.environ, OPENCODE_CONFIG=str(REPO / "opencode.json"),
-               OPENCODE_DISABLE_CLAUDE_CODE="1",
-               XDG_CONFIG_HOME=tempfile.mkdtemp(prefix="smoke-xdg-"),
-               PWD=str(workdir))
-    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+    tmp = Path(tempfile.mkdtemp(prefix="smoke-"))
+    workdir = tmp / "project"
+    workdir.mkdir()
+    sb = Sandbox(a.sandbox, a.image, tmp / "home")
     log_dir = REPO / "runs" / "smoke"
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    log_path = log_dir / f"{stamp}-{model.replace(':', '_')}.jsonl"
+    log_path = log_dir / f"{stamp}-{a.model.replace(':', '_')}.jsonl"
 
-    print(f"model:   {model}")
-    print(f"workdir: {workdir}")
+    print(f"model:   {a.model}")
+    print(f"sandbox: {a.sandbox}")
     start = time.time()
-    with open(log_path, "w", encoding="utf-8") as log:
-        try:
-            subprocess.run(
-                [opencode, "run", "--standalone", "--auto", "--format", "json",
-                 "-m", f"ollama/{model}", PROMPT],
-                cwd=workdir, env=env, stdout=log, stderr=subprocess.STDOUT,
-                timeout=TIMEOUT_S,
-            )
-        except subprocess.TimeoutExpired:
-            print(f"timeout after {TIMEOUT_S} s")
+    code = sb.run_logged(
+        ["opencode", "run", "--standalone", "--auto", "--format", "json",
+         "-m", f"ollama/{a.model}", PROMPT],
+        workdir, log_path, TIMEOUT_S, env=sb.opencode_env(workdir),
+        mounts=sb.opencode_mounts())
+    if code is None:
+        print(f"timeout after {TIMEOUT_S} s")
     seconds = round(time.time() - start)
     scrub_home(log_path)
 
@@ -76,11 +64,9 @@ def main() -> int:
     files_ok = (workdir / "add.py").exists() and (workdir / "test_add.py").exists()
     tests_ok = False
     if files_ok:
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q"],
-            cwd=workdir, capture_output=True, text=True,
-        )
-        tests_ok = result.returncode == 0
+        test_log = tmp / "pytest.txt"
+        tests_ok = sb.run_logged(["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+                                 workdir, test_log, 120, network="none") == 0
 
     passed = files_ok and tests_ok
     print(f"seconds: {seconds}")
@@ -88,6 +74,7 @@ def main() -> int:
     print(f"pytest:  {'green' if tests_ok else 'not green'}")
     print(f"log:     {log_path.relative_to(REPO)}")
     print("PASS" if passed else "FAIL")
+    shutil.rmtree(tmp, ignore_errors=True)
     return 0 if passed else 1
 
 
