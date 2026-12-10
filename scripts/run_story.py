@@ -46,6 +46,9 @@ SPECKIT_VERSION = "0.12.14"
 OPENCODE_VERSION = "2.2.7"
 STAGES = ["specify", "plan", "tasks", "implement"]
 STAGE_TIMEOUT_S = {"specify": 900, "plan": 900, "tasks": 900, "implement": 2400}
+# Stage time limits are multiplied by this for slow models. qwen3.8:27b is dense:
+# at the base limits it ran out of time in plan, tasks and implement (2026-12-10).
+TIME_SCALE = {"qwen3.8:27b": 2.5}
 BUILD_TIMEOUT_S = 300
 TEST_TIMEOUT_S = 1800
 MAX_ATTEMPTS = 3
@@ -592,11 +595,12 @@ def main() -> int:
     git(project, "commit", "-q", "-m", f"{prefix} input")
 
     env = sb.opencode_env(project)
+    time_scale = TIME_SCALE.get(a.model, 1)
 
     log_dir = a.out / "runs" / slug / combo / f"run{a.run}"
     log_dir.mkdir(parents=True, exist_ok=True)
     print(f"{a.model} {combo} run{a.run} {a.story} attempt {attempt}, "
-          f"{len(criteria)} criteria, base {base}")
+          f"{len(criteria)} criteria, base {base}, time limits x{time_scale}")
 
     spec_tokens = count_tokens(ollama_url, a.model, story_text)
     started = time.time()
@@ -618,7 +622,8 @@ def main() -> int:
         code = sb.run_logged(
             ["opencode", "run", "--standalone", "--auto", "--format", "json",
              "-m", f"ollama/{a.model}", "--title", f"{prefix} {stage}"],
-            project, log_path, STAGE_TIMEOUT_S[stage], env=env, mounts=sb.opencode_mounts(),
+            project, log_path, round(STAGE_TIMEOUT_S[stage] * time_scale), env=env,
+            mounts=sb.opencode_mounts(),
             stdin_text=prompt, stop_when=ran_ahead if doc_stage else None)
         stats = read_events(log_path)
         scrub_home(log_path)
@@ -710,7 +715,7 @@ def main() -> int:
         "stages": stages,
         "tests": tests and {k: tests[k] for k in ("passed", "failed", "failed_tests")},
         "layout": layout and layout["layout"], "stray_py": layout and layout["stray_py"],
-        "sandbox": a.sandbox,
+        "sandbox": a.sandbox, "time_scale": time_scale,
         "leaks": leaks,
         "claude_tokens": None,
         "note": a.note,
