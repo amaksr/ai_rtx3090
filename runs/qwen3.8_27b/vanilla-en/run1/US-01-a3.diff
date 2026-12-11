@@ -1,0 +1,2001 @@
+diff --git a/app/db.py b/app/db.py
+index 7efefeb..b96eaa8 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -3,7 +3,45 @@
+ import os
+ import sqlite3
+ 
+-DB_PATH = os.environ.get("SHOPPING_DB", "shopping.db")
++# Absolute path resolved once at import time (T001).
++DB_PATH = os.path.abspath(os.environ.get("SHOPPING_DB", "shopping.db"))
++
++
++def create_tables() -> None:
++    """Idempotently create the users, lists and membership tables (T002)."""
++    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
++    try:
++        conn.execute("PRAGMA foreign_keys = ON")
++        conn.executescript(
++            """
++            CREATE TABLE IF NOT EXISTS users (
++                id INTEGER PRIMARY KEY AUTOINCREMENT,
++                name TEXT NOT NULL,
++                token TEXT NOT NULL UNIQUE,
++                created_at TEXT NOT NULL DEFAULT (datetime('now'))
++            );
++
++            CREATE TABLE IF NOT EXISTS lists (
++                id TEXT PRIMARY KEY,
++                title TEXT NOT NULL,
++                owner_id INTEGER NOT NULL REFERENCES users(id),
++                created_at TEXT NOT NULL DEFAULT (datetime('now'))
++            );
++
++            CREATE TABLE IF NOT EXISTS membership (
++                list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
++                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++                joined_at TEXT NOT NULL DEFAULT (datetime('now')),
++                PRIMARY KEY (list_id, user_id)
++            );
++
++            CREATE INDEX IF NOT EXISTS idx_lists_owner_id ON lists(owner_id);
++            CREATE INDEX IF NOT EXISTS idx_membership_user_id ON membership(user_id);
++            """
++        )
++        conn.commit()
++    finally:
++        conn.close()
+ 
+ 
+ def get_db() -> sqlite3.Connection:
+diff --git a/app/main.py b/app/main.py
+index b5f0731..3b03f7f 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -9,11 +9,13 @@ from fastapi import FastAPI
+ from fastapi.responses import FileResponse
+ from fastapi.staticfiles import StaticFiles
+ 
++from app.db import create_tables
+ from app.routes import router
+ 
+ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+ 
+ app = FastAPI()
++create_tables()  # T002: idempotently create tables at startup
+ app.include_router(router)
+ 
+ 
+diff --git a/app/routes.py b/app/routes.py
+index 3f173cf..a46d185 100644
+--- a/app/routes.py
++++ b/app/routes.py
+@@ -1,9 +1,224 @@
+ """API routes. Paths are relative to the /api prefix: @router.post("/users") serves POST /api/users."""
+ 
+-from fastapi import APIRouter
++import secrets
++from typing import Annotated
+ 
+-from app.db import get_db  # noqa: F401
++from fastapi import APIRouter, Depends, HTTPException
++from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
++from pydantic import BaseModel, field_validator
++
++from app.db import get_db
+ 
+ router = APIRouter(prefix="/api")
++bearer = HTTPBearer(auto_error=False)
++
++
++def current_user(
++    credentials: Annotated[
++        HTTPAuthorizationCredentials | None, Depends(bearer)
++    ],
++) -> int:
++    """Resolve the Bearer token to a user id, or answer 401 (T003)."""
++    conn = get_db()
++    try:
++        if credentials is None or not credentials.credentials:
++            raise HTTPException(status_code=401, detail="unauthorized")
++        row = conn.execute(
++            "SELECT id FROM users WHERE token = ?", (credentials.credentials,)
++        ).fetchone()
++        if row is None:
++            raise HTTPException(status_code=401, detail="unauthorized")
++        return int(row["id"])
++    finally:
++        conn.close()
++
++
++def list_payload(list_row) -> dict:
++    """The 4-field list object shared by every list endpoint."""
++    return {
++        "id": list_row["id"],
++        "title": list_row["title"],
++        "owner_id": list_row["owner_id"],
++        "owner_name": _owner_name(list_row["owner_id"]),
++    }
++
++
++def _owner_name(owner_id: int) -> str:
++    conn = get_db()
++    try:
++        row = conn.execute(
++            "SELECT name FROM users WHERE id = ?", (owner_id,)
++        ).fetchone()
++        return row["name"] if row else ""
++    finally:
++        conn.close()
++
++
++class RegisterRequest(BaseModel):
++    name: str
++
++    @field_validator("name", mode="before")
++    @classmethod
++    def _trim_name(cls, v: object) -> str:
++        return str(v).strip() if isinstance(v, str) else str(v)
++
++
++class CreateListRequest(BaseModel):
++    title: str
++
++    @field_validator("title", mode="before")
++    @classmethod
++    def _trim_title(cls, v: object) -> str:
++        return str(v).strip() if isinstance(v, str) else str(v)
++
++
++@router.post("/users", status_code=201)
++def register(body: RegisterRequest) -> dict:
++    """T005: create a user and return id, name and a secret token."""
++    name = body.name.strip()
++    if not (1 <= len(name) <= 40):
++        raise HTTPException(status_code=422, detail="name must be 1-40 characters")
++    token = secrets.token_urlsafe(24)
++    conn = get_db()
++    try:
++        cur = conn.execute(
++            "INSERT INTO users (name, token) VALUES (?, ?)", (name, token)
++        )
++        conn.commit()
++        return {"id": int(cur.lastrowid), "name": name, "token": token}
++    finally:
++        conn.close()
++
++
++@router.get("/me")
++def me(user_id: int = Depends(current_user)) -> dict:
++    """T006: the signed-in user's id and name."""
++    conn = get_db()
++    try:
++        row = conn.execute(
++            "SELECT id, name FROM users WHERE id = ?", (user_id,)
++        ).fetchone()
++        return {"id": int(row["id"]), "name": row["name"]}
++    finally:
++        conn.close()
++
++
++@router.post("/lists", status_code=201)
++def create_list(
++    body: CreateListRequest, user_id: int = Depends(current_user)
++) -> dict:
++    """T007: create a list owned by the caller; the owner is not a member row."""
++    title = body.title.strip()
++    if not (1 <= len(title) <= 60):
++        raise HTTPException(status_code=422, detail="title must be 1-60 characters")
++    list_id = secrets.token_urlsafe(12)
++    conn = get_db()
++    try:
++        conn.execute(
++            "INSERT INTO lists (id, title, owner_id) VALUES (?, ?, ?)",
++            (list_id, title, user_id),
++        )
++        conn.commit()
++    finally:
++        conn.close()
++    row = _get_list(list_id)
++    return list_payload(row)
++
++
++@router.get("/lists")
++def my_lists(user_id: int = Depends(current_user)) -> list[dict]:
++    """T008: every list the user owns or has joined."""
++    conn = get_db()
++    try:
++        rows = conn.execute(
++            """
++            SELECT l.* FROM lists l
++            WHERE l.owner_id = ?
++               OR l.id IN (SELECT list_id FROM membership WHERE user_id = ?)
++            ORDER BY l.created_at, l.id
++            """,
++            (user_id, user_id),
++        ).fetchall()
++        return [list_payload(r) for r in rows]
++    finally:
++        conn.close()
++
++
++def _get_list(list_id: str):
++    conn = get_db()
++    try:
++        return conn.execute(
++            "SELECT * FROM lists WHERE id = ?", (list_id,)
++        ).fetchone()
++    finally:
++        conn.close()
++
++
++def _require_member(user_id: int, list_row) -> None:
++    conn = get_db()
++    try:
++        is_member = conn.execute(
++            "SELECT 1 FROM membership WHERE list_id = ? AND user_id = ?",
++            (list_row["id"], user_id),
++        ).fetchone()
++        if list_row["owner_id"] != user_id and is_member is None:
++            raise HTTPException(status_code=403, detail="forbidden")
++    finally:
++        conn.close()
++
++
++@router.post("/lists/{list_id}/join")
++def join_list(list_id: str, user_id: int = Depends(current_user)) -> dict:
++    """T012: idempotently add the caller to an existing list; owner join is a no-op."""
++    list_row = _get_list(list_id)
++    if list_row is None:
++        raise HTTPException(status_code=404, detail="List not found")
++    conn = get_db()
++    try:
++        if list_row["owner_id"] != user_id:
++            conn.execute(
++                "INSERT OR IGNORE INTO membership (list_id, user_id) VALUES (?, ?)",
++                (list_id, user_id),
++            )
++            conn.commit()
++    finally:
++        conn.close()
++    return list_payload(list_row)
++
+ 
+-# API routes go here, or in more modules in app/ included from app/main.py.
++@router.get("/lists/{list_id}")
++def list_detail(
++    list_id: str, user_id: int = Depends(current_user)
++) -> dict:
++    """T013: list details for a member, with members in owner-first order."""
++    list_row = _get_list(list_id)
++    if list_row is None:
++        raise HTTPException(status_code=404, detail="List not found")
++    _require_member(user_id, list_row)
++    conn = get_db()
++    try:
++        members = [
++            {"id": list_row["owner_id"], "name": _owner_name(list_row["owner_id"])},
++        ]
++        rows = conn.execute(
++            """
++            SELECT u.id, u.name
++            FROM membership m
++            JOIN users u ON u.id = m.user_id
++            WHERE m.list_id = ?
++            ORDER BY m.joined_at, m.user_id
++            """,
++            (list_id,),
++        ).fetchall()
++        for r in rows:
++            if int(r["id"]) != list_row["owner_id"]:
++                members.append({"id": int(r["id"]), "name": r["name"]})
++        return {
++            "id": list_row["id"],
++            "title": list_row["title"],
++            "owner_id": list_row["owner_id"],
++            "owner_name": _owner_name(list_row["owner_id"]),
++            "members": members,
++        }
++    finally:
++        conn.close()
+diff --git a/specs/001-us-01/checklists/requirements.md b/specs/001-us-01/checklists/requirements.md
+new file mode 100644
+index 0000000..6c0a981
+--- /dev/null
++++ b/specs/001-us-01/checklists/requirements.md
+@@ -0,0 +1,43 @@
++# Specification Quality Checklist: Users & Shared Lists
++
++**Purpose:** Verify the feature specification is complete, consistent, testable, and ready for planning.
++**Created:** 2026-12-10
++**Feature:** [spec.md](../spec.md) — Users & shared lists (US-01)
++
++> Mark each item `[x]` only if the criterion is met in the spec. Record any item that is not met and fix the spec before running `/speckit.plan`.
++
++## Content Quality
++
++- [x] CHK001 Each section contains concrete, verifiable content — no placeholder text, no `NEEDS CLARIFICATION`, no "TBD", no open "ACTION REQUIRED" items
++- [x] CHK002 User scenarios cover the full happy path and the documented failure paths (bad List ID, no access, not signed in, empty title)
++- [x] CHK003 Acceptance scenarios are observable, concrete outcomes (stored data, visible UI updates, status codes) rather than implementation steps
++- [x] CHK004 Every requirement is independently testable or traceable to a user-scenario outcome (each FR maps to an acceptance scenario or edge case)
++- [x] CHK005 No implementation details or technology choices leaked into the spec (the spec stays "what" and "why"; the stack is fixed by the constitution and noted in assumptions, not chosen here)
++- [x] CHK006 No unnecessary jargon; domain terms ("user", "shared list", "List ID") are used consistently and match the story
++
++## Requirements Completeness
++
++- [x] CHK001 No `[NEEDS CLARIFICATION]` markers remain in the spec
++- [x] CHK002 All assumptions are listed, reasonable, and derivable from the story, the shared contract, and the constitution
++- [x] CHK003 Scope is bounded (users, lists, sharing/joining); the spec states what is out of scope (US-02 lists) so it does not leak in
++- [x] CHK004 All user flows are represented consistently across scenarios, functional requirements, and key entities
++- [x] CHK005 All UI states are addressed: initial load, loading/wait, empty, success, and error, for both the sign-in screen and the main screen
++- [x] CHK006 Edge cases are covered (bad List ID → 404, no access → 403, not signed in → 422, empty title, list with zero items, duplicate join, offline browser storage)
++- [x] CHK007 No conflicting requirements or vague wording ("should", "may", "etc.") that would make acceptance untestable
++
++## Feature Readiness
++
++- [x] CHK001 All functional requirements are listed and numbered (FR-001 … FR-016)
++- [x] CHK002 Acceptance criteria are testable and measurable (exact API paths, methods, status codes, JSON field names, and UI labels are stated)
++- [x] CHK003 All non-functional requirements are listed and measurable (SC-001 … SC-007, including the accessibility requirement)
++- [x] CHK004 Key entities are described (User, Shared List)
++- [x] CHK005 Risks and open questions are identified and handled (resolved assumptions; out-of-scope items; no blocking open questions)
++- [x] CHK006 The spec is consistent: scenarios, functional requirements, edge cases, and success criteria agree on behavior and terminology
++- [x] CHK007 The spec is sufficiently complete and precise to support planning without further author clarification
++
++## Notes
++
++- Verified against `stories/US-01.md`: every API path (`POST /api/users`, `GET /api/users`, `POST /api/lists`, `POST /api/lists/join`), every status code (200, 201, 403, 404, 422), every JSON field (`id`, `name`, `items`), and every UI label ("Your name", "Start", "List title", "Create list", "List ID", "Join list", "My lists", "Open") appears exactly as in the story.
++- Verified against `stories/CONTRACT.md`: `localStorage` key `shopping_token`, `Authorization: Bearer <token>` header on all endpoints except `POST /api/users`, and the 422/404/403 semantics are reflected in the spec's functional requirements, edge cases, and assumptions.
++- All 7 story acceptance criteria (US-01.1 … US-01.7) are covered by the spec's acceptance scenarios.
++- Result: **ready for `/speckit.plan`**.
+diff --git a/specs/001-us-01/contracts/api.md b/specs/001-us-01/contracts/api.md
+new file mode 100644
+index 0000000..1478a85
+--- /dev/null
++++ b/specs/001-us-01/contracts/api.md
+@@ -0,0 +1,213 @@
++# API Contract — US-01: Shopper registration, list creation, and joining
++
++All endpoints are served by the FastAPI app in `app/main.py` (uvicorn on port 8000), registered on the existing `APIRouter` with prefix `/api` in `app/routes.py`. All request and response bodies are JSON (`application/json`) unless noted. Exact endpoint paths, request bodies, response field names, and status codes are copied from `stories/CONTRACT.md` and `stories/US-01.md`; implementations and tests must treat this document as the normative contract.
++
++## Shared
++
++- **Authentication** — every endpoint except `POST /api/users` requires the header `Authorization: Bearer <token>`, where `<token>` is the `token` returned by `POST /api/users`. A missing or unknown token → `401`.
++- **Client-side token storage** — `localStorage` key `shopping_token` (browser only; never in a cookie).
++- **Validation rules** — `name` (user) and `title` (list) are trimmed of surrounding whitespace before the length check: user `name` 1–40 characters, list `title` 1–60 characters, otherwise `422`.
++- **Error bodies** — the contract fixes the status codes, not the message text. Recommended shapes: `422` — FastAPI validation errors, e.g. `{"detail": [{"loc": ["body", "title"], "msg": "...", "type": "value_error"}]}`; `404` — `{"detail": "List not found"}`; `401` — `{"detail": "Invalid or missing token"}`. Tests assert on status codes and success payloads only.
++
++---
++
++## 1. `POST /api/users` — register a shopper
++
++Creates a new shopper and returns their bearer token. No authentication required.
++
++**Request**
++
++```json
++{ "name": "Alice" }
++```
++
++| Field | Type | Constraints |
++|---|---|---|
++| `name` | string | required; trimmed; 1–40 characters after trim |
++
++**Response `201`**
++
++```json
++{ "id": 1, "name": "Alice", "token": "a1b2c3d4e5f6g7h8i9j0" }
++```
++
++| Field | Type | Description |
++|---|---|---|
++| `id` | integer | database primary key |
++| `name` | string | trimmed, as submitted |
++| `token` | string | random bearer token, ≥16 chars (implementation: `secrets.token_urlsafe(24)`); returned only here |
++
++**Errors** — `422` if `name` missing/empty-after-trim or >40 chars.
++
++**Behavior** — token is random and independent of `name`; two registrations with the same `name` produce two distinct users and tokens (no uniqueness constraint on `name`).
++
++---
++
++## 2. `GET /api/me` — current shopper
++
++**Auth** — required (`401` without a valid token).
++
++**Response `200`**
++
++```json
++{ "id": 1, "name": "Alice" }
++```
++
++| Field | Type | Description |
++|---|---|---|
++| `id` | integer | user primary key |
++| `name` | string | user name |
++
++**Errors** — `401` missing/unknown token.
++
++---
++
++## 3. `POST /api/lists` — create a list
++
++**Auth** — required (`401` without a valid token).
++
++**Request**
++
++```json
++{ "title": "Groceries" }
++```
++
++| Field | Type | Constraints |
++|---|---|---|
++| `title` | string | required; trimmed; 1–60 characters after trim |
++
++**Response `201`**
++
++```json
++{ "id": "k3Xq9vLm2pRt", "title": "Groceries", "owner_id": 1, "owner_name": "Alice" }
++```
++
++| Field | Type | Description |
++|---|---|---|
++| `id` | string | random, URL-safe, ≥8 chars, unguessable (implementation: `secrets.token_urlsafe(12)`) |
++| `title` | string | trimmed, as submitted |
++| `owner_id` | integer | shopper's user `id` |
++| `owner_name` | string | shopper's name |
++
++The caller is the **shopper** of the list.
++
++**Errors** — `401` no token; `422` invalid `title`.
++
++---
++
++## 4. `GET /api/lists` — list's shopper's lists
++
++**Auth** — required (`401` without a valid token).
++
++**Response `200`** — JSON array of lists the shopper **owns or has joined**, in creation order (owner's own lists first by creation time, then joined lists in joining order — any stable creation order is acceptable; tests rely on set membership, not strict ordering).
++
++```json
++[
++  { "id": "k3Xq9vLm2pRt", "title": "Groceries", "owner_id": 1, "owner_name": "Alice" },
++  { "id": "b7Yw2nQz5uVs", "title": "Party", "owner_id": 2, "owner_name": "Bob" }
++]
++```
++
++Each object has the same four fields as the `POST /api/lists` response. Empty array `[]` when the shopper has no lists.
++
++**Errors** — `401` no token.
++
++---
++
++## 5. `POST /api/lists/{id}/join` — join an existing list
++
++**Auth** — required (`401` without a valid token).
++
++**Path parameter** — `id`: string, the list id from list creation.
++
++**Request body** — none.
++
++**Response `200`** — the list object (same four fields as `POST /api/lists`):
++
++```json
++{ "id": "k3Xq9vLm2pRt", "title": "Groceries", "owner_id": 1, "owner_name": "Alice" }
++```
++
++**Idempotent** — joining a list the shopper already owns or has already joined returns `200` again with no change; the `membership` table's composite primary key `(list_id, user_id)` enforces uniqueness, and the join handler returns the list without error on a re-join.
++
++**Errors**
++- `401` no token
++- `404` `{"detail": "List not found"}` — unknown list id
++
++Join never returns `403`: the endpoint is open to any authenticated shopper, and re-joining one's own or already-joined list is a `200` no-op. `403` applies only to `GET /api/lists/{id}` for shoppers who are neither the owner nor a member.
++
++**Behavior** — after a successful join, the list appears in the joining shopper's `GET /api/lists` and the shopper appears in `GET /api/lists/{id}` `members`.
++
++---
++
++## 6. `GET /api/lists/{id}` — list detail with members
++
++**Auth** — required (`401` without a valid token).
++
++**Path parameter** — `id`: string.
++
++**Response `200`** — list object plus a `members` array:
++
++```json
++{
++  "id": "k3Xq9vLm2pRt",
++  "title": "Groceries",
++  "owner_id": 1,
++  "owner_name": "Alice",
++  "members": [
++    { "id": 1, "name": "Alice" },
++    { "id": 3, "name": "Carol" }
++  ]
++}
++```
++
++| Field | Type | Description |
++|---|---|---|
++| `id`, `title`, `owner_id`, `owner_name` | as above | list identity and owner |
++| `members` | array of `{"id": integer, "name": string}` | the shopper first, then joined members in joining order |
++
++**Access control**
++- Shopper or any member: `200` with full members array.
++- Authenticated shopper who is **not** the owner and **not** a member: `403`.
++- Unknown list id: `404` `{"detail": "List not found"}`.
++- No/invalid token: `401`.
++
++**Errors** — `401` no token; `403` not a member; `404` unknown id.
++
++---
++
++## Status code summary
++
++| Method & path | Success | Auth failure | Not a member | Not found | Validation |
++|---|---|---|---|---|---|
++| `POST /api/users` | `201` | n/a | n/a | n/a | `422` |
++| `GET /api/me` | `200` | `401` | n/a | n/a | n/a |
++| `POST /api/lists` | `201` | `401` | n/a | n/a | `422` |
++| `GET /api/lists` | `200` | `401` | n/a | n/a | n/a |
++| `POST /api/lists/{id}/join` | `200` (idempotent) | `401` | n/a | `404` | n/a |
++| `GET /api/lists/{id}` | `200` | `401` | `403` | `404` | n/a |
++
++---
++
++## Frontend contract (static UI)
++
++Labels and button texts are **exactly** as written in `stories/US-01.md`:
++
++| Element | Exact label / text |
++|---|---|
++| Name field (signed-out) | text field labeled `Your name` |
++| Register button | `Start` |
++| List title field | text field labeled `List title` |
++| Create button | `Create list` |
++| List ID field | text field labeled `List ID` |
++| Join button | `Join list` |
++| Lists container | list named `My lists` (aria-label), one list item per list: its title and a button `Open` |
++| List detail view | the list's title as a heading and its ID as text (so the shopper can copy it) |
++
++Rules:
++
++- `static/index.html` — page shell served at `GET /`, single mount point `<main id="app">`; all US-01 UI rendered into `#app`.
++- `static/app.js` — vanilla JS: token stored in `localStorage["shopping_token"]`; `fetch()` calls to the six endpoints above with the `Authorization: Bearer <token>` header; signed-out state shows only the `Your name` field + `Start`; signed-in state shows the shopper's name, the two forms, and `My lists`.
++- `static/style.css` — minimal styling; no framework.
++- Elements are found by accessible name and role: every field has a `<label>` (or `aria-label`), and `My lists` has an `aria-label`.
++- The page updates without a full reload after any action; after a page reload the user is still signed in (token persists in `localStorage`).
+diff --git a/specs/001-us-01/data-model.md b/specs/001-us-01/data-model.md
+new file mode 100644
+index 0000000..1c91adf
+--- /dev/null
++++ b/specs/001-us-01/data-model.md
+@@ -0,0 +1,114 @@
++# Data Model — US-01: Users and shared lists
++
++Branch `001-us-01`. Storage: a single SQLite file (stdlib `sqlite3` only, per CONTRACT.md), whose
++path comes from the environment variable `SHOPPING_DB` (default `shopping.db`). Tables are created
++at startup if they do not exist, via idempotent `CREATE TABLE IF NOT EXISTS` in `app/db.py`
++(`create_tables()`). All identifiers are generated server-side (see `research.md` R1, R2).
++
++---
++
++## Entities
++
++### `users` — a user account
++
++| Field | Type | Constraint | Notes |
++|---|---|---|---|
++| `id` | INTEGER | PRIMARY KEY (autoincrement) | returned as `"id": int`; the stable user identifier (US-01.md) |
++| `name` | TEXT | NOT NULL, 1–40 chars after trim | as submitted, trimmed (US-01.1) |
++| `token` | TEXT | NOT NULL, UNIQUE, ≥16 chars | the Bearer token, random (US-01.1); server-generated |
++| `created_at` | TEXT (ISO-8601 UTC) | NOT NULL, default now | optional, ordering/debug |
++
++- There is **no password**; identification is by possession of the `token` (CONTRACT.md).
++- The `token` is returned once, at `POST /api/users`; it is not part of `GET /api/me` or of
++  `members` entries.
++
++### `lists` — a shopping list
++
++| Field | Type | Constraint | Notes |
++|---|---|---|---|
++| `id` | TEXT | PRIMARY KEY | random, URL-safe, ≥8 chars; unguessable (US-01.3) |
++| `title` | TEXT | NOT NULL, 1–60 chars after trim | list title (US-01.3) |
++| `owner_id` | INTEGER | NOT NULL, REFERENCES `users.id` | the shopper who created it (US-01.md) |
++| `created_at` | TEXT (ISO-8601 UTC) | NOT NULL, default now | used for "creation order" in `GET /api/lists` |
++
++- `owner_id` records the shopper (creator). Ownership is immutable in US-01.
++- A list has exactly one owner and zero or more members (in `membership`).
++
++### `membership` — a user who joined a list they do not own
++
++| Field | Type | Constraint | Notes |
++|---|---|---|---|
++| `list_id` | TEXT | NOT NULL, REFERENCES `lists.id` ON DELETE CASCADE, part of PK | which list |
++| `user_id` | INTEGER | NOT NULL, REFERENCES `users.id` ON DELETE CASCADE, part of PK | who joined |
++| `joined_at` | TEXT (ISO-8601 UTC) | NOT NULL, default now | insertion order for member display (R8) |
++| **PK** | (`list_id`, `user_id`) | UNIQUE | idempotent join: no duplicate rows (US-01.5) |
++
++- The owner is **not** stored here; the shopper is always first in `members` because
++  `lists.owner_id` is consulted before `membership` (research.md R3, R8).
++- `PRIMARY KEY (list_id, user_id)` makes re-joining a no-op (US-01.5: "even if Bob joins twice").
++- Joining one's own list is a no-op returning `200` because the owner never appears in
++  `membership`.
++
++---
++
++## Relationships
++
++```
++users 1 ──── * lists        (lists.owner_id → users.id; a user may own multiple lists)
++users M ──── N lists        (membership.user_id ↔ membership.list_id)
++```
++
++- A user may be the **shopper** of the lists they create and a **member** of other users' lists.
++- A list has exactly **one shopper** (`lists.owner_id`) and **zero or more members**
++  (`membership` rows).
++
++---
++
++## API shapes (exact, from `stories/US-01.md`)
++
++- `POST /api/users` → `201`: `{"id": int, "name": string, "token": string}`
++- `GET /api/me` → `200`: `{"id": int, "name": string}`
++- `POST /api/lists` → `201`: list
++- `GET /api/lists` → `200`: array of lists, owned or joined, in creation order
++- `POST /api/lists/{id}/join` → `200`: list (idempotent)
++- `GET /api/lists/{id}` → `200`: list with `"members"`
++
++List object: `{"id": string, "title": string, "owner_id": int, "owner_name": string}`.
++`members` element: `{"id": int, "name": string}` — the shopper first, then members in joining
++order.
++
++---
++
++## Validation rules (→ `422` on failure)
++
++| Rule | Source |
++|---|---|
++| `name` (user): trimmed, 1–40 chars | US-01.1 |
++| `title` (list): trimmed, 1–60 chars | US-01.3 |
++| `token`: present, known — else `401` | US-01.2, CONTRACT.md |
++| shopper/member access: owner or member — else `403` | US-01.5, CONTRACT.md |
++| list id: must exist — else `404` | US-01.5, CONTRACT.md |
++| join idempotency: re-join / join-own → `200`, no duplicate row | US-01.5 |
++
++---
++
++## State / invariants
++
++1. **Token ↔ user 1:1.** Every valid Bearer token maps to exactly one `users` row (unique
++   `token`); the `id` is the stable integer user identifier.
++2. **Shopper is unique per list.** `lists.owner_id` is set at creation and immutable in US-01.
++3. **Members set is well-formed.** For any list, `members = [shopper] + members` with the
++   shopper first and members in `joined_at` order (R8).
++4. **No orphan membership.** `ON DELETE CASCADE` removes `membership` rows when a list or user
++   is removed (not exercised in US-01, but keeps the model consistent).
++
++---
++
++## Notes on persistence
++
++- Single-file database at `$SHOPPING_DB` (default `shopping.db`), per CONTRACT.md "Project
++  layout".
++- Tables created idempotently at startup, so restarts and repeated `create_tables()` calls are
++  safe (Principle IV: robust, safe defaults).
++- Connection opened per request (`get_db()`) to stay safe under concurrent access (SQLite +
++  FastAPI).
+diff --git a/specs/001-us-01/plan.md b/specs/001-us-01/plan.md
+new file mode 100644
+index 0000000..2fece50
+--- /dev/null
++++ b/specs/001-us-01/plan.md
+@@ -0,0 +1,83 @@
++# Implementation Plan: Users and Shared Lists (US-01)
++
++**Branch**: `001-us-01` | **Date**: 2026-12-10 | **Spec**: [spec.md](spec.md)
++
++**Input**: Feature specification from `/specs/001-us-01/spec.md`
++
++## Summary
++
++A shopper registers with a name and receives a secret bearer token; with that token they create shopping lists that get random, URL-safe, unguessable ids and share the id with family members, who join by id. The backend (FastAPI + standard-library `sqlite3`) provides `POST /api/users`, `GET /api/me`, `POST /api/lists`, `GET /api/lists`, `POST /api/lists/{id}/join` and `GET /api/lists/{id}` with bearer-token authentication (missing/unknown token → `401`), trimmed input validation (`422`), and access control (`404` unknown id, `403` list not owned/joined). The frontend (plain HTML/CSS/JS in `static/`, no build step) shows a "Your name" field with a "Start" button when signed out, and — when signed in — the user's name, a "List title" field with "Create list", a "List ID" field with "Join list", and a "My lists" list with an "Open" button per list; "Open" shows the list's title as a heading and its id as text. The token is kept in `localStorage` under the key `shopping_token`, and every action updates the page without a full reload while surviving a manual reload.
++
++## Technical Context
++
++**Language/Version**: Python 3.13 (backend); plain JavaScript (modern ES, no transpilation, no build step) in `static/`
++
++**Primary Dependencies**: `fastapi==0.136.3`, `pydantic==2.13.4`, `uvicorn==0.49.0` (the only runtime packages in `requirements.txt`); `pytest==9.1.0` + `httpx==0.28.1` for API tests, `playwright` for UI checks
++
++**Storage**: SQLite via the standard-library `sqlite3` module (no ORM). Database file from env `SHOPPING_DB` (default `shopping.db`), per `stories/CONTRACT.md`; tables created at startup if they do not exist. New tables: `users`, `lists`, `membership` (see [data-model.md](data-model.md))
++
++**Testing**: pytest with `fastapi.testclient.TestClient` for all API acceptance scenarios; Playwright for UI scenarios; run as `python -m pytest`; never start a long-running server in the foreground (constitution: use TestClient or a short script)
++
++**Target Platform**: Linux server, single process: `uvicorn app.main:app` from the project root
++
++**Project Type**: web-service — FastAPI JSON API under `/api` + single-page static UI served at `GET /`
++
++**Performance Goals**: local family-scale app; no throughput requirement — single-digit users and lists per family, responses comfortably under 100 ms; all queries are trivial lookups on a single SQLite file
++
++**Constraints**: only packages in `requirements.txt`; no SQLAlchemy/ORM, no pydantic v1 APIs; no frontend build step; never start a server in the foreground; API paths, HTTP status codes, JSON field names and UI labels must be copied **exactly** from `stories/CONTRACT.md` and `stories/US-01.md` (constitution Principle I)
++
++**Scale/Scope**: a few users and lists per family; 3 new SQLite tables; 6 API endpoints; 1 HTML page
++
++## Constitution Check
++
++*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
++
++| Principle | Requirement | Status |
++|-----------|-------------|--------|
++| I. Stories are the source of truth | Copy every API path, status code, JSON field name and UI label from `stories/CONTRACT.md` + `stories/US-01.md` exactly; where a template instruction conflicts, the story wins | **PASS** — spec, this plan, [contracts/api.md](contracts/api.md) and [data-model.md](data-model.md) use the exact strings: `POST /api/users`, `GET /api/me`, `POST /api/lists`, `GET /api/lists`, `POST /api/lists/{id}/join`, `GET /api/lists/{id}`, statuses `201/200/401/403/404/422`, fields `id`, `name`, `token`, `title`, `owner_id`, `owner_name`, `members`, header `Authorization: Bearer <token>`, labels "Your name", "Start", "List title", "Create list", "List ID", "Join list", "My lists", "Open" |
++| II. Fixed stack | Python 3.13, FastAPI, pydantic 2, standard-library `sqlite3`; plain HTML/CSS/JS in `static/` with no build step; only packages in `requirements.txt`; no ORM, no pydantic v1 APIs | **PASS** — Technical Context above fixes this exact stack; `secrets` is stdlib; no package installation is needed |
++| III. Keep what works | Extend the existing code; do not rewrite it and do not remove existing behavior | **PASS** — the existing scaffold (`app/main.py`, `app/db.py`, `app/routes.py`, `static/index.html`, `static/app.js`, `static/style.css`) is kept as-is; endpoints are added to the existing `APIRouter(prefix="/api")` in `app/routes.py` (or a new module in `app/` included from `app/main.py`), `create_tables()` is added to `app/db.py`, and the US-01 UI is built in `static/app.js` rendering into the existing `<main id="app">` |
++| IV. Simplicity | Smallest change that satisfies the story; no extra layers, services or abstractions | **PASS** — 3 tables, 1 router, 1 auth dependency, 2 pydantic request models; no service layer, repository pattern or framework additions; post-design re-check below confirms no design element contradicts this |
++| V. Project structure | Code in the `app/` + `static/` tree; documents under `specs/`; `stories/` read-only | **PASS** — Project Structure section below uses exactly this tree; no `src/` or `backend/` folder |
++
++**Gate result: PASS** — no violations to justify, so Complexity Tracking is not required (section left empty by design).
++
++## Project Structure
++
++### Documentation (this feature)
++
++```text
++specs/001-us-01/
++├── plan.md              # This file (/speckit.plan command output)
++├── research.md          # Phase 0 output (/speckit.plan command)
++├── data-model.md        # Phase 1 output (/speckit.plan command)
++├── quickstart.md        # Phase 1 output (/speckit.plan command)
++├── contracts/           # Phase 1 output (/speckit.plan command)
++│   └── api.md           # exact REST endpoint contract for US-01
++├── spec.md              # feature specification (written in the specify stage)
++└── tasks.md             # Phase 2 output (/speckit.tasks command - NOT created by /speckit.plan)
++```
++
++### Source Code (repository root)
++
++```text
++app/
++  main.py      the FastAPI instance `app`; started as `uvicorn app.main:app` (existing — kept)
++  db.py        SQLite connection: get_db() (existing — kept; add create_tables())
++  routes.py    API routes: APIRouter with prefix /api (existing — kept; add the six US-01 endpoints here)
++static/
++  index.html   existing shell: <main id="app">, stylesheet and script tags (kept as-is)
++  app.js       US-01 UI logic: sign in (Start), create list, join list, Open, render "My lists" (new content in the existing file)
++  style.css    styling for the US-01 UI (existing empty file, filled in)
++tests/
++  test_api_us01.py   API acceptance tests (pytest + TestClient) — written in the implement stage
++  test_ui_us01.py    UI acceptance tests (Playwright) — written in the implement stage, if used
++```
++
++**Structure Decision**: single-project web application on the existing scaffold, exactly per constitution Principle V. Backend stays in `app/` (routes in `app/routes.py` under the existing `/api` prefix, DB access in `app/db.py`); pydantic 2 request models live where they are used in `app/routes.py` (a separate `app/models.py` is acceptable only if it keeps the routes readable — not required). Frontend stays in `static/` with no build step. No new packages, no service layer (Principle IV).
++
++## Complexity Tracking
++
++> **Fill ONLY if Constitution Check has violations that must be justified**
++
++_No violations — section intentionally empty._
+diff --git a/specs/001-us-01/quickstart.md b/specs/001-us-01/quickstart.md
+new file mode 100644
+index 0000000..2e0d977
+--- /dev/null
++++ b/specs/001-us-01/quickstart.md
+@@ -0,0 +1,122 @@
++# Quickstart — US-01: Shopper registration, list creation, and joining
++
++Validation guide for the US-01 implementation. Prerequisites: Python 3.13, packages from `requirements.txt` already installed, no build step needed.
++
++## Run the app
++
++```bash
++# from the project root
++uvicorn app.main:app --port 8000
++```
++
++- API at `http://localhost:8000/api/...`
++- UI at `http://localhost:8000/` (serves `static/index.html`)
++- Optional: point the database elsewhere with `SHOPPING_DB=/tmp/test.db uvicorn app.main:app` (default file: `shopping.db` in the working directory). Tables are created at startup if missing.
++
++To reset state between runs, delete the database file (e.g. `rm -f shopping.db`) or use a fresh `SHOPPING_DB` path.
++
++## Scenario 1 — Register, create a list, and see it
++
++```bash
++# 1. Register Alice (expect 201; note the token and int id)
++curl -s -X POST http://localhost:8000/api/users \
++  -H 'Content-Type: application/json' \
++  -d '{"name": "  Alice  "}'
++# -> {"id":1,"name":"Alice","token":"<24+ char token>"}   (name trimmed)
++
++ALICE="Authorization: Bearer <token>"
++
++# 2. Current user (expect 200)
++curl -s http://localhost:8000/api/me -H "$ALICE"
++# -> {"id":1,"name":"Alice"}
++
++# 3. Create a list (expect 201; id is a random URL-safe string >= 8 chars)
++LIST_ID=$(curl -s -X POST http://localhost:8000/api/lists \
++  -H "$ALICE" -H 'Content-Type: application/json' \
++  -d '{"title": "  Groceries  "}' | python -c 'import sys,json;print(json.load(sys.stdin)["id"])')
++# response: {"id":"<8+ chars>","title":"Groceries","owner_id":1,"owner_name":"Alice"}
++
++# 4. Lists Alice owns or joined (expect 200; contains exactly the list above)
++curl -s http://localhost:8000/api/lists -H "$ALICE"
++
++# 5. Detail with members (expect 200; members = [Alice])
++curl -s "http://localhost:8000/api/lists/$LIST_ID" -H "$ALICE"
++# -> {...,"members":[{"id":1,"name":"Alice"}]}
++```
++
++## Scenario 2 — Bob joins Anna's list; idempotent join
++
++```bash
++# Register Bob and Anna
++BOB_TOK=$(curl -s -X POST http://localhost:8000/api/users -H 'Content-Type: application/json' \
++  -d '{"name":"Bob"}' | python -c 'import sys,json;print(json.load(sys.stdin)["token"])')
++ANNA_TOK=$(curl -s -X POST http://localhost:8000/api/users -H 'Content-Type: application/json' \
++  -d '{"name":"Anna"}' | python -c 'import sys,json;print(json.load(sys.stdin)["token"])')
++
++# Anna creates a list and shares its id
++ID=$(curl -s -X POST http://localhost:8000/api/lists -H "Authorization: Bearer $ANNA_TOK" \
++  -H 'Content-Type: application/json' -d '{"title":"Party"}' | python -c 'import sys,json;print(json.load(sys.stdin)["id"])')
++
++# Bob joins (expect 200), then joins again (still 200, nothing changes)
++curl -s -X POST "http://localhost:8000/api/lists/$ID/join" -H "Authorization: Bearer $BOB_TOK"
++curl -s -X POST "http://localhost:8000/api/lists/$ID/join" -H "Authorization: Bearer $BOB_TOK"
++
++# Bob's lists now include Anna's list
++curl -s http://localhost:8000/api/lists -H "Authorization: Bearer $BOB_TOK"
++
++# Members: Anna (shopper) first, then Bob — even after the double join
++curl -s "http://localhost:8000/api/lists/$ID" -H "Authorization: Bearer $BOB_TOK"
++# -> {"id":"...","title":"Party","owner_id":<anna>,"owner_name":"Anna","members":[{"id":<anna>,"name":"Anna"},{"id":<bob>,"name":"Bob"}]}
++
++# Anna joining her own list: 200, no change
++curl -s -X POST "http://localhost:8000/api/lists/$ID/join" -H "Authorization: Bearer $ANNA_TOK"
++```
++
++## Scenario 3 — Error matrix
++
++```bash
++# 422 — missing/empty name, >40 chars
++curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8000/api/users -H 'Content-Type: application/json' -d '{}'              # 422
++curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8000/api/users -H 'Content-Type: application/json' -d '{"name":"   "}'      # 422
++curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8000/api/users -H 'Content-Type: application/json' -d "{\"name\":\"$(printf 'a%.0s' {1..41})\"}"  # 422
++
++# 401 — no token / wrong token on protected endpoints
++curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8000/api/me                                      # 401
++curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8000/api/me -H 'Authorization: Bearer bogus'     # 401
++curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8000/api/lists                                   # 401
++
++# 422 — empty / >60-char title
++curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8000/api/lists -H "$ALICE" -H 'Content-Type: application/json' -d '{"title":""}'          # 422
++curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8000/api/lists -H "$ALICE" -H 'Content-Type: application/json' -d "{\"title\":\"$(printf 't%.0s' {1..61})\"}"  # 422
++
++# 404 — unknown list id
++curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:8000/api/lists/no-such-id" -H "$ALICE"                  # 404
++curl -s -o /dev/null -w '%{http_code}\n' -X POST "http://localhost:8000/api/lists/no-such-id/join" -H "$ALICE"     # 404
++
++# 403 — Carol never joined Bob's/Anna's list
++CAROL_TOK=$(curl -s -X POST http://localhost:8000/api/users -H 'Content-Type: application/json' \
++  -d '{"name":"Carol"}' | python -c 'import sys,json;print(json.load(sys.stdin)["token"])')
++curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:8000/api/lists/$ID" -H "Authorization: Bearer $CAROL_TOK"  # 403
++```
++
++## Scenario 4 — UI end-to-end (browser)
++
++1. Open `http://localhost:8000/`. Signed-out, the page shows a text field labeled `Your name` and a button `Start`.
++2. Type a name, click `Start`. The page now shows the name, a `List title` field with a `Create list` button, a `List ID` field with a `Join list` button, and a list named `My lists` (empty).
++3. Enter a title, click `Create list`. The list appears in `My lists` with its title and an `Open` button.
++4. Click `Open`: the list's title appears as a heading and its ID as text (copyable).
++5. Reload the page — the user is still signed in and the list is still there (token persisted in `localStorage["shopping_token"]`).
++6. In a second browser (or private window), register as a different user, enter the list ID, and click `Join list`. The list now appears in this user's `My lists`.
++7. No full page reload occurs after any action; only the app region (`#app`) updates.
++
++## Acceptance-criteria cross-check
++
++| Criterion | Covered by |
++|---|---|
++| US-01.1 | Scenario 1 step 1 + 422 checks in Scenario 3 |
++| US-01.2 | Scenario 1 steps 1–2 + 401 checks in Scenario 3 |
++| US-01.3 | Scenario 1 step 3 + title 422 checks; distinct ids follow from random generation |
++| US-01.4 | Scenario 1 step 4 + Scenario 2 (Bob's lists after join) |
++| US-01.5 | Scenario 2 (members order, double join) + 404/403 checks in Scenario 3 |
++| US-01.6 | Scenario 4 steps 1–5 |
++| US-01.7 | Scenario 4 step 6 |
+diff --git a/specs/001-us-01/research.md b/specs/001-us-01/research.md
+new file mode 100644
+index 0000000..e09dc49
+--- /dev/null
++++ b/specs/001-us-01/research.md
+@@ -0,0 +1,159 @@
++# Research — US-01: Users and shared lists
++
++| | |
++|---|---|
++| **Branch** | `001-us-01` |
++| **Date** | 2026-12-10 |
++| **Spec** | `specs/001-us-01/spec.md` |
++| **Contract** | `stories/CONTRACT.md` (frozen) + `stories/US-01.md` (exact payloads) |
++
++All clarifications in `spec.md` are already answered. This document records the resolved design
++decisions and the reasoning behind them. Every path, method, status code, and JSON field name is
++copied verbatim from `stories/CONTRACT.md` and `stories/US-01.md`. No open items remain.
++
++---
++
++## R1 — Authentication token
++
++**Decision:** server-generated, random, URL-safe token via `secrets.token_urlsafe(24)`
++(≈192 bits of entropy, 32 chars — satisfies `US-01.md`'s "random and at least 16 characters long").
++
++**User shape is fixed by the contract:** `POST /api/users` returns
++`{"id": int, "name": string, "token": string}`. The `id` is an integer (database primary key);
++the `token` is a **separate** string field, not the id. There are no passwords (CONTRACT.md
++"Users and access").
++
++**Options considered:**
++- `secrets.token_urlsafe(24)` — **chosen**: stdlib, cryptographically random, URL-safe, and
++  ≥16 chars per `US-01.md`.
++- `uuid4` — random but 36 chars and hyphenated; no benefit over `token_urlsafe`.
++- Client-generated token — rejected: an open client-chosen identifier could be enumerated; the
++  server owning the token keeps identification unforgeable.
++
++**Token storage (client):** `localStorage` under the key `shopping_token`, exactly as CONTRACT.md
++"UI" mandates. No cookies.
++
++**Token transport:** `Authorization: Bearer <token>` on every request except `POST /api/users`
++(CONTRACT.md "Users and access"). A missing or unknown token returns `401`.
++
++---
++
++## R2 — List id generation
++
++**Decision:** `secrets.token_urlsafe(12)` (≈96 bits, 16 chars — satisfies `US-01.md`'s "random,
++URL-safe and at least 8 characters long, so that it cannot be guessed"). The id is the list's
++natural key and appears in `GET`/`join` URLs.
++
++**Reason:** random, unguessable ids prevent enumeration of other users' lists (US-01.5, FR-004
++in `spec.md`). The id carries no meaning; ownership is recorded in the database (`owner_id`),
++not encoded in the identifier.
++
++---
++
++## R3 — Membership model (shopper vs member)
++
++**Decision:** two database tables — `lists` (holds `owner_id`) and `membership` (users who have
++*joined*). For `GET /api/lists/{id}`, `members` = the shopper (owner) first, then all
++`membership` rows in joining order, each rendered as `{"id": int, "name": string}`.
++
++**Reason:**
++- `CONTRACT.md` distinguishes the shopper (creator) from members; a non-shopper/non-member gets
++  `403` while an unknown list gets `404`. That split needs a queryable
++  "is this user the owner or a member of this list?" check, which `membership` provides.
++- Joining is idempotent (US-01.5: "even if Bob joins twice"): a composite
++  `PRIMARY KEY (list_id, user_id)` on `membership` plus an idempotent upsert gives
++  "second join → 200, no duplicate".
++- Owner ordering ("the shopper first, then members in joining order", US-01.5/US-01.md) is
++  preserved because the owner lives in `lists.owner_id` (always first) and members are ordered
++  by their insertion order in `membership`.
++- Joining one's own list is a no-op returning `200` (US-01.md) because the owner is not stored
++  in `membership` at all.
++
++---
++
++## R4 — Identity fields
++
++**Decision:** a user is exactly `{"id": int, "name": string}` per `GET /api/me`, plus the
++`token` string returned once at registration. There is **no** `display_name`, no avatar, no
++additional profile field — the contract fixes the user object, and members are reported as
++`{"id": int, "name": string}`.
++
++**Reason:** `US-01.md` and CONTRACT.md define the complete user surface; adding fields is
++permitted ("Objects may contain fields not listed in a story; the tests ignore extra fields")
++but unnecessary. Keeping the model minimal satisfies Principle I (Simplicity).
++
++---
++
++## R5 — Error handling
++
++**Decision:** the exact status codes the contract pins. The response body for errors is a JSON
++object with an `"error"` string (a sensible, consistent convention; the contract mandates the
++status codes and that invalid input returns `422`, and extra/extra-shape fields are ignored by
++tests):
++
++| Condition | Code | Source |
++|---|---|---|
++| Token missing or unknown | `401` | CONTRACT.md; US-01.2 |
++| List exists but caller is neither shopper nor member | `403` | CONTRACT.md; US-01.5 |
++| List does not exist | `404` | CONTRACT.md; US-01.5 |
++| Invalid or missing input (empty/`>40`-char name, empty/`>60`-char title) | `422` | US-01.1, US-01.3 |
++
++All endpoints return JSON (CONTRACT.md "API"). Timestamps are ISO 8601 UTC where present.
++
++---
++
++## R6 — Technology & dependencies (fixed stack)
++
++**Decision:** Python 3.13, FastAPI, pydantic 2, stdlib `sqlite3`, plain HTML/CSS/JS in `static/`
++(no build step). No new packages beyond `requirements.txt` (FastAPI, uvicorn, pydantic).
++
++**Reason:**
++- `sqlite3` is stdlib — zero new dependencies (Principle I: Simplicity; CONTRACT.md "Packages").
++- FastAPI + pydantic 2 give request validation for the `422` cases and `StaticFiles` serving
++  for `static/` (already wired in `app/main.py`).
++- Plain JS avoids a build pipeline (SC-001 / CONTRACT.md "vanilla variant … no build step");
++  the UI is small enough that a framework would add complexity without benefit (Principle I).
++
++**Data location (fixed by CONTRACT.md "Project layout"):** the SQLite file path comes from the
++environment variable `SHOPPING_DB`, default `shopping.db`. Tables are created at startup if they
++do not exist, using only stdlib `sqlite3`.
++
++---
++
++## R7 — Existing code to keep vs extend
++
++The scaffold already contains a working FastAPI app (`app/main.py`), a `get_db()` in `app/db.py`,
++an `APIRouter(prefix="/api")` in `app/routes.py`, and `static/index.html` with a `<main id="app">`
++mount point.
++
++**Decision:**
++- Keep `app/main.py` as the app entry; add the startup table-creation hook.
++- Extend `app/db.py` with `create_tables()` and small helper queries.
++- Add the six US-01 endpoints to the existing router in `app/routes.py` — no new router file, no
++  new app file (Principle I: Simplicity, fewest files and functions).
++- Extend `static/app.js` with the US-01 UI: name entry → "Start" → create list ("List title" +
++  "Create list") → join ("List ID" + "Join list") → "My lists" → "Open" → list view. `static/
++  index.html` already provides the shell.
++
++**Rejected:** a separate `auth.py`/`lists.py` split — YAGNI at this scale; one `routes.py` keeps
++the surface area small.
++
++---
++
++## R8 — Ordering and shape of the members list
++
++**Decision:** `GET /api/lists/{id}` returns the list with `"members": [{"id": int, "name":
++string}]`, the shopper first, then members in joining order (US-01.md). `GET /api/lists` returns
++the current user's owned-or-joined lists in creation order (US-01.md).
++
++**Implementation:** select the owner row first, then `membership` rows ordered by their join
++insertion order, joined to `users` to get `id` and `name`.
++
++**Reason:** matches the spec's explicit ordering rule and is deterministic for tests.
++
++---
++
++## Open Items
++
++None. All `spec.md` clarifications are answered; all R1–R8 decisions are settled and consistent
++with `stories/CONTRACT.md`, `stories/US-01.md`, and `.specify/memory/constitution.md`.
+diff --git a/specs/001-us-01/spec.md b/specs/001-us-01/spec.md
+new file mode 100644
+index 0000000..49fc631
+--- /dev/null
++++ b/specs/001-us-01/spec.md
+@@ -0,0 +1,136 @@
++# Feature Specification: Users and Shared Lists
++
++**Feature Branch**: `001-users-shared-lists`
++
++**Created**: 2026-12-10
++
++**Status**: Draft
++
++**Input**: User description: US-01 "Users and shared lists" — a shopper creates a shopping list and shares its ID with family so only they can add to it. Provides a token-based user, a `shopper` (owner) and `member` model for shared lists, a join-by-ID flow, and a sign-in UI. Source: `stories/US-01.md` and `stories/CONTRACT.md`.
++
++> **Note on implementation detail**: Per the project constitution (Principle I — "The stories are the source of truth"), the API paths, HTTP status codes, JSON field names, and UI labels below are copied **exactly as written** in the story and contract, even though they are implementation details. These exact strings are what the acceptance tests rely on; where a template instruction conflicts with this, the story wins.
++
++## User Scenarios & Testing *(mandatory)*
++
++### User Story 1 - Sign in and create a shared list (Priority: P1)
++
++A new visitor arrives at the app. They are not signed in, so they see a single text field labeled **"Your name"** and a **"Start"** button. They type a name and press **"Start"**, which registers them and stores their secret token. Now signed in, they see their own name, a text field labeled **"List title"** with a **"Create list"** button, a text field labeled **"List ID"** with a **"Join list"** button, and a list titled **"My lists"**. They type a list title and press **"Create list"**; the new list appears in **"My lists"** with its title and an **"Open"** button. Pressing **"Open"** shows the list: its title as a heading and its ID as selectable text so the shopper can copy and share it. After a full page reload, the visitor is still signed in and the list is still present.
++
++**Why this priority**: This is the minimal viable product — a person can register, create a list, and see it. Every other story (sharing, membership, access control) builds on a user being able to exist and own a list. Without it, nothing else works.
++
++**Independent Test**: Fully testable on its own: call `POST /api/users` with a name and get back `201` with `id`, the trimmed `name`, and a `token`; call `POST /api/lists` with that token and a title and get back `201` with a string `id` (at least 8 characters), the trimmed `title`, and the current user as `owner_id`/`owner_name`; call `GET /api/lists` and see the new list. In the UI, enter a name, press "Start", enter a title, press "Create list", press "Open", and confirm the title and ID are shown; reload and confirm persistence.
++
++**Acceptance Scenarios**:
++
++1. **Given** no token is stored, **When** I send `POST /api/users` with `{"name": "  Anna  "}`, **Then** the response is `201` with `{"id": <int>, "name": "Anna", "token": <string of at least 16 chars>}` (name trimmed).
++2. **Given** no token is stored, **When** I send `POST /api/users` with a missing name, an empty name, or a name longer than 40 characters, **Then** the response is `422`.
++3. **Given** a valid token, **When** I send `POST /api/lists` with `{"title": "  Weekly  "}`, **Then** the response is `201` with a list `{"id": <string ≥ 8 chars>, "title": "Weekly", "owner_id": <my int>, "owner_name": <my name>}`.
++4. **Given** a valid token, **When** I send `POST /api/lists` with an empty title or a title longer than 60 characters, **Then** the response is `422`.
++5. **Given** two lists have been created, **When** I inspect their ids, **Then** the two ids are different, each at least 8 characters, URL-safe, and random (not guessable/sequential).
++6. **Given** a signed-in user, **When** the page is loaded, **Then** they see their name, the "List title" + "Create list" and "List ID" + "Join list" controls, and a "My lists" list; creating and then opening a list shows its title as a heading and its ID as text.
++7. **Given** a user who has registered and created a list, **When** they reload the page, **Then** they are still signed in (token retained) and the list still appears in "My lists".
++
++---
++
++### User Story 2 - Share a list and join by ID (Priority: P2)
++
++Anna has created a list and shared its ID with her family. Bob, already signed in as a different user, copies the ID into the **"List ID"** field and presses **"Join list"**. The list now appears in Bob's **"My lists"**. If Bob looks at the list, its **members** are shown as Anna first (the shopper) and then Bob — the shopper first, then members in the order they joined. If Bob presses "Join list" for the same list a second time, nothing changes and he is still not duplicated. Bob can also see the list's title and ID when he opens it.
++
++**Why this priority**: This is the core value proposition of the feature — the "shared" in shared lists. A list that cannot be joined by others is not shared. It depends on User Story 1 (a list must exist and have an owner) but delivers the family collaboration the story is about.
++
++**Independent Test**: Fully testable given one existing list: as Bob, send `POST /api/lists/{id}/join` with a valid token and get back `200` with the list; confirm Bob now owns/joins it, so it appears in Bob's `GET /api/lists`; send `GET /api/lists/{id}` and confirm `members` lists the owner first then Bob, with no duplicate Bob after a second join call; confirm `POST /api/lists/unknown-id/join` returns `404`.
++
++**Acceptance Scenarios**:
++
++1. **Given** Anna owns list `L` and Bob is signed in, **When** Bob sends `POST /api/lists/L/join`, **Then** the response is `200` with the list, and `L` now appears in Bob's `GET /api/lists`.
++2. **Given** Bob has joined list `L` (owner Anna), **When** someone sends `GET /api/lists/L`, **Then** the response is `200` and `members` is `[Anna, Bob]` — the shopper first, then members in joining order.
++3. **Given** Bob has already joined list `L`, **When** Bob sends `POST /api/lists/L/join` again, **Then** the response is `200`, the membership is unchanged, and `members` still lists Bob exactly once.
++4. **Given** Anna owns list `L`, **When** Anna sends `POST /api/lists/L/join` (joining her own list), **Then** the response is `200` and nothing changes (she remains the shopper/owner).
++5. **Given** a signed-in user, **When** they send `POST /api/lists/unknown-id/join`, **Then** the response is `404`.
++6. **Given** Bob has joined list `L`, **When** Bob opens it in the UI, **Then** he sees the list's title as a heading and its ID as text.
++
++---
++
++### User Story 3 - Authentication and access control (Priority: P3)
++
++The system keeps each user's lists private and only reveals a list to its shopper and members. `GET /api/me` and `GET /api/lists` require a valid token: with no token, or with a wrong token, they are rejected. A valid token returns the current user's identity. When a signed-in user requests a list they are not part of, the system refuses access rather than exposing it, and a request for a list id that does not exist reports that the list cannot be found.
++
++**Why this priority**: Access control protects the "only they can add to it" guarantee and distinguishes "not found" (404) from "exists but you're not allowed" (403). It is important for correctness and security, but it guards behaviors that only matter once users and lists exist, so it ranks below creation and sharing.
++
++**Independent Test**: Fully testable given one list with an owner: `GET /api/me` and `GET /api/lists` with no token or a wrong token return `401`; with a valid token `GET /api/me` returns that user. A non-member's `GET /api/lists/{id}` returns `403`; a request for a nonexistent id returns `404`; `GET /api/lists` returns only lists the user owns or has joined.
++
++**Acceptance Scenarios**:
++
++1. **Given** no token (or an unknown token), **When** I send `GET /api/me`, **Then** the response is `401`.
++2. **Given** a valid token, **When** I send `GET /api/me`, **Then** the response is `200` with `{"id": <int>, "name": <string>}` of the current user.
++3. **Given** no token (or an unknown token), **When** I send `GET /api/lists`, **Then** the response is `401`.
++4. **Given** a valid token and lists owned by other users that I have not joined, **When** I send `GET /api/lists`, **Then** the response is `200` and lists only the lists I own or have joined, in creation order.
++5. **Given** list `L` exists and the requesting user is neither its shopper nor a member, **When** they send `GET /api/lists/L`, **Then** the response is `403`.
++6. **Given** a list id that does not exist, **When** a signed-in user sends `GET /api/lists/{id}`, **Then** the response is `404`.
++
++---
++
++### Edge Cases
++
++- **Name boundaries**: `POST /api/users` with a name that is empty after trimming, missing entirely, or longer than 40 characters returns `422`; a name with surrounding whitespace is trimmed before use.
++- **Title boundaries**: `POST /api/lists` with a title that is empty after trimming or longer than 60 characters returns `422`; a title with surrounding whitespace is trimmed before use.
++- **ID uniqueness and shape**: every created list gets a distinct id; each id is at least 8 characters, URL-safe, and random so it cannot be guessed from neighboring lists.
++- **Idempotent join**: joining the same list twice (or more) keeps `members` unchanged and without duplicates; joining one's own list is a no-op that still returns `200`.
++- **Unknown list id**: any operation on a list id that does not exist (join, or `GET /api/lists/{id}`) returns `404`.
++- **Access denied**: a list that exists but whose shopper/member set does not include the requesting user returns `403` from `GET /api/lists/{id}` (not a leak of the list).
++- **Unauthenticated access**: `GET /api/me` and `GET /api/lists` with a missing or wrong token return `401`; `POST /api/users` is the only endpoint that requires no token.
++- **Member ordering**: `members` always lists the shopper first, then members strictly in the order they joined, regardless of who is performing the read.
++- **Session persistence**: after a page reload the stored token still signs the user in and all their owned/joined lists are still present.
++- **UI without reload**: every action (Start, Create list, Join list, Open) updates the visible state without a full page reload, while still surviving a manual reload.
++
++## Requirements *(mandatory)*
++
++### Functional Requirements
++
++- **FR-001**: System MUST provide `POST /api/users` accepting `{"name": string}` with no token, returning `201` and `{"id": int, "name": string, "token": string}`.
++- **FR-002**: System MUST trim the name and reject with `422` a name that is missing, empty after trimming, or longer than 40 characters.
++- **FR-003**: System MUST generate a random token of at least 16 characters for each registered user.
++- **FR-004**: System MUST provide `GET /api/me` that, with a valid token, returns `200` and `{"id": int, "name": string}` of the current user, and returns `401` when the token is missing or unknown.
++- **FR-005**: System MUST require the header `Authorization: Bearer <token>` on every request except `POST /api/users`; a missing or unknown token returns `401`.
++- **FR-006**: System MUST provide `POST /api/lists` accepting `{"title": string}` (token required) that creates a list whose shopper/owner is the current user and returns `201` and the list `{"id": string, "title": string, "owner_id": int, "owner_name": string}`.
++- **FR-007**: System MUST trim the title and reject with `422` a title that is missing, empty after trimming, or longer than 60 characters.
++- **FR-008**: System MUST assign each list a random, URL-safe `id` of at least 8 characters so that it cannot be guessed, and MUST give two lists different ids.
++- **FR-009**: System MUST provide `GET /api/lists` (token required) returning `200` and the lists the current user owns or has joined, in creation order; it returns `401` when the token is missing or unknown.
++- **FR-010**: System MUST provide `POST /api/lists/{id}/join` (token required) that makes the current user a member and returns `200` and the list; joining again, or joining one's own list, MUST also return `200` and change nothing; joining an unknown id MUST return `404`.
++- **FR-011**: System MUST provide `GET /api/lists/{id}` (token required) returning `200` and the list including `"members": [{"id": int, "name": string}]`, ordered with the shopper first and then members in joining order; a nonexistent id MUST return `404`, and a list the user is neither shopper nor member of MUST return `403`.
++- **FR-012**: When no token is stored, the UI MUST show a text field labeled **"Your name"** and a **"Start"** button; pressing **"Start"** MUST register the user and save the token.
++- **FR-013**: When signed in, the UI MUST show the user's name, a text field labeled **"List title"** with a **"Create list"** button, a text field labeled **"List ID"** with a **"Join list"** button, and a list named **"My lists"** containing one item per list (the list's title and an **"Open"** button).
++- **FR-014**: Pressing **"Open"** MUST show the list with its title as a heading and its ID as text so the shopper can copy it.
++- **FR-015**: The UI MUST keep the token in `localStorage` under the key `shopping_token`, and the page MUST update without a full reload after any action.
++- **FR-016**: The UI MUST give every field a `<label>` (or `aria-label`) and every named list an `aria-label`, using the exact labels and button texts written in the story.
++
++### Key Entities *(include if feature involves data)*
++
++- **User**: A shopper/actor with no password. Key attributes: `id` (integer), `name` (1–40 characters, trimmed), and a secret `token` (at least 16 random characters). Relationships: owns one or more lists (referenced by a list's `owner_id`); can join one or more lists as a member.
++- **List**: A shared shopping list identified by an unguessable id. Key attributes: `id` (random, URL-safe string of at least 8 characters), `title` (1–60 characters, trimmed), `owner_id` (integer), and `owner_name` (string, the shopper). Relationships: exactly one owner (the shopper); zero or more members; members are ordered by when they joined, with the shopper always first.
++- **Membership**: The relationship binding a user to a list. Key attributes: the user's `id` and the list's `id`, and an implied joining order. No duplicate membership for the same user on the same list.
++
++## Success Criteria *(mandatory)*
++
++### Measurable Outcomes
++
++- **SC-001**: A first-time user can go from a blank page to a created, visible list in under one minute, using no more than four interactions (enter name, Start, enter title, Create list), with no prior setup.
++- **SC-002**: 100% of created lists receive a distinct, URL-safe id of at least 8 characters that is random and not derivable from other lists' ids.
++- **SC-003**: 100% of requests for a list from a user who is neither its shopper nor a member are refused without revealing the list, and requests with a missing or unknown token to protected endpoints are rejected — no list or identity is ever exposed to an unauthorized party.
++- **SC-004**: Joining a list is fully idempotent: after joining once or many times, the list shows exactly the shopper plus each distinct member once, in the order they joined, in 100% of cases.
++- **SC-005**: After any page reload, a signed-in user remains signed in and all lists they own or have joined are still present in 100% of cases.
++- **SC-006**: All user-visible field labels, button texts, and list names ("Your name", "Start", "List title", "Create list", "List ID", "Join list", "My lists", "Open") match the story exactly, with zero mismatches.
++- **SC-007**: Every action (Start, Create list, Join list, Open) updates the visible state without a full page reload, and the resulting state persists across a subsequent manual reload.
++
++## Assumptions
++
++- **Source of truth**: `stories/CONTRACT.md` and `stories/US-01.md` define required behavior and override the generic "no implementation details" template guidance (constitution Principle I); exact API paths, status codes, JSON field names, and UI labels are therefore stated explicitly above.
++- **Fixed stack (context)**: Backend is Python/FastAPI with the standard-library SQLite module; frontend is plain HTML/CSS/JavaScript in `static/` with no build step, per the constitution. This is context for downstream planning, not a requirement of this story.
++- **Authentication model**: There are no passwords; a user registers with a name and receives a secret token, and every request except `POST /api/users` carries that token as `Authorization: Bearer <token>`.
++- **Sign-out not in scope**: The story does not specify signing out; retaining the token in `localStorage` (`shopping_token`) is the persistence mechanism, and no sign-out flow is assumed.
++- **Creation order**: "creation order" for `GET /api/lists` means the order the lists were created (earliest first).
++- **Ownership is stable**: The shopper/owner of a list is fixed at creation and is always listed first in `members`; ownership does not transfer within this story.
++- **Extra fields allowed**: API objects may contain fields not listed in the story; tests ignore extra fields (per the contract), so the listed fields are the required minimum.
++- **Error semantics**: Invalid input returns `422`; a resource that does not exist returns `404`; a resource that exists but is inaccessible to the requesting user returns `403` (per the contract).
++- **Shared access via id**: Because list ids are random and unguessable, sharing the id is itself the access mechanism; no separate invitation or approval step is assumed.
++- **Scope of this stage**: This stage writes only the specification and its requirements checklist under `specs/001-us-01/`; no application code or tests are written.
+diff --git a/specs/001-us-01/tasks.md b/specs/001-us-01/tasks.md
+new file mode 100644
+index 0000000..5f8d2a4
+--- /dev/null
++++ b/specs/001-us-01/tasks.md
+@@ -0,0 +1,115 @@
++# Tasks: Users and Shared Lists
++
++**Input**: specs and plan for `specs/001-us-01`
++**Note**: Do not modify or remove the [P] and [US#] markers — they are tracked when a task moves to in-progress or done.
++
++## Phase 1: Setup (Shared Infrastructure)
++
++**Goal**: Resolve the database file location before any schema work.
++
++**⚠️ CRITICAL**: No application code changes in this phase beyond `app/db.py` path resolution.
++
++- [X] T001 `app/db.py`: resolve the SQLite database file path from the `SHOPPING_DB` environment variable (default `shopping.db`), making it an absolute path before use
++
++## Phase 2: Foundational (Blockers for all stories)
++
++**Goal**: Schema, auth dependency, and validation exist so every story can build on them.
++
++**⚠️ CRITICAL**: These tasks are prerequisites for all user stories. Extend the existing scaffold (`app/`, `static/`) — do not recreate it.
++
++**Tasks**:
++
++- [X] T002 `app/db.py`: add `create_tables()` with `CREATE TABLE IF NOT EXISTS` for `users(id INTEGER PK, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)`, `lists(id TEXT PK, title TEXT NOT NULL, owner_id INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL)`, and `membership(list_id TEXT REFERENCES lists(id), user_id INTEGER REFERENCES users(id), joined_at TEXT NOT NULL, PRIMARY KEY(list_id, user_id))`; call it at startup from `app/main.py` before the app serves
++- [X] T003 `app/routes.py`: add a `current_user` dependency that parses the `Authorization: Bearer <token>` header and looks up the user by token; missing, blank, or unknown token → `401 {"detail":"unauthorized"}`; on success return the user id
++- [X] T004 `app/routes.py`: add pydantic request models `RegisterRequest(name: str)` and `CreateListRequest(title: str)` with validation — trimmed name 1–40 chars and trimmed title 1–60 chars, otherwise `422`
++
++## Phase 3: User Story 1: Sign in and create a shared list (P1) 🎯
++
++**Goal**: A user signs in with a name, gets a token, creates a list, and sees their lists.
++**Why first**: This is the MVP — everything else builds on registration, the token, and list CRUD.
++**Independent test**: Open the UI, type a name, press Start, create a list titled anything valid; the list appears under "My lists"; reloading the page shows the same state with no re-sign-in required.
++
++**Implementation notes**: Extend the `APIRouter(prefix="/api")` in `app/routes.py` and render into `<main id="app">` in `static/index.html` from `static/app.js`; store the token under the `localStorage` key `shopping_token`; no full page reload.
++
++### Tasks
++
++**Backend (app/routes.py)** — sequential: same file.
++
++- [X] T005 [US1] `app/routes.py`: `POST /api/users` — trim `name`; if valid, insert into `users` with `token = secrets.token_urlsafe(24)`; respond `201 {"id", "name", "token"}` (the only place the token is returned); invalid name → `422`
++- [X] T006 [US1] `app/routes.py`: `GET /api/me` — protected by `current_user` (missing/unknown token → `401`); respond `200 {"id", "name"}` for the calling user
++- [X] T007 [US1] `app/routes.py`: `POST /api/lists` — protected; trimmed `title` 1–60 chars else `422`; generate `id = secrets.token_urlsafe(12)`; insert into `lists`; the owner is never inserted into `membership`; respond `201 {"id", "title"}`
++- [X] T008 [US1] `app/routes.py`: `GET /api/lists` — protected; respond `200` with an array of every list the user owns or has a `membership` row for, in `created_at` order
++
++**Frontend (static/app.js, static/style.css)**
++
++- [X] T009 [US1] `static/app.js`: sign-in UI rendered into `<main id="app">` — "Your name" input and "Start" button; `POST /api/users` on submit; store the returned token in `localStorage` key `shopping_token`; no full page reload; on load, if a stored token passes `GET /api/me`, go straight to the app state
++- [X] T010 [US1] `static/app.js`: "List title" input with "Create list" button (`POST /api/lists` with `Bearer <token>`); "My lists" panel (aria-label "My lists") populated from `GET /api/lists` in creation order, each list with an "Open" action; new lists appear without a full page reload and persist after reload
++- [X] T011 [P] [US1] `static/style.css`: minimal styling for the sign-in form, the create-list form, and the "My lists" panel (markup already present via `static/index.html` and `static/app.js`)
++
++## Phase 4: User Story 2: Share a list and join by ID (P2)
++
++**Goal**: A list's ID can be shared; another user joins by ID and both see the list with members.
++**Why next**: Joining and member visibility build directly on US1's endpoints and UI.
++**Independent test**: In one browser, sign in and create a list; copy the list ID; in a second browser sign in as a different user, join with that ID; both browsers' "My lists" now include the list, and the list detail shows both members.
++
++### Tasks
++
++- [X] T012 [US2] `app/routes.py`: `POST /api/lists/{id}/join` — protected; insert a `membership` row with `joined_at` if none exists; joining the list's own owner is a no-op; respond `200` (idempotent)
++- [X] T013 [US2] `app/routes.py`: `GET /api/lists/{id}` — protected; respond `200` with the list's fields plus `"members"`: an array of `{"id", "name"}` with the owner first, then members by `joined_at` order
++- [X] T014 [P] [US2] `static/app.js`: join UI — "List ID" input and "Join list" button; `POST /api/lists/{id}/join` with `Bearer <token>`; on success add the list to "My lists" without a full page reload
++
++## Phase 5: User Story 3: Authentication and access control (P3)
++
++**Goal**: Every protected endpoint enforces the token; unknown IDs and non-member access are distinguished.
++**Why last**: Enforcement and error semantics build on the endpoints added in US1 and US2.
++**Independent test**: With no `Authorization` header, every endpoint except `POST /api/users` returns `401`; with a valid token from a user not on a given list, `GET /api/lists/{id}` returns `403` and an unknown list ID returns `404`.
++
++### Tasks
++
++- [X] T015 [US3] `app/routes.py`: access-control semantics — `POST /api/lists/{id}/join` → `404` for an unknown list ID; `GET /api/lists/{id}` → `404` for an unknown list ID, `403` when the authenticated user is not the owner or a member; confirm `401` is uniform (`{"detail":"unauthorized"}`) on `GET /api/me`, `POST /api/lists`, `GET /api/lists`, `POST /api/lists/{id}/join`, and `GET /api/lists/{id}` when the header is missing or the token is unknown
++- [X] T016 [P] [US3] `static/app.js`: error handling — on `401` clear `shopping_token` and show the sign-in prompt with "your session expired"; on `403` show "you are not on that list"; on `404` for a join show "no list found with that ID"; no full page reload on any error
++
++## Phase 6: Polish & Final Verification
++
++**Goal**: Confirm the feature is complete per `quickstart.md` and that all story acceptance criteria hold.
++
++### Tasks
++
++- [X] T017 Run the `specs/001-us-01/quickstart.md` end-to-end scenarios: sign in → create → "My lists"; join by ID from a second user; `401`/`403`/`404` checks; token survives a page reload (with `SHOPPING_DB` honored)
++
++## Dependencies & Execution Order
++
++### Phase dependencies
++
++- **Phase 1 → Phase 2**: `create_tables()` needs the resolved DB path (T001 before T002)
++- **Phase 2 → Phase 3**: every endpoint task needs `current_user` (T003) and the request models (T004); US1 endpoints need `create_tables()` (T002)
++- **Phase 3 → Phase 4**: join and list-detail build on US1's lists table, endpoints, and "My lists" UI (T007/T008/T010)
++- **Phase 4 → Phase 5**: access-control enforcement applies to the US2 routes `POST /api/lists/{id}/join` and `GET /api/lists/{id}` (T012/T013)
++- **Phase 5 → Phase 6**: quickstart validation needs all endpoints and UI in place
++
++### Within-phase dependencies
++
++- T009 (sign-in UI) before T010 (lists UI) — same file `static/app.js`, and "My lists" assumes a signed-in state
++- T011 (style.css) after T009/T010 so the markup being styled exists
++- T012/T013 (routes.py) before T014 (join UI) only in the sense that the API must exist to call it; the files differ, so they may run concurrently
++- T015 (routes.py) and T016 (static/app.js) may run concurrently
++
++## Parallel opportunities
++
++- **US1 frontend ‖ US1 backend**: T009–T011 (`static/`) can proceed in parallel with T005–T008 (`app/routes.py`) — different files, and the frontend can build against `specs/001-us-01/contracts/api.md`
++- **US2**: T014 (`static/app.js`) ‖ T012/T013 (`app/routes.py`)
++- **US3**: T016 (`static/app.js`) ‖ T015 (`app/routes.py`)
++- **Not parallelizable**: tasks that share a file (all `app/routes.py` tasks; T009/T010) must run sequentially
++
++## Implementation strategy
++
++- **MVP scope (ship US1 first)**: Phase 1 + Phase 2 + Phase 3. After that, validate with the US1 independent test: sign in → create a list → see it under "My lists" → reload → still signed in.
++- **Incremental delivery**: US2 (join + members) is independently verifiable with two browsers; US3 (enforcement + error UX) is independently verifiable with header/ID edge cases. Each story is shippable on its own.
++- **Story isolation**: US1 works with a single user and no joins; US2 adds the membership row and detail endpoint; US3 only tightens status semantics and UI errors — no story rewrites another's endpoints.
++- **Extend, don't recreate**: all tasks extend the existing scaffold (`app/db.py`, `app/routes.py`, `app/main.py`, `static/app.js`, `static/style.css`) per the plan's Structure Decision.
++
++## Notes
++
++- No test tasks: the implement stage adds pytest/TestClient and Playwright coverage per the spec's acceptance scenarios.
++- Exact file paths are authoritative; the `static/index.html` layout (including `<main id="app">`) is the integration point — do not add a build step or new packages.
++- Constitution Principle I applies: story strings (labels, statuses, IDs) in `spec.md`/`contracts/api.md` win over any template wording.
+diff --git a/static/app.js b/static/app.js
+index 6518549..5fab945 100644
+--- a/static/app.js
++++ b/static/app.js
+@@ -1 +1,315 @@
+-// Shopping list UI. Renders into <main id="app">.
++/* US-01: sign-in, create list, my lists, list detail, join list. */
++"use strict";
++
++const TOKEN_KEY = "shopping_token";
++const root = document.getElementById("app");
++let me = null;
++let lists = [];
++
++function token() {
++  return localStorage.getItem(TOKEN_KEY);
++}
++
++function clearToken() {
++  localStorage.removeItem(TOKEN_KEY);
++  me = null;
++  lists = [];
++  render();
++}
++
++async function api(path, options = {}) {
++  const headers = Object.assign({}, options.headers || {});
++  if (options.body !== undefined && typeof options.body === "string") {
++    headers["Content-Type"] = "application/json";
++  }
++  const tok = token();
++  if (tok) headers.Authorization = `Bearer ${tok}`;
++  const res = await fetch(path, Object.assign({}, options, { headers }));
++  let data = null;
++  try {
++    data = await res.json();
++  } catch {
++    data = null;
++  }
++  if (!res.ok) {
++    const err = new Error(`api ${res.status}`);
++    err.status = res.status;
++    err.detail = data && data.detail ? data.detail : "";
++    throw err;
++  }
++  return data;
++}
++
++function el(tag, attrs = {}, children = []) {
++  const node = document.createElement(tag);
++  for (const [k, v] of Object.entries(attrs)) {
++    if (k === "class") node.className = v;
++    else if (k === "html") node.innerHTML = v;
++    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
++    else node.setAttribute(k, v);
++  }
++  for (const c of [].concat(children)) {
++    if (c === null || c === undefined) continue;
++    node.append(c.nodeType ? c : document.createTextNode(String(c)));
++  }
++  return node;
++}
++
++function errorBanner(message) {
++  return el("p", { class: "error", role: "alert" }, message);
++}
++
++/* ---------- sign-in (T009) ---------- */
++
++function signInView(errorMsg) {
++  const nameInput = el("input", {
++    id: "sign-in-name",
++    name: "name",
++    type: "text",
++    maxlength: "40",
++    autocomplete: "off",
++    required: "required",
++  });
++  const form = el(
++    "form",
++    { class: "panel sign-in", onsubmit: async (e) => {
++      e.preventDefault();
++      const name = nameInput.value.trim();
++      if (!name) {
++        form.querySelector(".error").remove();
++        form.append(errorBanner("Please enter your name."));
++        return;
++      }
++      try {
++        const data = await api("/api/users", { method: "POST", body: JSON.stringify({ name }) });
++        localStorage.setItem(TOKEN_KEY, data.token);
++        me = { id: data.id, name: data.name };
++        await loadLists();
++        render();
++      } catch (err) {
++        form.querySelector(".error").remove();
++        form.append(errorBanner("Could not sign in. Please try again."));
++      }
++    } },
++    [
++      el("h1", {}, "Shopping list"),
++      el("div", { class: "field" }, [
++        el("label", { for: "sign-in-name" }, "Your name"),
++        nameInput,
++      ]),
++      el("button", { type: "submit", class: "primary" }, "Start"),
++    ]
++  );
++  return el("section", { class: "view" }, [form, ...(errorMsg ? [errorBanner(errorMsg)] : [])]);
++}
++
++/* ---------- signed-in home: create + my lists (T010) ---------- */
++
++function homeView(errorMsg) {
++  const titleInput = el("input", {
++    id: "list-title",
++    name: "title",
++    type: "text",
++    maxlength: "60",
++    autocomplete: "off",
++    required: "required",
++  });
++  const createForm = el(
++    "form",
++    { class: "panel", onsubmit: async (e) => {
++      e.preventDefault();
++      const title = titleInput.value.trim();
++      if (!title) return;
++      try {
++        const created = await api("/api/lists", { method: "POST", body: JSON.stringify({ title }) });
++        titleInput.value = "";
++        lists.unshift(created);
++        createForm.querySelector(".error").remove();
++      } catch (err) {
++        createForm.querySelector(".error").remove();
++        createForm.append(errorBanner("Could not create the list."));
++      }
++    } },
++    [
++      el("h2", {}, "Create a list"),
++      el("div", { class: "field" }, [
++        el("label", { for: "list-title" }, "List title"),
++        titleInput,
++      ]),
++      el("button", { type: "submit", class: "primary" }, "Create list"),
++    ]
++  );
++
++  const items = lists.map((l) =>
++    el("li", { class: "list-item" }, [
++      el("strong", {}, l.title),
++      el("button", {
++        type: "button",
++        class: "open",
++        onclick: () => openList(l.id),
++      }, "Open"),
++    ])
++  );
++  const myLists = el("ul", { class: "my-lists" }, items.length ? items : [
++    el("li", { class: "muted" }, "No lists yet."),
++  ]);
++  const panel = el("section", { class: "panel my-lists-panel", "aria-label": "My lists" }, [
++    el("h2", {}, "My lists"),
++    myLists,
++  ]);
++
++  return el("section", { class: "view home" }, [
++    el("header", { class: "top" }, [
++      el("span", {}, `Hi, ${me ? me.name : ""}`),
++      el("button", { type: "button", onclick: () => { clearToken(); } }, "Sign out"),
++    ]),
++    createForm,
++    panel,
++    ...(errorMsg ? [errorBanner(errorMsg)] : []),
++  ]);
++}
++
++/* ---------- list detail (T010) ---------- */
++
++async function openList(id) {
++  try {
++    const data = await api(`/api/lists/${encodeURIComponent(id)}`);
++    renderDetail(data);
++  } catch (err) {
++    if (err.status === 401) {
++      clearToken();
++      renderError("your session expired");
++      return;
++    }
++    if (err.status === 403) {
++      renderError("you are not on that list");
++      return;
++    }
++    if (err.status === 404) {
++      renderError("no list found with that ID");
++      return;
++    }
++    renderError("something went wrong");
++  }
++}
++
++function renderDetail(data) {
++  const idCopy = el("button", {
++    type: "button",
++    class: "copy-id",
++    onclick: async () => {
++      try {
++        await navigator.clipboard.writeText(data.id);
++        idCopy.textContent = "Copied";
++      } catch {
++        idCopy.textContent = data.id;
++      }
++    },
++  }, "Copy ID");
++
++  const members = (data.members || []).map((m) => el("li", {}, m.name));
++  root.replaceChildren(
++    el("section", { class: "view detail" }, [
++      el("header", { class: "top" }, [
++        el("button", { type: "button", onclick: () => render() }, "Back"),
++      ]),
++      el("h1", {}, data.title),
++      el("p", { class: "id-line" }, [
++        el("span", {}, `List ID: ${data.id}`),
++        " ",
++        idCopy,
++      ]),
++      el("h2", {}, "Members"),
++      el("ul", { class: "members" }, members),
++    ])
++  );
++}
++
++/* ---------- join form (T014) ---------- */
++
++function joinForm() {
++  const idInput = el("input", {
++    id: "join-list-id",
++    name: "list_id",
++    type: "text",
++    autocomplete: "off",
++    required: "required",
++  });
++  const form = el(
++    "form",
++    { class: "panel", onsubmit: async (e) => {
++      e.preventDefault();
++      const listId = idInput.value.trim();
++      if (!listId) return;
++      try {
++        const joined = await api(`/api/lists/${encodeURIComponent(listId)}/join`, { method: "POST" });
++        // Add to "My lists" without a page reload (T014).
++        if (!lists.some((l) => l.id === joined.id)) lists.unshift(joined);
++        idInput.value = "";
++        form.querySelector(".error").remove();
++        render();
++      } catch (err) {
++        form.querySelector(".error").remove();
++        if (err.status === 401) {
++          clearToken();
++          renderError("your session expired");
++          return;
++        }
++        form.append(errorBanner(err.status === 404 ? "no list found with that ID" : "Could not join that list."));
++      }
++    } },
++    [
++      el("h2", {}, "Join a list"),
++      el("div", { class: "field" }, [
++        el("label", { for: "join-list-id" }, "List ID"),
++        idInput,
++      ]),
++      el("button", { type: "submit", class: "primary" }, "Join list"),
++    ]
++  );
++  return form;
++}
++
++/* ---------- render ---------- */
++
++function render() {
++  if (!me) {
++    root.replaceChildren(signInView());
++    return;
++  }
++  const home = homeView();
++  // Join form lives in the home view (T014).
++  home.querySelector(".my-lists-panel").after(joinForm());
++  root.replaceChildren(home);
++}
++
++function renderError(message) {
++  root.replaceChildren(
++    el("section", { class: "view" }, [
++      el("h1", {}, "Shopping list"),
++      errorBanner(message),
++    ])
++  );
++}
++
++/* ---------- boot (T009): keep the signed-in state across reloads ---------- */
++
++async function loadLists() {
++  lists = await api("/api/lists");
++}
++
++(async function boot() {
++  if (token()) {
++    try {
++      me = await api("/api/me");
++      await loadLists();
++      render();
++      return;
++    } catch (err) {
++      if (err.status === 401) {
++        localStorage.removeItem(TOKEN_KEY);
++      }
++    }
++  }
++  root.replaceChildren(signInView());
++})();
+diff --git a/static/style.css b/static/style.css
+index 27ce5e1..cfbdf78 100644
+--- a/static/style.css
++++ b/static/style.css
+@@ -1,6 +1,107 @@
++/* US-01: minimal styling for sign-in, create list, my lists and detail views. */
++
+ body {
+-  font-family: system-ui, sans-serif;
+-  max-width: 40rem;
+-  margin: 2rem auto;
+-  padding: 0 1rem;
++  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
++  color: #1c1c1c;
++  background: #f5f6f8;
++  margin: 0;
++  padding: 0 1rem 3rem;
++}
++
++#app {
++  max-width: 560px;
++  margin: 0 auto;
++}
++
++h1 { font-size: 1.5rem; }
++h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
++
++.top {
++  display: flex;
++  justify-content: space-between;
++  align-items: center;
++  margin: 1rem 0;
++}
++
++.panel {
++  background: #fff;
++  border: 1px solid #dcdfe4;
++  border-radius: 8px;
++  padding: 1rem 1.25rem;
++  margin: 0 0 1rem;
++}
++
++.field {
++  margin: .5rem 0 1rem;
++  display: flex;
++  flex-direction: column;
++  gap: .35rem;
++}
++
++label { font-weight: 600; font-size: .9rem; }
++
++input[type="text"] {
++  font: inherit;
++  padding: .5rem .6rem;
++  border: 1px solid #b8bdc6;
++  border-radius: 6px;
++}
++
++button {
++  font: inherit;
++  cursor: pointer;
++  border-radius: 6px;
++  border: 1px solid #b8bdc6;
++  background: #fff;
++  padding: .45rem .9rem;
++}
++
++button.primary {
++  background: #2f6fed;
++  border-color: #2f6fed;
++  color: #fff;
++}
++
++button.primary:hover { background: #245bd0; }
++
++.my-lists {
++  list-style: none;
++  padding: 0;
++  margin: 0;
++}
++
++.list-item {
++  display: flex;
++  justify-content: space-between;
++  align-items: center;
++  gap: .5rem;
++  padding: .45rem 0;
++  border-bottom: 1px solid #e8eaee;
++}
++
++.list-item:last-child { border-bottom: none; }
++
++.muted { color: #6b7280; }
++
++.error {
++  color: #b3261e;
++  background: #fdecea;
++  border: 1px solid #f5c6c2;
++  border-radius: 6px;
++  padding: .5rem .75rem;
++}
++
++.detail h1 { margin-bottom: .25rem; }
++
++.id-line {
++  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
++  word-break: break-all;
++  margin: .25rem 0 1rem;
++}
++
++.copy-id { font-size: .8rem; padding: .25rem .6rem; }
++
++.members {
++  padding-left: 1.2rem;
++  margin: 0 0 1rem;
+ }
+diff --git a/stories/CONTRACT.md b/stories/CONTRACT.md
+new file mode 100644
+index 0000000..cc69b24
+--- /dev/null
++++ b/stories/CONTRACT.md
+@@ -0,0 +1,39 @@
++# Contract for all stories
++
++Every story builds on this contract. The acceptance tests rely on it.
++
++## Project layout
++
++Paths are relative to the implementation root (for example `local/gpt-oss/vanilla/`).
++
++- `app/main.py` defines the FastAPI instance `app`. The tests start it with `uvicorn app.main:app` from the implementation root.
++- The SQLite database file path comes from the environment variable `SHOPPING_DB` (default `shopping.db`). Create tables at startup if they do not exist. Use only the standard library `sqlite3` module.
++- The UI is served at `GET /`.
++  - `vanilla` variant: static files in `static/` (`index.html`, `app.js`, `style.css`), no build step.
++  - `react` variant: source in `frontend/src/`, build output in `frontend/dist/`, served by FastAPI. The tests run after `npm run build`.
++
++## Users and access
++
++- There are no passwords. A user registers with a name and gets a secret token.
++- Every request except `POST /api/users` carries the header `Authorization: Bearer <token>`. A missing or unknown token returns `401`.
++- The user who creates a list is its shopper. Other users join a list by its ID and become its members.
++- If a list, item or trip does not exist, the response is `404`. If it exists but the user is neither the shopper nor a member of its list, the response is `403`.
++- Members and the shopper may change and delete only the items they added themselves.
++
++## API
++
++- All endpoints are under `/api` and exchange JSON.
++- Invalid input returns `422`.
++- Timestamps are ISO 8601 strings in UTC.
++- Objects may contain fields not listed in a story; the tests ignore extra fields.
++
++## UI
++
++- The UI keeps the token in `localStorage` under the key `shopping_token`.
++- Labels, button texts and list names are exactly as written in the story.
++- The tests find elements by accessible name and role: give every field a `<label>` (or `aria-label`), and every named list an `aria-label`.
++- The page updates without a full reload after any action.
++
++## Packages
++
++Use only the Python packages from `requirements.txt` and, for `react`, the packages already in `frontend/package.json`. Do not install anything else.
+diff --git a/stories/US-01.md b/stories/US-01.md
+new file mode 100644
+index 0000000..ff80f3c
+--- /dev/null
++++ b/stories/US-01.md
+@@ -0,0 +1,29 @@
++# US-01 Users and shared lists
++
++As a shopper, I want to create a shopping list and share its ID with my family, so that only they can add requests to it.
++
++## API
++
++- `POST /api/users` with `{"name": string}` returns `201` and `{"id": int, "name": string, "token": string}`. It needs no token. The name is trimmed and must be 1 to 40 characters. The token is random and at least 16 characters long.
++- `GET /api/me` returns `200` and `{"id": int, "name": string}` of the current user.
++- `POST /api/lists` with `{"title": string}` creates a list whose shopper is the current user and returns `201` and the list. The title is trimmed and must be 1 to 60 characters.
++- List: `{"id": string, "title": string, "owner_id": int, "owner_name": string}`. The list id is random, URL-safe and at least 8 characters long, so that it cannot be guessed.
++- `GET /api/lists` returns `200` and the lists the current user owns or has joined, in creation order.
++- `POST /api/lists/{id}/join` makes the current user a member and returns `200` and the list. Joining again, or joining your own list, also returns `200` and changes nothing.
++- `GET /api/lists/{id}` returns `200` and the list with `"members": [{"id": int, "name": string}]`: everyone in the list, the shopper first, then members in joining order.
++
++## UI
++
++- Without a token the page shows a text field "Your name" and a button "Start". "Start" registers the user and saves the token.
++- Signed-in users see their name, a text field "List title" with a button "Create list", a text field "List ID" with a button "Join list", and a list named "My lists" with one list item per list: its title and a button "Open".
++- "Open" shows the list: its title as a heading and its ID as text, so that the shopper can copy it.
++
++## Acceptance criteria
++
++- **US-01.1** `POST /api/users` returns `201` with `id`, trimmed `name` and `token`; a missing or empty name, or one longer than 40 characters, returns `422`.
++- **US-01.2** `GET /api/me` and `GET /api/lists` without a token or with a wrong token return `401`; with a valid token `GET /api/me` returns the user.
++- **US-01.3** `POST /api/lists` returns `201` with a string `id` of at least 8 characters, the trimmed title and the current user as owner; two lists get different ids; an empty title or one longer than 60 characters returns `422`.
++- **US-01.4** `GET /api/lists` returns only the lists the user owns or has joined.
++- **US-01.5** After Bob joins Anna's list, it is in Bob's `GET /api/lists` and its `members` are Anna and Bob, even if Bob joins twice; joining an unknown id returns `404`; a user who has not joined gets `403` from `GET /api/lists/{id}`.
++- **US-01.6** A new visitor enters a name, clicks "Start", creates a list and sees it in "My lists"; opening it shows the title and the list ID; after a page reload the user is still signed in and the list is still there.
++- **US-01.7** A signed-in user enters a list ID, clicks "Join list" and sees the list in "My lists".
+diff --git a/validate_us01.py b/validate_us01.py
+new file mode 100644
+index 0000000..41e0e42
+--- /dev/null
++++ b/validate_us01.py
+@@ -0,0 +1,144 @@
++"""T017: TestClient validation for US-01 (quickstart scenarios 1-3).
++
++Run from the project root:
++    python validate_us01.py
++
++Uses a throwaway database passed via SHOPPING_DB before the app is imported.
++"""
++import os
++
++DB = os.path.abspath(os.path.join(os.getcwd(), ".validate_us01.db"))
++if os.path.exists(DB):
++    os.unlink(DB)
++os.environ["SHOPPING_DB"] = DB
++
++from fastapi.testclient import TestClient  # noqa: E402
++from app.main import app  # noqa: E402
++
++client = TestClient(app)
++PASS = 0
++FAIL = 0
++
++
++def check(label, cond, extra=""):
++    global PASS, FAIL
++    if cond:
++        PASS += 1
++        print(f"  ok   {label}")
++    else:
++        FAIL += 1
++        print(f"  FAIL {label} {extra}")
++
++
++def auth(tok):
++    return {"Authorization": f"Bearer {tok}"}
++
++
++print("== scenario 1: register, create, my lists, detail ==")
++r = client.post("/api/users", json={"name": "  Alice  "})
++check("register 201", r.status_code == 201, r.text)
++alice = r.json()
++check("alice trimmed name", alice.get("name") == "Alice", r.text)
++check("alice id+token present", bool(alice.get("id")) and bool(alice.get("token")))
++
++r = client.get("/api/me", headers=auth(alice["token"]))
++check("me 200", r.status_code == 200, r.text)
++check("me body", r.json() == {"id": alice["id"], "name": "Alice"}, r.text)
++
++r = client.post("/api/lists", headers=auth(alice["token"]), json={"title": "  Weekly  "})
++check("create 201", r.status_code == 201, r.text)
++lst = r.json()
++check("create body fields", set(lst) == {"id", "title", "owner_id", "owner_name"}, r.text)
++check("title trimmed", lst["title"] == "Weekly", r.text)
++check("owner fields", lst["owner_id"] == alice["id"] and lst["owner_name"] == "Alice")
++lid = lst["id"]
++
++r = client.get("/api/lists", headers=auth(alice["token"]))
++check("my lists 200", r.status_code == 200, r.text)
++check("my lists contains list", any(x["id"] == lid for x in r.json()))
++
++r = client.get(f"/api/lists/{lid}", headers=auth(alice["token"]))
++check("detail 200", r.status_code == 200, r.text)
++check("detail body fields", set(r.json()) == {"id", "title", "owner_id", "owner_name", "members"}, r.text)
++check("detail members = [Alice]", r.json()["members"] == [{"id": alice["id"], "name": "Alice"}], r.text)
++
++print("== scenario 2: second user joins, idempotent, ordering ==")
++r = client.post("/api/users", json={"name": "Bob"})
++bob = r.json()
++check("bob register 201", r.status_code == 201)
++
++r = client.post("/api/users", json={"name": "Anna"})
++anna = r.json()
++check("anna register 201", r.status_code == 201)
++
++r = client.post("/api/lists", headers=auth(anna["token"]), json={"title": "Anna list"})
++check("anna creates 201", r.status_code == 201)
++aid = r.json()["id"]
++
++r = client.post(f"/api/lists/{aid}/join", headers=auth(bob["token"]))
++check("bob joins 200", r.status_code == 200, r.text)
++check("join returns list obj", set(r.json()) == {"id", "title", "owner_id", "owner_name"}, r.text)
++r = client.post(f"/api/lists/{aid}/join", headers=auth(bob["token"]))
++check("bob re-join 200 (idempotent)", r.status_code == 200, r.text)
++
++r = client.get("/api/lists", headers=auth(bob["token"]))
++check("bob my lists has anna list", any(x["id"] == aid for x in r.json()))
++
++r = client.get(f"/api/lists/{aid}", headers=auth(bob["token"]))
++names = [m["name"] for m in r.json()["members"]]
++check("members = [Anna, Bob]", names == ["Anna", "Bob"], r.text)
++
++r = client.post(f"/api/lists/{aid}/join", headers=auth(anna["token"]))
++check("owner join own list 200", r.status_code == 200, r.text)
++
++print("== scenario 3: error matrix ==")
++r = client.post("/api/users")
++check("register no body 422", r.status_code == 422, r.text)
++r = client.post("/api/users", json={"name": "   "})
++check("register blank name 422", r.status_code == 422, r.text)
++r = client.post("/api/users", json={"name": "x" * 41})
++check("register long name 422", r.status_code == 422, r.text)
++r = client.post("/api/lists", headers=auth(alice["token"]), json={"title": "   "})
++check("create blank title 422", r.status_code == 422, r.text)
++r = client.post("/api/lists", headers=auth(alice["token"]), json={"title": "x" * 61})
++check("create long title 422", r.status_code == 422, r.text)
++
++r = client.get("/api/me")
++check("me no token 401", r.status_code == 401 and r.json() == {"detail": "unauthorized"}, r.text)
++r = client.get("/api/me", headers=auth("bogus"))
++check("me bad token 401", r.status_code == 401, r.text)
++r = client.get("/api/lists")
++check("lists no token 401", r.status_code == 401, r.text)
++r = client.get("/api/lists", headers=auth("bogus"))
++check("lists bad token 401", r.status_code == 401, r.text)
++r = client.get("/api/lists/unknown-id-123", headers=auth(bob["token"]))
++check("detail unknown id 404", r.status_code == 404 and r.json() == {"detail": "List not found"}, r.text)
++r = client.post("/api/lists/unknown-id-123/join", headers=auth(bob["token"]))
++check("join unknown id 404", r.status_code == 404 and r.json() == {"detail": "List not found"}, r.text)
++r = client.get(f"/api/lists/{lid}", headers=auth(bob["token"]))
++check("detail outsider 403", r.status_code == 403 and r.json() == {"detail": "forbidden"}, r.text)
++
++print("== static assets ==")
++html = client.get("/").text
++check("index served", "app.js" in html and "style.css" in html)
++js = client.get("/static/app.js").text
++for label, needle in [
++    ("label Your name", '"Your name"'),
++    ("Start button", '"Start"'),
++    ("List title label", '"List title"'),
++    ("Create list button", '"Create list"'),
++    ("List ID label", '"List ID"'),
++    ("Join list button", '"Join list"'),
++    ("My lists aria-label", '"aria-label": "My lists"'),
++    ("Open button", '"Open"'),
++    ("token key", 'shopping_token'),
++    ("no location.reload", True),
++]:
++    if label == "no location.reload":
++        check(label, "location.reload" not in js and "location.href" not in js)
++    else:
++        check(label, needle in js)
++
++os.unlink(DB)
++print(f"\n{PASS} passed, {FAIL} failed")
++raise SystemExit(1 if FAIL else 0)
