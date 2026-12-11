@@ -362,6 +362,29 @@ def feature_dirs(project: Path) -> set[str]:
     return {p.name for p in specs.iterdir() if p.is_dir()} if specs.exists() else set()
 
 
+def archive_closed_specs(project: Path, story_file_name: str, archive: Path) -> list[str]:
+    """Move the documents of closed stories out of the project, before a new story.
+
+    qwen3.8 spent whole plan stages re-reading the specs of the story closed
+    before (US-01b after US-01a). The code of closed stories stays; their
+    specs/ folders and story files go to `archive`, outside the project.
+    Returns the moved paths, relative to the project.
+    """
+    moved = []
+    old = [p for p in (project / "specs").glob("*") if p.is_dir()]
+    old += [p for p in (project / "stories").glob("*.md")
+            if p.name not in (story_file_name, "CONTRACT.md")]
+    for path in old:
+        rel = path.relative_to(project).as_posix()
+        target = archive / rel
+        if target.exists():
+            shutil.rmtree(target) if target.is_dir() else target.unlink()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(target))
+        moved.append(rel)
+    return sorted(moved)
+
+
 def point_to_feature(project: Path, feature: str) -> bool:
     """Make .specify/feature.json name the feature folder again, as plan and tasks expect.
 
@@ -526,6 +549,8 @@ def parse_args():
     p.add_argument("--run", type=int, required=True, help="run number, 1 to 3")
     p.add_argument("--story", required=True, help="story id, e.g. US-01 or US-02a")
     p.add_argument("--note", default="", help="free text for the log")
+    p.add_argument("--new-series", action="store_true",
+                   help="start a new series of attempts for this story after a harness change")
     p.add_argument("--work", type=Path, default=Path.home() / ".cache" / "sdd-rtx3090",
                    help="folder for the model projects (outside the repo)")
     p.add_argument("--out", type=Path, default=REPO,
@@ -567,7 +592,13 @@ def main() -> int:
     if any(c["story"] == a.story for c in state["closed"]):
         sys.exit(f"{a.story} is already closed in this run")
     attempt = state["attempts"].get(a.story, 0) + 1
-    if attempt > MAX_ATTEMPTS:
+    # A new series after a change of the harness: attempt numbers go on, so that
+    # the logs of the old series stay, and the series gets MAX_ATTEMPTS of its own.
+    series = state.setdefault("series_start", {})
+    if a.new_series:
+        series[a.story] = attempt - 1
+    series_start = series.get(a.story, 0)
+    if attempt - series_start > MAX_ATTEMPTS:
         sys.exit(f"{a.story} failed {MAX_ATTEMPTS} times: split it")
     state["attempts"][a.story] = attempt
     state_path.write_text(json.dumps(state, indent=2))
@@ -584,6 +615,9 @@ def main() -> int:
     git(project, "reset", "-q", "--hard", base)
     git(project, "clean", "-q", "-fd")
     (project / "stories").mkdir(exist_ok=True)
+    archived = archive_closed_specs(project, story_file.name, root / "archive")
+    if archived:
+        print(f"  archived documents of closed stories: {archived}")
     shutil.copy(story_file, project / "stories" / story_file.name)
     shutil.copy(REPO / "stories" / a.lang / "CONTRACT.md", project / "stories" / "CONTRACT.md")
     title = story_text.splitlines()[0].lstrip("# ").strip()
@@ -716,6 +750,7 @@ def main() -> int:
         "tests": tests and {k: tests[k] for k in ("passed", "failed", "failed_tests")},
         "layout": layout and layout["layout"], "stray_py": layout and layout["stray_py"],
         "sandbox": a.sandbox, "time_scale": time_scale,
+        "series_start": series_start, "archived": archived,
         "leaks": leaks,
         "claude_tokens": None,
         "note": a.note,
