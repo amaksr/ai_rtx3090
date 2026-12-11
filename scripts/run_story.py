@@ -438,6 +438,28 @@ def revert_out_of_scope(project: Path, head: str) -> list[str]:
     same code as before the stage. Returns the paths."""
     git(project, "reset", "-q", head)  # drop the agent's own commits and staging, keep the files
     changed, new = out_of_scope(project, head)
+    return revert_files(project, head, changed, new)
+
+
+UI_PATHS = ("static/", "frontend/")
+
+
+def revert_ui(project: Path, head: str) -> list[str]:
+    """Undo an API-only story's changes to the UI files since commit `head`.
+
+    In US-02a (API only) qwen3.8 also wrote the items list into the UI, with its
+    own label; in US-02b it kept that code against the spec three times out of three.
+    """
+    git(project, "reset", "-q", head)
+    def paths(*args):
+        return [p for p in git(project, *args).split("\0") if p.startswith(UI_PATHS)]
+    changed = paths("diff", "--name-only", "-z", head)
+    new = paths("ls-files", "-z", "--others", "--exclude-standard")
+    return revert_files(project, head, changed, new)
+
+
+def revert_files(project: Path, head: str, changed: list[str], new: list[str]) -> list[str]:
+    """Check out `changed` from `head` and delete the `new` files. Returns the paths."""
     if changed:
         git(project, "checkout", "-q", head, "--", *changed)
     for p in new:
@@ -552,6 +574,8 @@ def parse_args():
     p.add_argument("--note", default="", help="free text for the log")
     p.add_argument("--new-series", action="store_true",
                    help="start a new series of attempts for this story after a harness change")
+    p.add_argument("--api-only", action="store_true",
+                   help="the story builds the API only: implement's changes to static/ and frontend/ are reverted")
     p.add_argument("--work", type=Path, default=Path.home() / ".cache" / "sdd-rtx3090",
                    help="folder for the model projects (outside the repo)")
     p.add_argument("--out", type=Path, default=REPO,
@@ -669,11 +693,14 @@ def main() -> int:
         if doc_stage:
             # Overrun: files the stage wrote outside the feature folder; they are thrown away.
             stats["overrun"] = revert_out_of_scope(project, head)
+        elif a.api_only:
+            stats["ui_reverted"] = revert_ui(project, head)
         git(project, "add", "-A")
         git(project, "commit", "-q", "--allow-empty", "-m", f"{prefix} {stage}")
         print(f"  {stage}: {stats['duration_s']} s, {stats['steps']} steps, "
               f"peak context {stats['peak_ctx']}, exit {code}"
-              + (f", overrun {len(stats['overrun'])} files reverted" if stats.get("overrun") else ""))
+              + (f", overrun {len(stats['overrun'])} files reverted" if stats.get("overrun") else "")
+              + (f", UI files reverted: {stats['ui_reverted']}" if stats.get("ui_reverted") else ""))
 
         escaped = sorted(repo_status() - repo_before)
         if escaped:
@@ -751,7 +778,7 @@ def main() -> int:
         "tests": tests and {k: tests[k] for k in ("passed", "failed", "failed_tests")},
         "layout": layout and layout["layout"], "stray_py": layout and layout["stray_py"],
         "sandbox": a.sandbox, "time_scale": time_scale,
-        "series_start": series_start, "archived": archived,
+        "series_start": series_start, "archived": archived, "api_only": a.api_only,
         "leaks": leaks,
         "claude_tokens": None,
         "note": a.note,

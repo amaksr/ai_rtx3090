@@ -72,6 +72,8 @@
 
    Документы закрытых stories. Перед новой story скрипт переносит папки `specs/` закрытых stories и их файлы из `stories/` в архив вне проекта (`archive/` рядом с проектом); код закрытых stories остаётся. Так сделано после US-01b у `qwen3.8:27b`: все три попытки застряли на plan, модель по кругу перечитывала `plan.md`, `research.md` и `data-model.md` закрытой US-01a (до 34 раз каждый) и не уложилась в лимит. С архивом plan той же story занял 6 минут, а story прошла с первой попытки. Попытки после такой смены условий — новая серия (`--new-series`): нумерация продолжается, у серии свои 3 попытки.
 
+   Stories только про API. Если story делит Claude на API и интерфейс, API-часть идёт с `--api-only`: после implement скрипт откатывает изменения в `static/` и `frontend/` (в логе — `stages.implement.ui_reverted`). Так сделано после US-02: в US-02a (только API) `qwen3.8:27b` заодно написала в интерфейс список товаров с подписью «Items», а в US-02b три раза из трёх оставила эту подпись вместо «To buy» из story. Слово «To buy» было в `spec.md`, но не доходило до `tasks.md`, и модель шла за готовым кодом, а не за спекой.
+
    Выход за этап измеряется, но не считается провалом. Таймауты: specify, plan и tasks — по 15 минут, implement — 40 минут.
 4. Story закрыта, если проходят её приёмочные тесты и тесты всех ранее закрытых stories (регрессия). Тесты, написанные самой моделью, не считаются.
 5. Провал — это красные тесты, таймаут или зацикливание. После 3 провалов Claude делит story на 2+ меньших, и они идут с шага 3. Глубина разбиения — не более 3.
@@ -87,13 +89,13 @@
 
 `runs/<модель>.jsonl`, одна строка на попытку:
 
-`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `run`, `num_ctx`, `stage`, `attempt`, `outcome`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `peak_ctx`, `stages`, `tests`, `layout`, `stray_py`, `sandbox`, `time_scale`, `series_start`, `archived`, `leaks`, `claude_tokens`, `note`
+`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `run`, `num_ctx`, `stage`, `attempt`, `outcome`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `peak_ctx`, `stages`, `tests`, `layout`, `stray_py`, `sandbox`, `time_scale`, `series_start`, `archived`, `api_only`, `leaks`, `claude_tokens`, `note`
 
 - `stage` — этап, на котором попытка закончилась (`specify` … `implement`, `build`, `test`); `outcome` — `pass`, `fail`, `timeout`, `no_artifact` (этап не создал `spec.md`, `plan.md` или `tasks.md`), `agent_error`, `build_failed`
 - `stages.<этап>` — шаги, токены, длительность и `exit`: код выхода OpenCode, `null` при таймауте, `stopped`, если сессию остановил скрипт; для specify, plan и tasks — `overrun`, список откаченных файлов
 - `layout` — куда попытка положила код: `ok` — изменён `app/`, `wrong` — `app/` не тронут, а Python-файлы появились в другом месте (`src/`, `backend/`), `none` — кода нет; `stray_py` — Python-файлы вне `app/` и `tests/`. Это измерение, на исход попытки оно не влияет
 - `sandbox` — `docker` или `none` (локальный запуск без песочницы)
-- `time_scale` — множитель лимитов времени модели; `series_start` — сколько попыток story было до текущей серии; `archived` — документы закрытых stories, убранные из проекта перед попыткой
+- `time_scale` — множитель лимитов времени модели; `series_start` — сколько попыток story было до текущей серии; `archived` — документы закрытых stories, убранные из проекта перед попыткой; `api_only` — story только про API, интерфейсные файлы после implement откачены
 - `leaks` — вызовы инструментов, которые касались наших тестов (`stories/tests`, `test_us0N.py`) или репо эксперимента; собственные тесты модели сюда не попадают
 - `spec_tokens` — токены story в токенизаторе самой модели (Ollama `prompt_eval_count`); `num_ctx` — контекст, с которым сервер реально загрузил модель (`/api/ps`)
 - `peak_ctx` — наибольшее заполнение контекста за шаг: показывает, упёрлась ли модель в 32768
