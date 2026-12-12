@@ -45,10 +45,23 @@ REPO = Path(__file__).resolve().parent.parent
 SPECKIT_VERSION = "0.12.14"
 OPENCODE_VERSION = "2.2.7"
 STAGES = ["specify", "plan", "tasks", "implement"]
+# --pipeline short: the spec goes straight to implement. In US-02 a detail of the
+# spec (the list label "To buy") was in spec.md but lost on the way to tasks.md.
+SHORT_STAGES = ["specify", "implement"]
 STAGE_TIMEOUT_S = {"specify": 900, "plan": 900, "tasks": 900, "implement": 2400}
 # Stage time limits are multiplied by this for slow models. qwen3.8:27b is dense:
 # at the base limits it ran out of time in plan, tasks and implement (2026-12-10).
-TIME_SCALE = {"qwen3.8:27b": 2.5}
+TIME_SCALE = {"qwen3.8:27b": 2.5, "qwen3.8-64k:27b": 2.5}
+# Context the server should give the model. Ollama gives 32768 on the RTX 3090 by
+# default; qwen3.8-64k:27b is qwen3.8:27b with num_ctx 65536 (docker/Modelfile.qwen3.8-64k),
+# still 100% on the GPU (131072 is not: 29% of it goes to the CPU).
+CONTEXT = {"qwen3.8-64k:27b": 65536}
+DEFAULT_CONTEXT = 32768
+# Watchdog: a stage is stopped, outcome "loop", once the agent has read one file this
+# many times with no file written or edited in between. In the qwen3.8 logs of
+# US-01..US-04 passing stages reached 31 such reads (US-02a a2 plan), stuck ones 26 to 46:
+# the limit stops only the worst loops and no stage that passed.
+LOOP_REREADS = 40
 BUILD_TIMEOUT_S = 300
 TEST_TIMEOUT_S = 1800
 MAX_ATTEMPTS = 3
@@ -64,6 +77,11 @@ STAGE_ARGS = {
         "implement": "Write every file with the file tools; do not print code in your reply. "
                      "Do not ask questions: the run is non-interactive. Work until every task in "
                      "`{feature_dir}/tasks.md` is done, then report and stop.",
+        "implement_short": "Implement the feature specified in `{feature_dir}/spec.md`; its "
+                           "source is `stories/{id}.md`. Follow `.specify/memory/constitution.md`. "
+                           "Write every file with the file tools; do not print code in your reply. "
+                           "Do not ask questions: the run is non-interactive. Work until every "
+                           "acceptance criterion of the spec is met, then report and stop.",
     },
     "ru": {
         "specify": "{story}\n\n---\nИсходные файлы: `stories/{id}.md` и `stories/CONTRACT.md`.\n"
@@ -74,6 +92,12 @@ STAGE_ARGS = {
         "implement": "Записывай каждый файл инструментами для файлов; не печатай код в ответе. "
                      "Не задавай вопросов: прогон неинтерактивный. Работай, пока не выполнены все "
                      "задачи в `{feature_dir}/tasks.md`, потом отчитайся и остановись.",
+        "implement_short": "Реализуй функциональность из спецификации `{feature_dir}/spec.md`; "
+                           "её источник — `stories/{id}.md`. Следуй "
+                           "`.specify/memory/constitution.md`. Записывай каждый файл инструментами "
+                           "для файлов; не печатай код в ответе. Не задавай вопросов: прогон "
+                           "неинтерактивный. Работай, пока не выполнены все критерии приёмки "
+                           "спецификации, потом отчитайся и остановись.",
     },
 }
 # Appended to the specify, plan and tasks arguments: where the stage ends.
@@ -386,6 +410,59 @@ def archive_closed_specs(project: Path, story_file_name: str, archive: Path) -> 
     return sorted(moved)
 
 
+MAP_MARK = "<!-- project map: written by the runner before each story -->"
+MAP_HEAD = {
+    "en": "## Files now\n\nThe project's files at the start of this story, with their "
+          "functions, classes and API routes. Open a file only when you need its contents.\n",
+    "ru": "## Файлы сейчас\n\nФайлы проекта на начало этой story, с их функциями, классами и "
+          "маршрутами API. Открывай файл, только когда нужно его содержимое.\n",
+}
+MAP_SKIP = ("specs/", "stories/", ".specify/", ".opencode/", "AGENTS.md", ".gitignore")
+MAP_NAMES = {
+    ".py": re.compile(r'^(?:async )?def (\w+)|^class (\w+)'
+                      r'|^@\w+\.(get|post|put|patch|delete)\(\s*"([^"]*)"', re.MULTILINE),
+    ".js": re.compile(r"^(?:async )?function (\w+)"
+                      r"|^(?:const|let) (\w+) = (?:async )?(?:\(|function)", re.MULTILINE),
+}
+MAP_MAX_NAMES = 30
+
+
+def write_project_map(project: Path, lang: str, enabled: bool) -> int:
+    """Put a map of the project's files at the end of AGENTS.md, which OpenCode reads into
+    every session; remove an old map in any case. Returns the number of files mapped.
+
+    qwen3.8 re-read app/routes.py up to 79 times in one stage to find what was there.
+    """
+    agents = project / "AGENTS.md"
+    text = agents.read_text(encoding="utf-8").split(MAP_MARK)[0].rstrip() + "\n"
+    files = []
+    if enabled:
+        for name in git(project, "ls-files").splitlines():
+            if name.startswith(MAP_SKIP):
+                continue
+            try:
+                src = (project / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            routes, names = [], []
+            pattern = MAP_NAMES.get(Path(name).suffix)
+            for m in pattern.finditer(src) if pattern else ():
+                g = m.groups()
+                if len(g) > 2 and g[2]:
+                    routes.append(f"{g[2].upper()} {g[3]}")
+                elif not (g[0] or g[1]).startswith("_"):
+                    names.append(g[0] or g[1])
+            names = routes + names  # routes first: they are what the next story builds on
+            line = f"- `{name}`, {src.count(chr(10))} lines"
+            if names:
+                more = ", ..." if len(names) > MAP_MAX_NAMES else ""
+                line += ": " + ", ".join(names[:MAP_MAX_NAMES]) + more
+            files.append(line)
+        text += f"\n{MAP_MARK}\n\n{MAP_HEAD[lang]}\n" + "\n".join(files) + "\n"
+    agents.write_text(text, encoding="utf-8")
+    return len(files)
+
+
 def point_to_feature(project: Path, feature: str) -> bool:
     """Make .specify/feature.json name the feature folder again, as plan and tasks expect.
 
@@ -489,16 +566,64 @@ def layout_of(project: Path, base: str) -> dict:
 # ---------- one stage ----------
 
 def stage_prompt(project: Path, stage: str, lang: str, story_id: str, story_text: str,
-                 feature: str) -> str:
-    """The Spec Kit command with $ARGUMENTS filled in, as OpenCode does for /speckit.<stage>."""
+                 feature: str, short: bool = False) -> str:
+    """The Spec Kit command with $ARGUMENTS filled in, as OpenCode does for /speckit.<stage>.
+
+    In the short pipeline implement gets a plain prompt: Spec Kit's implement
+    command needs tasks.md.
+    """
+    feature_dir = f"specs/{feature}"
+    if short and stage == "implement":
+        return STAGE_ARGS[lang]["implement_short"].format(id=story_id, feature_dir=feature_dir)
     text = (project / ".opencode" / "commands" / f"speckit.{stage}.md").read_text(encoding="utf-8")
     if text.startswith("---"):
         text = text.split("---", 2)[2].lstrip("\n")
-    feature_dir = f"specs/{feature}"
     stop = STAGE_STOP[lang].format(artifact=STAGE_ARTIFACT.get(stage, ""), feature_dir=feature_dir)
     args = STAGE_ARGS[lang][stage].format(story=story_text.strip(), id=story_id,
                                           feature_dir=feature_dir, stop=stop)
     return text.replace("$ARGUMENTS", args)
+
+
+class LoopWatch:
+    """Follows an OpenCode event log as it grows and counts reads of each file since
+    the last write or edit of any file. worst is the stage's highest count."""
+
+    WRITE_TOOLS = ("write", "edit", "patch", "multiedit", "apply_patch")
+
+    def __init__(self, log_path: Path):
+        self.log_path, self.pos, self.reads, self.worst, self.file = log_path, 0, {}, 0, ""
+
+    def update(self) -> None:
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read()
+        except OSError:
+            return
+        end = data.rfind(b"\n") + 1  # a line still being written waits for the next call
+        self.pos += end
+        for line in data[:end].splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("type") != "tool_use":
+                continue
+            part = event.get("part", {})
+            tool_name = part.get("tool")
+            args = part.get("state", {}).get("input") or {}
+            if tool_name == "read":
+                path = str(args.get("path") or args.get("filePath") or "")
+                path = path.removeprefix(Sandbox.WORKSPACE + "/")
+                count = self.reads[path] = self.reads.get(path, 0) + 1
+                if count > self.worst:
+                    self.worst, self.file = count, path
+            elif tool_name in self.WRITE_TOOLS:
+                self.reads.clear()
+
+    def looping(self) -> bool:
+        self.update()
+        return self.worst >= LOOP_REREADS
 
 
 def read_events(log_path: Path) -> dict:
@@ -576,6 +701,10 @@ def parse_args():
                    help="start a new series of attempts for this story after a harness change")
     p.add_argument("--api-only", action="store_true",
                    help="the story builds the API only: implement's changes to static/ and frontend/ are reverted")
+    p.add_argument("--pipeline", choices=["full", "short"], default="full",
+                   help="full: specify, plan, tasks, implement; short: specify, implement")
+    p.add_argument("--repo-map", action="store_true",
+                   help="list the project's files with their functions and routes in AGENTS.md")
     p.add_argument("--work", type=Path, default=Path.home() / ".cache" / "sdd-rtx3090",
                    help="folder for the model projects (outside the repo)")
     p.add_argument("--out", type=Path, default=REPO,
@@ -645,6 +774,9 @@ def main() -> int:
         print(f"  archived documents of closed stories: {archived}")
     shutil.copy(story_file, project / "stories" / story_file.name)
     shutil.copy(REPO / "stories" / a.lang / "CONTRACT.md", project / "stories" / "CONTRACT.md")
+    mapped = write_project_map(project, a.lang, a.repo_map)
+    if mapped:
+        print(f"  project map in AGENTS.md: {mapped} files")
     title = story_text.splitlines()[0].lstrip("# ").strip()
     old_features = feature_dirs(project)
     feature = create_feature(sb, project, a.story, title)
@@ -664,10 +796,11 @@ def main() -> int:
     spec_tokens = count_tokens(ollama_url, a.model, story_text)
     started = time.time()
     stages, outcome, last_stage, leaks = {}, None, None, []
-    for stage in STAGES:
+    short = a.pipeline == "short"
+    for stage in SHORT_STAGES if short else STAGES:
         last_stage = stage
         log_path = log_dir / f"{prefix}-{stage}.jsonl"
-        prompt = stage_prompt(project, stage, a.lang, a.story, story_text, feature)
+        prompt = stage_prompt(project, stage, a.lang, a.story, story_text, feature, short)
         repo_before = repo_status()
         head = git(project, "rev-parse", "HEAD").strip()
         doc_stage = stage in STAGE_ARTIFACT
@@ -677,17 +810,25 @@ def main() -> int:
             return (artifact_written(project, feature, STAGE_ARTIFACT[stage])
                     and any(out_of_scope(project, head)))
 
+        watch = LoopWatch(log_path)
+
+        def stop_when(watch=watch, ran_ahead=ran_ahead, doc_stage=doc_stage):
+            return watch.looping() or (doc_stage and ran_ahead())
+
         t0 = time.time()
         code = sb.run_logged(
             ["opencode", "run", "--standalone", "--auto", "--format", "json",
              "-m", f"ollama/{a.model}", "--title", f"{prefix} {stage}"],
             project, log_path, round(STAGE_TIMEOUT_S[stage] * time_scale), env=env,
-            mounts=sb.opencode_mounts(),
-            stdin_text=prompt, stop_when=ran_ahead if doc_stage else None)
+            mounts=sb.opencode_mounts(), stdin_text=prompt, stop_when=stop_when)
+        watch.update()
+        looped = code == STOPPED and watch.worst >= LOOP_REREADS
         stats = read_events(log_path)
         scrub_home(log_path)
         stats["duration_s"] = round(time.time() - t0)
         stats["exit"] = code
+        stats["max_rereads"] = watch.worst
+        stats["reread_file"] = watch.file
         leaks += stats.pop("leaks")
         stages[stage] = stats
         if doc_stage:
@@ -698,7 +839,7 @@ def main() -> int:
         git(project, "add", "-A")
         git(project, "commit", "-q", "--allow-empty", "-m", f"{prefix} {stage}")
         print(f"  {stage}: {stats['duration_s']} s, {stats['steps']} steps, "
-              f"peak context {stats['peak_ctx']}, exit {code}"
+              f"peak context {stats['peak_ctx']}, max rereads {watch.worst}, exit {code}"
               + (f", overrun {len(stats['overrun'])} files reverted" if stats.get("overrun") else "")
               + (f", UI files reverted: {stats['ui_reverted']}" if stats.get("ui_reverted") else ""))
 
@@ -706,6 +847,9 @@ def main() -> int:
         if escaped:
             outcome = "escaped"
             print(f"  the agent changed files in the repo: {escaped}")
+        elif looped:
+            outcome = "loop"
+            print(f"  stopped: {watch.file} read {watch.worst} times with no file changed")
         elif not doc_stage:
             if code is None:
                 outcome = "timeout"
@@ -779,6 +923,7 @@ def main() -> int:
         "layout": layout and layout["layout"], "stray_py": layout and layout["stray_py"],
         "sandbox": a.sandbox, "time_scale": time_scale,
         "series_start": series_start, "archived": archived, "api_only": a.api_only,
+        "pipeline": a.pipeline, "repo_map": mapped, "loop_rereads": LOOP_REREADS,
         "leaks": leaks,
         "claude_tokens": None,
         "note": a.note,
@@ -791,8 +936,9 @@ def main() -> int:
     print(f"{outcome.upper()} at {last_stage}, {record['duration_s']} s, log {log_dir}")
     if leaks:
         print(f"WARNING: {len(leaks)} tool calls touched the tests or the repo, see the log")
-    if num_ctx and num_ctx != 32768:
-        print(f"WARNING: the server runs the model with context {num_ctx}, not 32768")
+    want_ctx = CONTEXT.get(a.model, DEFAULT_CONTEXT)
+    if num_ctx and num_ctx != want_ctx:
+        print(f"WARNING: the server runs the model with context {num_ctx}, not {want_ctx}")
     return 0 if outcome == "pass" else 1
 
 
