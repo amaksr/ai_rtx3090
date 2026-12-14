@@ -1,0 +1,2662 @@
+diff --git a/app/db.py b/app/db.py
+index 6c726f2..b6cbe74 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -52,6 +52,22 @@ def init_db() -> None:
+         columns = {r["name"] for r in conn.execute("PRAGMA table_info(items)")}
+         if "bought" not in columns:
+             conn.execute("ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0")
++        # US-05: finished shopping trips and their item snapshots (data-model.md, R2).
++        conn.execute(
++            "CREATE TABLE IF NOT EXISTS trips ("
++            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
++            "list_id TEXT NOT NULL REFERENCES lists(id), "
++            "finished_at TEXT NOT NULL)"
++        )
++        conn.execute(
++            "CREATE TABLE IF NOT EXISTS trip_items ("
++            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
++            "trip_id INTEGER NOT NULL REFERENCES trips(id), "
++            "name TEXT NOT NULL, "
++            "quantity INTEGER NOT NULL, "
++            "note TEXT, "
++            "author_name TEXT NOT NULL)"
++        )
+         conn.commit()
+     finally:
+         conn.close()
+diff --git a/app/routes.py b/app/routes.py
+index 658bdfe..d1f1527 100644
+--- a/app/routes.py
++++ b/app/routes.py
+@@ -317,6 +317,104 @@ def mark_item_bought(item_id: int, payload: ItemBought, user: dict = Depends(cur
+     return _item_shape(row)
+ 
+ 
++@router.post("/lists/{list_id}/trips", status_code=201)
++def finish_trip(list_id: str, user: dict = Depends(current_user)):
++    """Finish the list's current shopping trip: every bought item becomes a
++    trip item and is removed from the list (FR-001, FR-007). Shopper only.
++
++    Check order exactly 401 -> 404 -> 403 -> 409 (contracts/trips-api.md):
++    `current_user` runs first (401), then the list lookup (404) and the
++    ownership check (403 — a member is rejected, so `require_list_access`
++    must not be reused, research R3), and only then the bought-item check
++    (409). No DB write happens before all checks pass, so every rejected
++    request leaves the list and its trips exactly as they were (R1).
++    """
++    conn = get_db()
++    try:
++        row = _list_row(conn, list_id)
++        if row is None:
++            raise HTTPException(status_code=404)
++        if row["owner_id"] != user["id"]:
++            raise HTTPException(status_code=403)
++        # Snapshot the bought items in creation order (research R4).
++        bought = conn.execute(
++            "SELECT i.id AS id, i.name AS name, i.quantity AS quantity, i.note AS note, "
++            "u.name AS author_name "
++            "FROM items i JOIN users u ON u.id = i.author_id "
++            "WHERE i.list_id = ? AND i.bought = 1 "
++            "ORDER BY i.id ASC",
++            (list_id,),
++        ).fetchall()
++        if not bought:
++            raise HTTPException(status_code=409)
++        finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
++        cur = conn.execute(
++            "INSERT INTO trips (list_id, finished_at) VALUES (?, ?)",
++            (list_id, finished_at),
++        )
++        trip_id = cur.lastrowid
++        items = []
++        for item in bought:
++            conn.execute(
++                "INSERT INTO trip_items (trip_id, name, quantity, note, author_name) "
++                "VALUES (?, ?, ?, ?, ?)",
++                (trip_id, item["name"], item["quantity"], item["note"], item["author_name"]),
++            )
++            items.append(
++                {
++                    "name": item["name"],
++                    "quantity": item["quantity"],
++                    "note": item["note"],
++                    "author_name": item["author_name"],
++                }
++            )
++        conn.execute(
++            "DELETE FROM items WHERE id IN ({})".format(",".join("?" * len(bought))),
++            [b["id"] for b in bought],
++        )
++        conn.commit()
++    finally:
++        conn.close()
++    return {"id": trip_id, "finished_at": finished_at, "items": items}
++
++
++def _trip_items(conn, trip_id: int) -> list:
++    """A trip's items in insertion order (trip_items.id ASC, contracts §2)."""
++    rows = conn.execute(
++        "SELECT name AS name, quantity AS quantity, note AS note, author_name AS author_name "
++        "FROM trip_items WHERE trip_id = ? ORDER BY id ASC",
++        (trip_id,),
++    ).fetchall()
++    return [
++        {"name": r["name"], "quantity": r["quantity"], "note": r["note"], "author_name": r["author_name"]}
++        for r in rows
++    ]
++
++
++@router.get("/lists/{list_id}/trips")
++def list_trips(list_id: str, user: dict = Depends(current_user)):
++    """All trips of the list, newest first (FR-005). Shopper and members may read.
++
++    Check order exactly 401 -> 404 -> 403 (contracts/trips-api.md §2):
++    `current_user` runs first (401), then `require_list_access` (404, then 403
++    for outsiders — the shopper and every member may read, research R4).
++    A list with no finished trips is `200` with `[]`, not an error.
++    """
++    conn = get_db()
++    try:
++        row = require_list_access(conn, list_id, user)
++        trips = conn.execute(
++            "SELECT id AS id, finished_at AS finished_at FROM trips WHERE list_id = ? ORDER BY id DESC",
++            (row["id"],),
++        ).fetchall()
++        return [
++            {"id": t["id"], "finished_at": t["finished_at"], "items": _trip_items(conn, t["id"])}
++            for t in trips
++        ]
++    finally:
++        conn.close()
++
++
+ @router.delete("/items/{item_id}", status_code=204)
+ def delete_item(item_id: int, user: dict = Depends(current_user)):
+     conn = get_db()
+diff --git a/specs/001-us-04/contracts/bought-api.md b/specs/001-us-04/contracts/bought-api.md
+deleted file mode 100644
+index f135131..0000000
+--- a/specs/001-us-04/contracts/bought-api.md
++++ /dev/null
+@@ -1,110 +0,0 @@
+-# Contract: mark an item as bought — `PUT /api/items/{id}/bought` (US-04)
+-
+-All paths are under the `/api` prefix. JSON in, JSON out. Auth is the `Authorization: Bearer <token>` header against `users.token` (existing mechanism, as with every endpoint except `POST /api/users`).
+-
+-## Endpoint
+-
+-**`PUT /api/items/{item_id}/bought`** — set or clear the item's `bought` flag.
+-
+-- **Path parameter**: `item_id` — integer item id (the item's list and its shopper are derived from the item).
+-- **Request body**: JSON object with exactly one relevant field:
+-
+-| Field | Type | Required | Rule |
+-|-------|------|----------|------|
+-| `bought` | boolean | yes | must be JSON `true` or `false`; a string, number, `null`, or an absent field is invalid input |
+-
+-- **Authorization**: only the **shopper** — the owner of the item's list — may call it, for **any** item in that list regardless of who added it. A member (even the item's author) or a user not on the list gets `403`.
+-- **Side effect**: `UPDATE items SET bought = …`; nothing else changes (author, order, memberships all untouched). Setting the current value is a no-op that still succeeds.
+-
+-## Status codes (in check order)
+-
+-| Status | When | Item state |
+-|--------|------|------------|
+-| `401` | no `Authorization` header, not `Bearer <token>`, empty or unknown token | unchanged |
+-| `422` | body is not a JSON object, or `bought` is missing or not a strict boolean (e.g. `{"bought": "maybe"}`, `{"bought": 1}`, `{}`) | unchanged |
+-| `404` | `item_id` does not exist | unchanged |
+-| `403` | caller is authenticated but is not the owner of the item's list (member or outsider) | unchanged |
+-| `200` | caller is the shopper and the body is valid | flag set to the requested value |
+-
+-`200` and the error statuses never create, reorder, or otherwise modify the item; rejected requests leave it exactly as it was (spec US-3, FR-006/FR-007/FR-008/FR-009, FR-010).
+-
+-## Response shape (`200`)
+-
+-The updated item, with the same shape as every other item endpoint and `bought` reflecting the request:
+-
+-```json
+-{
+-  "id": 12,
+-  "name": "Milk",
+-  "quantity": 2,
+-  "note": "semi-skimmed",
+-  "author_id": 2,
+-  "author_name": "Bob",
+-  "created_at": "2026-12-13T09:30:00Z",
+-  "bought": true
+-}
+-```
+-
+-`bought` is a JSON boolean. Extra fields are permitted by the contract and ignored by the tests.
+-
+-## The item shape gains `bought` (all item endpoints)
+-
+-Every item response — `POST /api/lists/{id}/items`, `GET /api/lists/{id}/items`, `PATCH /api/items/{id}`, and this `PUT` — now includes `"bought": bool`; new items are created with `bought: false` (US-04.1, FR-002, FR-005).
+-
+-## Examples
+-
+-Shopper marks bought:
+-
+-```http
+-PUT /api/items/12/bought
+-Authorization: Bearer <shopper-token>
+-Content-Type: application/json
+-
+-{"bought": true}
+-```
+-
+-→ `200`, item with `"bought": true` (as above).
+-
+-Shopper unmarks:
+-
+-```http
+-PUT /api/items/12/bought
+-Authorization: Bearer <shopper-token>
+-Content-Type: application/json
+-
+-{"bought": false}
+-```
+-
+-→ `200`, item with `"bought": false`.
+-
+-Member attempt (any item in the list, even one the member added):
+-
+-→ `403`, body unchanged.
+-
+-Invalid body (any authenticated caller):
+-
+-```json
+-{"bought": "maybe"}
+-```
+-
+-→ `422`, item unchanged. Same for `{"bought": 1}` and `{}`.
+-
+-Unknown item id (any authenticated caller):
+-
+-```http
+-PUT /api/items/999/bought
+-```
+-
+-→ `404`.
+-
+-No token:
+-
+-→ `401`.
+-
+-## UI contract (from `stories/US-04.md` and `stories/CONTRACT.md`)
+-
+-- The opened list shows two named lists, in this order, with these exact labels: an `<h3>`/heading "To buy" (existing, `<ul id="to-buy" aria-label="To buy">`) and a new "Bought" (`<ul id="bought" aria-label="Bought">`), each keeping the API item order within it.
+-- "To buy" shows the items with `bought: false`; "Bought" shows the items with `bought: true`.
+-- **Shopper only** (the current user is the opened list's owner): each item in either list has a checkbox; items in "To buy" show an unchecked checkbox, items in "Bought" a checked one. Checking moves the item to "Bought", unchecking moves it back — immediately, without a page reload, and it survives a reload (FR-012, FR-013, SC-001, SC-003).
+-- **Members**: both lists are visible and reflect the items' `bought` values, but no checkbox appears on any item (FR-014, SC-004).
+-- Elements remain findable by accessible name and role; the token stays in `localStorage["shopping_token"]` (CONTRACT.md).
+diff --git a/specs/001-us-04/data-model.md b/specs/001-us-04/data-model.md
+deleted file mode 100644
+index 66fb9ae..0000000
+--- a/specs/001-us-04/data-model.md
++++ /dev/null
+@@ -1,57 +0,0 @@
+-# Data Model: The shopper marks items as bought (US-04)
+-
+-Extends the existing model (`users`, `lists`, `list_members`, `items`). The only structural change is one new column on `items`; the rest is behavioral.
+-
+-## Entities
+-
+-### Item (changed)
+-
+-A single thing to buy, belonging to exactly one list.
+-
+-| Field | Type | Rules |
+-|-------|------|-------|
+-| `id` | integer | primary key, auto-increment; creation order (unchanged) |
+-| `list_id` | text | FK to `lists.id`; the list the item belongs to (unchanged) |
+-| `author_id` | integer | FK to `users.id`; the user who added it; edit/delete stay restricted to the author (FR-016) |
+-| `name` | text | 1–100 chars after trimming (unchanged) |
+-| `quantity` | integer | 1–99 (unchanged) |
+-| `note` | text \| null | at most 200 chars (unchanged) |
+-| `created_at` | text | ISO 8601 UTC (unchanged) |
+-| **`bought`** | **boolean** | **new in US-04; FR-001. Stored as SQLite `INTEGER NOT NULL DEFAULT 0` and exposed as a JSON boolean. `false` for every new item (FR-002); pre-existing rows read as `false` after the migration** |
+-
+-- **Validation**: `bought` in the `PUT` body is required and must be a boolean; `"maybe"`, `1`/`0`, `null`, or an absent field → `422` (FR-008).
+-- **State transitions** (only the shopper may cause them, R3/R4):
+-  - `false → true`: shopper marks the item bought (`PUT` with `{"bought": true}`)
+-  - `true → false`: shopper unmarks it (`PUT` with `{"bought": false}`)
+-  - setting the current value is a no-op that still succeeds with `200` (FR-010)
+-- **Invariants**:
+-  - marking/unmarking never changes `author_id`, list membership, or item order within its list (edge cases in the spec)
+-  - marking does not change who may edit or delete the item (FR-016)
+-  - rejected requests (401/403/404/422) leave the item unchanged
+-
+-### List (unchanged)
+-
+-A shared shopping list: `id` (text primary key), `title`, `owner_id` (FK `users.id`). The **shopper** is `owner_id` — the only user who may mark items (FR-006). Members are the `list_members` rows. The item's list — and therefore its shopper — is determined from the item, which is why the list id is not part of the `PUT` path.
+-
+-### Shopper (role, unchanged)
+-
+-The list's owner. The only person who may set `bought` on any item in the list, including items added by members; sees a checkbox on every item (FR-012).
+-
+-### Member (role, unchanged)
+-
+-A user who joined the list. Reads both "To buy" and "Bought" with each item's `bought` value (FR-005, FR-014) but cannot set it (`403`, FR-006) and sees no checkboxes.
+-
+-## Relationships
+-
+-```text
+-users 1 ──── N lists            (lists.owner_id → users.id)
+-users M ──── N lists            (list_members(list_id, user_id))
+-lists 1 ──── N items            (items.list_id → lists.id)
+-users 1 ──── N items            (items.author_id → users.id)
+-```
+-
+-## Persistence
+-
+-- Column definition (fresh databases): added to the existing `CREATE TABLE IF NOT EXISTS items` in `app/db.py` as `bought INTEGER NOT NULL DEFAULT 0`.
+-- Existing databases: `init_db()` checks `PRAGMA table_info(items)` and runs `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0` only when the column is absent; idempotent across restarts.
+-- Reads: `SELECT i.bought`, exposed as `bool(row["bought"])` in the shared item shape; writes: a single `UPDATE items SET bought = ? WHERE id = ?`.
+diff --git a/specs/001-us-04/plan.md b/specs/001-us-04/plan.md
+deleted file mode 100644
+index d60f44b..0000000
+--- a/specs/001-us-04/plan.md
++++ /dev/null
+@@ -1,85 +0,0 @@
+-# Implementation Plan: The shopper marks items as bought (US-04)
+-
+-**Branch**: `001-us-04` | **Date**: 2026-12-13 | **Spec**: [spec.md](spec.md)
+-
+-**Input**: Feature specification from `/specs/001-us-04/spec.md`
+-
+-## Summary
+-
+-US-04 adds a `bought` boolean to every item (`false` for new items) and a new endpoint `PUT /api/items/{id}/bought` that only the shopper (owner of the item's list) may call; it returns `200` with the updated item, and rejects with `401` / `403` / `404` / `422` as specified. The item shape — on every item response — gains `"bought": bool`. In the UI the opened list is split into two named lists, "To buy" and "Bought"; the shopper gets a checkbox on every item that toggles the flag in place (no reload, state persists), and members see both lists but no checkboxes.
+-
+-Technical approach: one new column on `items` (SQLite `INTEGER NOT NULL DEFAULT 0`, with a guarded `ALTER TABLE` for existing databases), one strict-boolean request model in `app/schemas.py`, one new route in `app/routes.py` reusing the existing `_item_row` / `_list_row` helpers, and an extension of the opened-list rendering in `static/app.js`. All details in [research.md](research.md).
+-
+-## Technical Context
+-
+-**Language/Version**: Python 3.13 (per constitution)
+-
+-**Primary Dependencies**: FastAPI 0.136.3, pydantic 2.13.4 (from `requirements.txt`; nothing new), the standard library `sqlite3` module
+-
+-**Storage**: SQLite via the standard library `sqlite3` module, file from `SHOPPING_DB` (default `shopping.db`); one new column `bought INTEGER NOT NULL DEFAULT 0` on the existing `items` table
+-
+-**Testing**: `pytest` with `fastapi.testclient.TestClient` (API, per `tests/conftest.py`), `pytest-playwright` for UI behavior; servers are never started in the foreground inside a session
+-
+-**Target Platform**: Linux server (FastAPI + uvicorn), plain browser for the static frontend
+-
+-**Project Type**: web-service — FastAPI backend in `app/`, plain HTML/CSS/JS frontend in `static/`, no build step
+-
+-**Performance Goals**: none beyond a family-scale app; each toggle is a single indexed `UPDATE` by item id
+-
+-**Constraints**: only packages in `requirements.txt`; no ORM, no pydantic v1 APIs; extend existing code without removing behavior; body `{"bought": bool}` must be a strict boolean (`1`/`0` and `"maybe"` are `422`); check order `401 → 422 → 404 → 403`; UI labels exactly "To buy" and "Bought", token in `localStorage["shopping_token"]`, updates without full reload
+-
+-**Scale/Scope**: 1 DB column, 1 request model, 1 route, item-shape extension, opened-list rendering extension in one frontend file
+-
+-## Constitution Check
+-
+-*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
+-
+-| Principle | Gate | Result |
+-|-----------|------|--------|
+-| I. Stories are the source of truth | API path `PUT /api/items/{id}/bought`, body `{"bought": bool}`, statuses `200`/`401`/`403`/`404`/`422`, UI labels "To buy" and "Bought", no-checkbox-for-members rule — copied exactly from `stories/US-04.md` and `stories/CONTRACT.md` into spec, plan, and (later) code | PASS |
+-| II. Fixed stack | Only FastAPI, pydantic 2, stdlib `sqlite3`, static HTML/CSS/JS; no new packages, no ORM, no build step | PASS |
+-| III. Keep what works | Additive changes only: new column (guarded migration), new model `ItemBought`, new route; existing endpoints and UI behavior untouched; item shape helper `_item_shape` extended so all item responses stay consistent | PASS |
+-| IV. Simplicity | One column, one model, one route, one frontend rendering extension; no new services, layers, or tables | PASS |
+-| V. Project structure | Changes stay in `app/db.py`, `app/schemas.py`, `app/routes.py`, `static/app.js`, `tests/`; no `src/` or `backend/` folders | PASS |
+-
+-**Gate result: PASS — no violations, no complexity justification required.**
+-
+-*Re-checked after Phase 1 design (research, data model, contracts, quickstart): every artifact uses the exact story wording for path, body, statuses, and UI labels; no new packages, ORM, or build step; changes remain additive within the constitution's tree. **Gate still PASS.**
+-
+-## Project Structure
+-
+-### Documentation (this feature)
+-
+-```text
+-specs/001-us-04/
+-├── plan.md              # This file (/speckit.plan command output)
+-├── research.md          # Phase 0 output (/speckit.plan command)
+-├── data-model.md        # Phase 1 output (/speckit.plan command)
+-├── quickstart.md        # Phase 1 output (/speckit.plan command)
+-├── contracts/           # Phase 1 output (/speckit.plan command)
+-│   └── bought-api.md
+-└── tasks.md             # Phase 2 output (/speckit.tasks command - NOT created by /speckit.plan)
+-```
+-
+-### Source Code (repository root)
+-
+-```text
+-app/
+-  main.py      unchanged: FastAPI instance `app`, static mount, `init_db()` at startup
+-  db.py        extended: `bought INTEGER NOT NULL DEFAULT 0` in CREATE TABLE; guarded ALTER TABLE for existing DBs
+-  schemas.py   extended: `ItemBought` request model (strict boolean `bought`)
+-  routes.py    extended: `PUT /api/items/{item_id}/bought`; `bought` added to the shared item shape and item queries
+-static/
+-  index.html   unchanged
+-  app.js       extended: "To buy" + "Bought" lists, shopper-only checkboxes, in-place toggle via the new endpoint
+-  style.css    extended: styling for the two lists and checkboxes
+-tests/         extended: US-04 tests (API via TestClient, UI via Playwright) — written only in the implement stage
+-specs/         Spec Kit documents, one folder per feature
+-stories/       the stories and CONTRACT.md (read only)
+-```
+-
+-**Structure Decision**: the constitution's fixed tree. This feature touches exactly four existing files (`app/db.py`, `app/schemas.py`, `app/routes.py`, `static/app.js`) plus the tests; no new modules or directories are needed, satisfying Simplicity (IV).
+-
+-## Complexity Tracking
+-
+-> No Constitution Check violations; this section is intentionally empty.
+diff --git a/specs/001-us-04/quickstart.md b/specs/001-us-04/quickstart.md
+deleted file mode 100644
+index 61b8233..0000000
+--- a/specs/001-us-04/quickstart.md
++++ /dev/null
+@@ -1,53 +0,0 @@
+-# Quickstart: validate US-04 (shopper marks items as bought)
+-
+-Validation guide for the feature described in [spec.md](spec.md). Endpoint semantics: [contracts/bought-api.md](contracts/bought-api.md); storage: [data-model.md](data-model.md). This file is a run/verification guide — implementation details belong in `tasks.md` and the implement stage.
+-
+-## Prerequisites
+-
+-- Python packages from `requirements.txt` installed (`fastapi`, `pydantic`, `uvicorn`, `pytest`, `httpx`, `playwright`, `pytest-playwright`); `python` on the PATH.
+-- The app runs from the project root; the database file is taken from `SHOPPING_DB` (default `shopping.db`). Tests use a throwaway file via `tests/conftest.py` — point `SHOPPING_DB` at a scratch file for manual runs so you never pollute real data.
+-- Never start a server in the foreground inside a session; use `fastapi.testclient.TestClient` or run `uvicorn` from an interactive terminal.
+-
+-## 1. API validation (TestClient script)
+-
+-A short script (run as `python`, not as part of the suite) that proves the endpoint end to end — it covers US-04.1 through US-04.3 and the check order:
+-
+-1. Set `SHOPPING_DB` to a fresh temp file, import `app.main.app`, enter `TestClient(app)`.
+-2. Register three users (Anna = shopper/owner, Bob = member, Carla = outsider) via `POST /api/users`; keep the tokens.
+-3. Anna: `POST /api/lists` → list id; add two items (`POST /api/lists/{id}/items`), one as Anna, one as Bob after Bob joins (`POST /api/lists/{id}/join`). Assert each response has `"bought": false` (US-04.1).
+-4. Anna: `PUT /api/items/{id}/bought` with `{"bought": true}` on Bob's item → `200`, `bought: true`; `GET /api/lists/{id}/items` shows `true` (US-04.2). Repeat with `{"bought": false}` → reverts.
+-5. Bob (member): same `PUT` on his own item → `403`, item unchanged. Carla (outsider) → `403` (US-04.3).
+-6. Anna: `{"bought": "maybe"}` → `422`; `{}` → `422`; `{"bought": 1}` → `422` (strict boolean).
+-7. Anna: `PUT /api/items/99999/bought` with a valid body → `404`.
+-8. No token / unknown token with a valid body → `401`.
+-9. Anna: set `bought` to the value it already holds → `200`, item unchanged (FR-010).
+-
+-## 2. Automated suite
+-
+-```bash
+-python -m pytest tests/ -x -q
+-```
+-
+-The US-04 tests (added in the implement stage) exercise the acceptance criteria US-04.1–US-04.6, including the Playwright UI test; all earlier suites must still pass (keep what works).
+-
+-## 3. UI validation (browser)
+-
+-Serve from a terminal (or rely on the running server), open `GET /`:
+-
+-**Shopper flow (US-04.4, US-04.5):**
+-1. Sign in (name form → "Start"), create a list, open it. New items appear under the "To buy" heading.
+-2. Each item shows a checkbox; check one → the item immediately moves to the "Bought" list below, no page reload; the checkbox in "Bought" is checked.
+-3. Uncheck it → it immediately returns to "To buy".
+-4. Reload the page with the item in "Bought", reopen the list → it is still in "Bought" (SC-003).
+-5. Item order within each list is unchanged; editing/deleting still works only on your own items (FR-016).
+-
+-**Member flow (US-04.6):**
+-1. Sign in as a second user, join the list by its ID, open it.
+-2. Both "To buy" and "Bought" are visible, and the shopper's marked item sits in "Bought".
+-3. No checkbox appears on any item in either list; nothing on the page can change a flag (SC-004, FR-014).
+-
+-## Done when
+-
+-- Script section 1 passes all 9 steps (statuses and bodies as in the contract).
+-- `python -m pytest tests/` is green.
+-- Both browser flows above hold, with labels exactly "To buy" and "Bought".
+diff --git a/specs/001-us-04/research.md b/specs/001-us-04/research.md
+deleted file mode 100644
+index 314723b..0000000
+--- a/specs/001-us-04/research.md
++++ /dev/null
+@@ -1,73 +0,0 @@
+-# Research: The shopper marks items as bought (US-04)
+-
+-All unknowns from the Technical Context in [plan.md](plan.md) were resolved against the existing codebase (`app/`, `static/`, `stories/`). No external research was required; every choice below reuses an established project pattern.
+-
+-## R1 — Storing and migrating the `bought` flag on `items`
+-
+-**Unknown**: `items` already exists in every deployed database (FR-002: new items are `false`; existing rows must become `false` too). How is the flag added without breaking existing rows or breaking `init_db()` idempotency?
+-
+-- **Decision**: store it as `bought INTEGER NOT NULL DEFAULT 0` on the existing `items` table. For fresh databases, include the column in the existing `CREATE TABLE IF NOT EXISTS items` statement in `app/db.py`. For existing databases, `init_db()` first checks the column via `PRAGMA table_info(items)` and, only when it is absent, runs `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0`. All existing rows then read as `0`/`false` automatically (FR-002, SC-002).
+-- **Rationale**: SQLite allows `ALTER TABLE ... ADD COLUMN` with `NOT NULL` only when a constant default is provided, which this has. The `PRAGMA table_info` guard keeps `init_db()` idempotent across restarts, matching its documented behavior ("create the tables if they do not exist (idempotent across restarts)").
+-- **Alternatives considered**: a separate `item_states` table (rejected: extra table, joins, and bookkeeping for a single boolean — violates Simplicity IV); dropping and recreating `items` (rejected: destructive, risks losing existing data — violates Keep what works III).
+-
+-## R2 — Body validation: a strict boolean, `422` for `"maybe"`, numbers, and missing `bought`
+-
+-**Unknown**: the spec (US-3 edge cases) rejects `"maybe"`, a number, and an absent `bought` with `422`, but pydantic v2 in lax mode coerces `1`/`0` into booleans for a plain `bought: bool`.
+-
+-- **Decision**: a new model `ItemBought` in `app/schemas.py` whose `bought` field is a strict boolean (pydantic `StrictBool`). Missing field, `"maybe"`, `1`, `0`, and `null` all become FastAPI validation errors → `422` before the handler runs. This matches the existing explicit-validator style in `schemas.py` (e.g., the `quantity` validators that reject booleans).
+-- **Rationale**: FR-008 and spec edge cases list a number as invalid input, so lax coercion is not acceptable. `StrictBool` gives exactly the required set: JSON `true`/`false` accepted, everything else `422`.
+-- **Alternatives considered**: plain `bought: bool` (rejected: would accept `1`/`0`); a hand-rolled `request.json()` check (rejected: duplicates pydantic and changes the standard `422` detail shape other code already relies on).
+-
+-## R3 — Authorization: only the shopper of the item's list, looked up from the item
+-
+-**Unknown**: the endpoint is scoped by item id only (Assumptions, spec US-2); the list and its shopper must be derived from the item, and members — even the item's author — must get `403` while staying distinct from `404`/`422`.
+-
+-- **Decision**: in the new route handler, after FastAPI has produced the validated body: (1) look up the item via the existing `_item_row` helper — `None` → `404`; (2) fetch the item's list via the existing `_list_row` helper; (3) require `list.owner_id == user.id`, else `403`. The list is guaranteed to exist because `items.list_id` has a foreign key to `lists`, but if the list row were ever missing it is treated as `404` (unknown resource), consistent with CONTRACT.md.
+-- **Rationale**: FR-006 (owner only, for any item in the list, regardless of authorship). Reusing `_item_row`/`_list_row` keeps the route small and consistent with `PATCH`/`DELETE /api/items/{id}`. The existing `require_list_access` helper is deliberately **not** reused because it admits members, who must get `403` here.
+-- **Alternatives considered**: reuse `require_list_access` then reject members (rejected: inverts the rule and obscures intent); a dedicated ownership helper (rejected: one call site, no need for a new abstraction — Simplicity IV).
+-
+-## R4 — Request check order
+-
+-**Unknown**: the spec fixes `401` (no/unknown token), `422` (bad body), `404` (unknown item), `403` (not the shopper), and "in every rejected case the item is left unchanged".
+-
+-- **Decision**: enforce the order `401 → 422 → 404 → 403`: authentication via the existing `current_user` dependency runs first (missing/malformed/unknown token → `401`), FastAPI body validation runs second (non-boolean or absent `bought` → `422`), then item lookup (`404`) and ownership (`403`) in the handler. No writes happen before all checks pass, so every rejected request leaves the item unchanged.
+-- **Rationale**: identical to the order already documented in `update_item` ("check order 401 -> 422 -> 404 -> 403"), so the endpoint behaves like its neighbors (US-03.3, spec US-3 acceptance scenarios).
+-- **Alternatives considered**: ownership check before body validation (rejected: would return `403` for a member with a bad body, contradicting the spec's ordering of `422` for the invalid-body scenario which specifies the caller as a shopper, and diverging from the established pattern).
+-
+-## R5 — No-op semantics and response shape
+-
+-**Unknown**: setting `bought` to its current value must still return `200` with the item (FR-010, spec US-2 scenario 4), and the response item must carry the updated `bought`.
+-
+-- **Decision**: the handler performs `UPDATE items SET bought = ? WHERE id = ?`, commits, re-reads the row through the shared item query, and returns it through the shared `_item_shape` helper. No special-casing of unchanged values.
+-- **Rationale**: a single code path always satisfies FR-004 and FR-010; re-reading through the shared shape guarantees the `PUT` response and the `GET` lists match exactly (the same pattern `add_item` and `update_item` already use).
+-- **Alternatives considered**: skipping the `UPDATE` when the value is unchanged (rejected: no observable benefit, extra branch); building a bespoke response dict (rejected: risks drifting from the item shape other endpoints return).
+-
+-## R6 — Exposing `bought` in the item shape
+-
+-**Unknown**: FR-001/FR-005 require `bought` on the item in every read path (`POST .../items`, `GET .../items`, `PATCH`, and the new `PUT`).
+-
+-- **Decision**: add `i.bought` to the two existing item queries (`_list_items` and `_item_row`, plus the re-read in `add_item`) and emit `"bought": bool(row["bought"])` in `_item_shape`. New inserts do not name the column; the table default supplies `0`. SQLite integers map through `bool(...)` to real JSON booleans.
+-- **Rationale**: one shared shape helper and two shared queries already centralize the item representation; extending them keeps every item endpoint consistent with minimal diff (Simplicity IV, Keep what works III).
+-- **Alternatives considered**: a second "bought-aware" shape (rejected: two shapes for one entity would drift); filtering `bought` out for non-shoppers (rejected: the spec requires members to read the same `bought` value, FR-005/SC-004).
+-
+-## R7 — Frontend: two named lists, shopper-only checkboxes, no reload
+-
+-**Unknown**: how the opened-list view must change so that (a) items split into "To buy" and "Bought" preserving order, (b) the shopper alone sees checkboxes, (c) toggling updates the page without reload and survives a reload, (d) members see no checkboxes — while keeping the accessibility rules of CONTRACT.md (elements found by accessible name/role; lists have `aria-label`).
+-
+-- **Decision**: in `static/app.js`, `renderOpenedList` renders an existing `<h3>` "To buy" with `<ul id="to-buy" aria-label="To buy">` **and** a new `<h3>` "Bought" with `<ul id="bought" aria-label="Bought">`. A `renderItems(items)`-style split keeps the API order within each list (edge case: order is unchanged). A checkbox `<input type="checkbox">` is appended to each item `<li>` only when `openedList.owner_id === myUserId` (the existing `myUserId` from `GET /api/me`; `openedList.owner_id` is already part of the list detail), with an accessible name derived from the item. Toggling calls `PUT /api/items/{id}/bought` with `{"bought": checked}`; on `200` the local state item is replaced with the response and both lists re-render in place; on any error the rendered state is left unchanged and the existing `item-action` error box reports it (404 → the item is gone; otherwise a generic retry message). Members get no checkbox in either list, so they cannot change anything.
+-- **Rationale**: FR-011–FR-015, SC-001–SC-004; the contract requires exact labels "To buy"/"Bought", `aria-label` on named lists, and in-place updates; the 200 response already carries the full updated item, so no re-fetch is needed.
+-- **Alternatives considered**: re-fetching the whole list after each toggle (rejected: extra round trip for data the response already provides); hiding "Bought" when empty (rejected: FR-011/FR-014 require both named lists to be shown); moving the checkbox to a per-list action (rejected: the story says "each item has a checkbox").
+-
+-## Consolidation
+-
+-| Question | Resolution |
+-|----------|------------|
+-| Where is `bought` stored? | `items.bought INTEGER NOT NULL DEFAULT 0`, guarded migration in `init_db()` (R1) |
+-| How is the body validated? | `ItemBought` with `StrictBool`; `422` for missing/non-boolean (R2) |
+-| Who may call the endpoint? | Owner of the item's list only; item → list lookup; `403` otherwise (R3) |
+-| What is the error order? | `401 → 422 → 404 → 403`, item untouched on rejection (R4) |
+-| No-op and response? | Always `UPDATE`, re-read, return item via `_item_shape` (R5) |
+-| Where does `bought` appear? | Every item response via the shared shape (R6) |
+-| What does the UI change to? | "To buy" + "Bought" lists; shopper-only checkboxes; in-place toggle; members read-only (R7) |
+-
+-**Result: no NEEDS CLARIFICATION remains.**
+diff --git a/specs/001-us-04/spec.md b/specs/001-us-04/spec.md
+deleted file mode 100644
+index b3242ce..0000000
+--- a/specs/001-us-04/spec.md
++++ /dev/null
+@@ -1,136 +0,0 @@
+-# Feature Specification: The shopper marks items as bought
+-
+-**Feature Branch**: `001-mark-items-bought`
+-
+-**Created**: 2026-12-13
+-
+-**Status**: Draft
+-
+-**Input**: User description: "US-04 — As the shopper, I want to tick items off in the shop, so that the family sees what is already bought. Items also contain `\"bought\": bool` (`false` for new items). `PUT /api/items/{id}/bought` with `{\"bought\": bool}` sets the flag and returns `200` and the item; only the shopper of the item's list may do this for any item in it, anyone else gets `403`. For the shopper each item has a checkbox that moves it between \"To buy\" and a second list named \"Bought\"; members see the \"Bought\" list too, but no checkboxes."
+-
+-## User Scenarios & Testing *(mandatory)*
+-
+-### User Story 1 - The shopper ticks items as bought (Priority: P1)
+-
+-The shopper is the person who created the shopping list. In the shop, they go through the list and tick each item off as they buy it. As soon as they check an item, it leaves the "To buy" list and moves into a second list named "Bought". If they change their mind they simply uncheck it and it moves back to "To buy". Every change is reflected immediately on the page, without a reload, and is still there after the page is reloaded.
+-
+-**Why this priority**: This is the heart of US-04 — the shopper records what has been bought. Nothing in this feature delivers value without it, so it is the minimum viable slice.
+-
+-**Independent Test**: Sign in as the shopper, open the list, and confirm a newly added item is in "To buy". Check its checkbox and confirm it moves to "Bought"; uncheck it and confirm it returns to "To buy". Reload the page and confirm the item is still where it was left. This can be verified by a single shopper and delivers the core ability to track purchases.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** the shopper has opened their list and an item is in "To buy", **When** the shopper checks the item's checkbox, **Then** the item moves from "To buy" to "Bought" and the item's `bought` becomes `true`.
+-2. **Given** the shopper sees an item in "Bought", **When** the shopper unchecks its checkbox, **Then** the item moves back from "Bought" to "To buy" and the item's `bought` becomes `false`.
+-3. **Given** the shopper has marked an item as bought, **When** the shopper reloads the page and reopens the list, **Then** the item is still shown in "Bought".
+-
+----
+-
+-### User Story 2 - The API marks an item as bought (Priority: P1)
+-
+-A caller who is the shopper of an item's list can mark that item as bought or unbought through `PUT /api/items/{id}/bought`, sending `{ "bought": true }` or `{ "bought": false }`. The endpoint is scoped by the item's id (the item's list and its shopper are looked up from the item). On success it returns `200` and the item with its updated `bought` value, and that value is also present when the list's items are read.
+-
+-**Why this priority**: The API is the mechanism every other user story depends on, and its authorization rule (only the shopper may mark items) is security-critical, so it must be correct alongside the shopper flow.
+-
+-**Independent Test**: As the shopper, `PUT /api/items/{id}/bought` with `{ "bought": true }` and confirm a `200` and an item whose `bought` is `true`; repeat with `{ "bought": false }` and confirm the flag reverts. Then read the list's items and confirm the same value is reported. This can be exercised end to end against the API.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** the shopper has a valid token and an item in their list, **When** they send `PUT /api/items/{id}/bought` with `{ "bought": true }`, **Then** the response is `200` and the returned item has `bought` `true`.
+-2. **Given** the shopper has just set an item to `bought` `true`, **When** they send `PUT /api/items/{id}/bought` with `{ "bought": false }`, **Then** the response is `200` and the item's `bought` is back to `false`.
+-3. **Given** an item has been set to `bought` `true`, **When** the list's items are read, **Then** the item is reported with `bought` `true`.
+-4. **Given** the shopper sends the same value the item already has, **When** the request is made, **Then** it still returns `200` with the item unchanged.
+-
+----
+-
+-### User Story 3 - The API protects who may mark items (Priority: P2)
+-
+-Only the shopper of an item's list may mark its items as bought or unbought. A family member who joined the list — even one who added the item themselves — cannot mark it and receives `403`. A request that is not authenticated receives `401`, a request whose body is not a boolean `bought` (for example `{ "bought": "maybe" }`) receives `422`, and a request for an item id that does not exist receives `404`. In every rejected case the item is left unchanged.
+-
+-**Why this priority**: These guard-rails keep the feature correct and secure. They are essential, but they are the "cannot do it wrong" half of the same endpoint as User Story 2, so they come after the shopper flow.
+-
+-**Independent Test**: Using a member token, `PUT /api/items/{id}/bought` with `{ "bought": true }` and confirm a `403` and that the item is unchanged. Then send `{ "bought": "maybe" }` and confirm `422`, and use an unknown item id and confirm `404`. Each can be checked independently against the API.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** a member (or a user who is not on the list at all) with a valid token, **When** they send `PUT /api/items/{id}/bought` with `{ "bought": true }`, **Then** the response is `403` and the item is unchanged.
+-2. **Given** a shopper, **When** they send `PUT /api/items/{id}/bought` with `{ "bought": "maybe" }`, **Then** the response is `422` and the item is unchanged.
+-3. **Given** a shopper, **When** they send `PUT /api/items/{id}/bought` for an item id that does not exist, **Then** the response is `404`.
+-4. **Given** no token or an unknown token, **When** the request is made, **Then** the response is `401`.
+-
+----
+-
+-### User Story 4 - The family sees what is bought (Priority: P2)
+-
+-A family member who joined the list opens it and sees both the "To buy" and the "Bought" lists, so they know which items are already purchased. They can read both lists, but they see no checkboxes and cannot change anything with them.
+-
+-**Why this priority**: Family visibility is the stated goal of US-04 ("so that the family sees what is already bought"), but it depends on the shopper being able to mark items, so it follows the shopper flow.
+-
+-**Independent Test**: As a member, open a list where the shopper has already marked an item as bought and confirm that item appears in "Bought" and that no checkbox is present on any item in either list.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** a member has opened a list and the shopper has marked an item as bought, **When** the member views the lists, **Then** the item appears in the "Bought" list.
+-2. **Given** a member has opened a list, **When** they view the "To buy" and "Bought" lists, **Then** no checkbox is shown on any item.
+-
+----
+-
+-### Edge Cases
+-
+-- **Shopper marks an item they did not add.** Allowed: the shopper may mark any item in their own list as bought or unbought, regardless of who added it.
+-- **Member marks an item they added themselves.** Rejected with `403`: authorship does not grant the right to mark as bought; only the shopper does.
+-- **Body is missing `bought` or `bought` is not a boolean** (for example `"maybe"`, a number, or absent). Rejected with `422`; the item is unchanged.
+-- **Unknown item id.** Rejected with `404`; the item is unchanged.
+-- **No or unknown token.** Rejected with `401`.
+-- **Setting `bought` to the value it already has.** A no-op that still returns `200` with the item.
+-- **Item order.** Marking an item as bought (or unbought) does not change where it appears within its list; items keep their existing order and simply appear under "To buy" or "Bought".
+-- **Authorship rules are preserved.** Marking an item as bought does not change who may edit or delete it; that remains restricted to the item's author.
+-
+-## Requirements *(mandatory)*
+-
+-### Functional Requirements
+-
+-- **FR-001**: The system MUST represent each item's `bought` state as a boolean.
+-- **FR-002**: A newly added item MUST have `bought` set to `false`.
+-- **FR-003**: The system MUST provide `PUT /api/items/{id}/bought` that accepts a JSON body `{ "bought": bool }` and sets the item's `bought` flag.
+-- **FR-004**: On success the endpoint MUST return HTTP `200` and the item with its updated `bought` value.
+-- **FR-005**: The item's `bought` value MUST be reported when the list's items are read, and MUST be `true` after the shopper marks it bought.
+-- **FR-006**: Only the shopper (the owner of the item's list) MAY set the `bought` flag on any item in that list; any other user — including members and users who are not on the list — MUST receive `403`.
+-- **FR-007**: A request with a missing or unknown token MUST receive `401`.
+-- **FR-008**: A request whose body does not provide a boolean `bought` (for example `{ "bought": "maybe" }`, or an absent `bought`) MUST receive `422`.
+-- **FR-009**: A request for an item id that does not exist MUST receive `404`.
+-- **FR-010**: Setting `bought` to the value the item already holds MUST be a no-op that still returns `200` with the item.
+-- **FR-011**: The UI MUST split the opened list's items into two named lists: "To buy", showing items whose `bought` is `false`, and "Bought", showing items whose `bought` is `true`.
+-- **FR-012**: For the shopper, the UI MUST show a checkbox on each item; checking it MUST move the item from "To buy" to "Bought", and unchecking it MUST move the item back to "To buy".
+-- **FR-013**: For the shopper, an item in "To buy" MUST show an unchecked checkbox and an item in "Bought" MUST show a checked checkbox.
+-- **FR-014**: For a member, the UI MUST show both the "To buy" and "Bought" lists but MUST NOT show any checkbox on any item.
+-- **FR-015**: The `bought` state of each item MUST persist so that, after a page reload, each item appears in the list ("To buy" or "Bought") matching its `bought` value.
+-- **FR-016**: Setting an item's `bought` flag MUST NOT change who may edit or delete that item; those actions remain restricted to the item's author.
+-
+-### Key Entities
+-
+-- **Item**: A single thing to buy. Carries a name, a quantity, an optional note, who added it (the author), when it was created, and — new in this feature — a `bought` flag (`false` for a new item, `true` once the shopper marks it as bought). Belongs to exactly one list.
+-- **List**: A shared shopping list with a title, a shopper (the owner who created it), and zero or more members who joined it. Contains the items and is the unit of who may act on them.
+-- **Shopper**: The list's owner. The only person who may mark items as bought or unbought; sees checkboxes on every item.
+-- **Member**: A person who joined the list. Can see the "To buy" and "Bought" lists but has no checkbox and cannot mark items.
+-
+-## Success Criteria *(mandatory)*
+-
+-### Measurable Outcomes
+-
+-- **SC-001**: The shopper can move an item between "To buy" and "Bought" with a single checkbox interaction, and the item is in the correct list immediately, with no page reload.
+-- **SC-002**: Every newly added item appears in "To buy" (not "Bought") until the shopper marks it as bought.
+-- **SC-003**: After the shopper marks an item as bought and reloads the page, the item is still in "Bought" (100% of such items persist their state).
+-- **SC-004**: A family member sees every item the shopper has marked as bought in "Bought" (100% of marked items), and sees no checkbox on any item in either list (100% of items).
+-- **SC-005**: A member's attempt to mark an item as bought is always rejected (100% of attempts) and leaves the item unchanged.
+-- **SC-006**: Invalid `bought` values and unknown item ids are always rejected (100%), and the item is left unchanged in both cases.
+-
+-## Assumptions
+-
+-- The `bought` value in the `PUT /api/items/{id}/bought` body is required and must be a boolean; omitting it or sending a non-boolean (for example the string `"maybe"`) is invalid input (`422`).
+-- The endpoint is scoped by the item's id, consistent with the existing `PATCH /api/items/{id}` and `DELETE /api/items/{id}`; the item's list and its shopper are determined from the item, so the list id is not part of the path.
+-- Setting `bought` to the value the item already holds is a no-op that still succeeds with `200` and returns the item.
+-- Marking an item as bought does not change authorship rules: editing and deleting an item remain restricted to the item's author, exactly as before this feature.
+-- The UI identifies the current user as the "shopper" when they are the opened list's owner, and as a "member" when they joined but did not create it.
+-- "Bought" is shown as a separate list in the same opened-list view as "To buy", and items keep their existing order within whichever list they are shown in.
+-- Members keep their existing read access to the list and its items; this feature only adds the `bought` field and the "Bought" grouping on top of that.
+diff --git a/specs/001-us-04/tasks.md b/specs/001-us-04/tasks.md
+deleted file mode 100644
+index a8313c9..0000000
+--- a/specs/001-us-04/tasks.md
++++ /dev/null
+@@ -1,237 +0,0 @@
+-# Tasks: The shopper marks items as bought (US-04)
+-
+-**Input**: Design documents from `/specs/001-us-04/`
+-
+-**Prerequisites**: plan.md (required), spec.md (required for user stories), research.md, data-model.md, contracts/bought-api.md, quickstart.md
+-
+-**Tests**: Included — the plan's Testing section and quickstart.md explicitly require them: API tests with `pytest` + `fastapi.testclient.TestClient` (per `tests/conftest.py`) and UI behavior tests with `pytest-playwright`. Test tasks are listed first in each story's phase and MUST be written to FAIL before implementation.
+-
+-**Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
+-
+-## Format: `[ID] [P?] [Story] Description`
+-
+-- **[P]**: Can run in parallel (different files, no dependencies)
+-- **[Story]**: Which user story this task belongs to (e.g. US1, US2, US3, US4)
+-- Include exact file paths in descriptions
+-
+-## Path Conventions
+-
+-Single project (constitution V): `app/`, `static/`, `tests/` at the repository root; no `src/` or `backend/` folder.
+-
+----
+-
+-## Phase 1: Setup (Shared Infrastructure)
+-
+-**Purpose**: Confirm the existing baseline before additive changes (constitution III — Keep what works; II — no new packages)
+-
+-- [X] T001 Verify the baseline: confirm the packages from `requirements.txt` (fastapi 0.136.3, pydantic 2.13.4, uvicorn, pytest, httpx, playwright, pytest-playwright) are installed and the existing suite is green from the project root with `python -m pytest tests/ -q` — record this as the pre-change baseline (baseline in tests/)
+-
+-**Checkpoint**: Baseline confirmed — additive changes can begin
+-
+----
+-
+-## Phase 2: Foundational (Blocking Prerequisites)
+-
+-**Purpose**: The `bought` column and its presence in the shared item shape (FR-001, FR-002, FR-005) are needed by every user story
+-
+-**⚠️ CRITICAL**: No user story work can begin until this phase is complete
+-
+-- [X] T002 [P] Extend `app/db.py`: add `bought INTEGER NOT NULL DEFAULT 0` to the existing `CREATE TABLE IF NOT EXISTS items` statement in `init_db()`, and add the guarded migration — read `PRAGMA table_info(items)` and run `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0` only when the column is absent, then commit; `init_db()` must stay idempotent across restarts (research R1, data-model.md "Persistence")
+-- [X] T003 [P] Extend `app/routes.py` so every item response carries `bought`: add `i.bought AS bought` to the SELECT statements in `_list_items()`, in `_item_row()`, and in the re-read query of `add_item()`, and emit `"bought": bool(row["bought"])` in `_item_shape()` (research R6); leave the `add_item` INSERT as-is — the table default supplies `0` for new items (FR-002)
+-
+-**Checkpoint**: Foundation ready — `bought` is stored and reported on every item endpoint; user story implementation can begin
+-
+----
+-
+-## Phase 3: User Story 2 - The API marks an item as bought (Priority: P1)
+-
+-**Goal**: `PUT /api/items/{id}/bought` with `{"bought": bool}` sets the flag and returns `200` and the updated item; the value is persisted and reported when the list's items are read.
+-
+-**Why first among the stories**: spec US-2 — "The API is the mechanism every other user story depends on." User Story 1's checkbox toggle and User Story 4's member reads both call/depend on this endpoint, so it is implemented first even though both P1 stories share the MVP.
+-
+-**Independent Test**: As the shopper, `PUT /api/items/{id}/bought` with `{ "bought": true }` and confirm a `200` and an item whose `bought` is `true`; repeat with `{ "bought": false }` and confirm the flag reverts. Then read the list's items and confirm the same value is reported.
+-
+-### Tests for User Story 2 ⚠️
+-
+-> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+-
+-- [X] T004 [US2] Write failing API tests in `tests/test_items_bought.py` (use the `client` fixture from `tests/conftest.py`; register a shopper, a member, and an outsider via `POST /api/users`): shopper `PUT /api/items/{id}/bought` with `{"bought": true}` → `200` and `bought` `true` (FR-003/FR-004); then `{"bought": false}` → `200` and the flag reverts (FR-010); `GET /api/lists/{id}/items` reports the same value (FR-005); `POST /api/lists/{id}/items` response contains `"bought": false` (FR-002, SC-002); the shopper marks an item that a member added — allowed, `200` (FR-006, spec edge case)
+-
+-### Implementation for User Story 2
+-
+-- [X] T005 [P] [US2] Add an `ItemBought` request model to `app/schemas.py` whose required `bought` field is a strict boolean (import `StrictBool` from `pydantic`, type `bought: StrictBool`) so `"maybe"`, `1`/`0`, `null`, and an absent field all become `422` (research R2, FR-008)
+-- [X] T006 [US2] Implement the route `PUT /items/{item_id}/bought` as `mark_item_bought(item_id: int, payload: ItemBought, user: dict = Depends(current_user))` in `app/routes.py` (add `ItemBought` to the `app.schemas` import): after `current_user` (401) and body validation (422) run, look up the item with `_item_row` (`None` → `404`), fetch its list with `_list_row(item["list_id"])` (treat a missing list as `404`), require `list.owner_id == user["id"]` (else `403`) — do **not** reuse `require_list_access`, which would admit members (research R3/R4); then `UPDATE items SET bought = ? WHERE id = ?`, commit, re-read with `_item_row`, and return `_item_shape(row)` (research R5; check order exactly 401 → 422 → 404 → 403; no write may run before all checks pass)
+-
+-**Checkpoint**: User Story 2 fully functional — the endpoint passes its tests and can be exercised end to end against the API
+-
+----
+-
+-## Phase 4: User Story 1 - The shopper ticks items as bought (Priority: P1) 🎯 MVP
+-
+-**Goal**: The opened list is split into "To buy" and "Bought"; the shopper sees a checkbox on every item that moves it between the two lists in place, without reload, and the state survives a page reload.
+-
+-**Independent Test**: Sign in as the shopper, open the list, and confirm a newly added item is in "To buy". Check its checkbox and confirm it moves to "Bought"; uncheck it and confirm it returns to "To buy". Reload the page and confirm the item is still where it was left.
+-
+-### Tests for User Story 1 ⚠️
+-
+-> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+-
+-- [X] T007 [P] [US1] Write failing UI tests (pytest-playwright, `page` fixture) in `tests/test_ui_bought.py`: sign in as the shopper, create and open a list, add an item → it appears under the "To buy" heading with an unchecked checkbox (FR-011/FR-013); check the checkbox → the item immediately moves into the "Bought" list, its checkbox is checked, and no page reload happens (FR-012, SC-001); uncheck → it immediately returns to "To buy" (FR-012); reload the page and reopen the list → the item is still in the list matching its `bought` value (FR-015, SC-003); elements remain findable by accessible name/role with `aria-label` "To buy"/"Bought" (contracts/bought-api.md "UI contract")
+-
+-### Implementation for User Story 1
+-
+-- [X] T008 [US1] Extend `renderOpenedList()` in `static/app.js`: after the existing `el("h3", null, "To buy")` / `el("ul", { id: "to-buy", "aria-label": "To buy" })` pair, append a new `el("h3", null, "Bought")` and `el("ul", { id: "bought", "aria-label": "Bought" })`, keeping both lists visible even when empty, in this exact order (research R7, FR-011)
+-- [X] T009 [US1] Rework `renderItems(items)` in `static/app.js` to render into both lists: items with `bought === false` into `#to-buy`, items with `bought === true` into `#bought`, each preserving the existing API item order (spec edge case: order unchanged), and every call re-rendering both sections (so the item-add and quantity/delete flows keep working)
+-- [X] T010 [US1] Add the shopper-only checkbox in the per-item rendering of `renderItems` in `static/app.js`: only when `openedList.owner_id === myUserId`, append an `<input type="checkbox">` to each item `<li>`, set `checked` when `item.bought` is `true` (unchecked in "To buy", checked in "Bought"), and give it an accessible name derived from the item (e.g. `aria-label` built from `itemName(item)`); non-owners get no checkbox markup at all (FR-012/FR-013/FR-014, research R7)
+-- [X] T011 [US1] Add `toggleBought(item, checked)` in `static/app.js` and wire the checkboxes' `change` events to it: call `PUT /api/items/{id}/bought` with body `{"bought": checked}` (same `api()` helper pattern as `changeQuantity`); on `200`, replace that item in `openedList.items` with the response and re-render both lists in place via `renderItems(openedList.items)` — no re-fetch, no page reload; on any other status re-render from `openedList.items` (leaving the lists and checkbox states as they were) and report through the existing `item-action` error box (`404` → "That item no longer exists on the list.", otherwise → a generic "Could not update the item. Please try again." message)
+-- [X] T012 [P] [US1] Extend `static/style.css`: extend the existing `ul[aria-label="To buy"]` selectors (list margins, `li` padding, `.item-name`/`.item-author`/`.item-note`/`.item-actions` rules) to also match `ul[aria-label="Bought"]` so both lists share the same styling, and add a small rule for the per-item checkbox so it aligns with the item text
+-
+-**Checkpoint**: User Stories 1 AND 2 both work independently — the shopper's full tick-off flow works end to end (MVP)
+-
+----
+-
+-## Phase 5: User Story 3 - The API protects who may mark items (Priority: P2)
+-
+-**Goal**: Only the shopper of the item's list may mark items — members (even the item's author) and outsiders get `403`; no/unknown token `401`; non-strict-boolean body `422`; unknown item id `404`; every rejected request leaves the item unchanged.
+-
+-**Independent Test**: Using a member token, `PUT /api/items/{id}/bought` with `{ "bought": true }` and confirm a `403` and that the item is unchanged. Then send `{ "bought": "maybe" }` and confirm `422`, and use an unknown item id and confirm `404`.
+-
+-### Tests for User Story 3 ⚠️
+-
+-> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+-
+-- [X] T013 [P] [US3] Extend `tests/test_items_bought.py` with the rejection matrix: a member — including a member who added the item themselves — gets `403` and the item is unchanged (FR-006); an outsider (not on the list) gets `403`; bodies `{"bought": "maybe"}`, `{"bought": 1}`, and `{}` each get `422` with the item unchanged (FR-008); a valid body against a non-existent item id gets `404` (FR-009); no `Authorization` header and an unknown token each get `401` (FR-007); check order: a member with an invalid body receives `422`, not `403` (contracts/bought-api.md: 401 → 422 → 404 → 403)
+-
+-### Implementation for User Story 3
+-
+-- [X] T014 [US3] Verify and, where needed, correct `mark_item_bought` in `app/routes.py` against the US3 tests: check order exactly 401 → 422 → 404 → 403; ownership is `list.owner_id == user["id"]` (a member is rejected even when they authored the item); no DB write runs before all checks pass, so every rejected request leaves the item exactly as it was (FR-006–FR-009, contracts/bought-api.md "Side effect")
+-
+-**Checkpoint**: All rejection paths of the endpoint are locked in by tests — US3 independently verified
+-
+----
+-
+-## Phase 6: User Story 4 - The family sees what is bought (Priority: P2)
+-
+-**Goal**: A member opens the list and sees both "To buy" and "Bought" with each item's `bought` value, and sees no checkbox on any item — they cannot change anything.
+-
+-**Independent Test**: As a member, open a list where the shopper has already marked an item as bought and confirm that item appears in "Bought" and that no checkbox is present on any item in either list.
+-
+-### Tests for User Story 4 ⚠️
+-
+-> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+-
+-- [X] T015 [P] [US4] Extend `tests/test_ui_bought.py` with the member flow: as a member who has joined the list, open a list where the shopper has marked an item as bought → that item appears under the "Bought" heading (FR-011, FR-014, SC-004); both "To buy" and "Bought" are visible; no checkbox element exists on any item in either list, and nothing on the opened-list page can change a flag (FR-014, SC-004)
+-
+-### Implementation for User Story 4
+-
+-- [X] T016 [US4] Verify and, where needed, correct the member view in `static/app.js`: both named lists render for members with each item shown in the list matching its `bought` value, and the checkbox guard (`openedList.owner_id === myUserId`) emits no checkbox markup at all for non-owners (FR-011/FR-014, SC-004)
+-
+-**Checkpoint**: All four user stories independently functional
+-
+----
+-
+-## Phase 7: Polish & Cross-Cutting Concerns
+-
+-**Purpose**: Full validation and regression safety before considering the feature done
+-
+-- [X] T017 Run the `specs/001-us-04/quickstart.md` validation end to end: section 1 (TestClient script, all 9 steps), `python -m pytest tests/ -q` green including the new `tests/test_items_bought.py` and the Playwright UI tests, and both browser flows (shopper, member) holding with the labels exactly "To buy" and "Bought"
+-- [X] T018 [P] Regression check: `python -m pytest tests/ -q` fully green with all pre-existing tests (`tests/test_items_*.py`, `tests/test_us1.py`–`tests/test_us4.py`) still passing; marking an item as bought does not change who may edit or delete it (FR-016, author rules in `app/routes.py` untouched) and item order within each list is unchanged (spec edge cases)
+-
+----
+-
+-## Dependencies & Execution Order
+-
+-### Phase Dependencies
+-
+-- **Setup (Phase 1)**: No dependencies — can start immediately
+-- **Foundational (Phase 2)**: Depends on Setup (baseline) — BLOCKS all user stories
+-- **User Story 2 (Phase 3, P1)**: Depends on Foundational (T002, T003)
+-- **User Story 1 (Phase 4, P1)**: Depends on Foundational **and on User Story 2** — its checkbox toggle and persistence call `PUT /api/items/{id}/bought` (T006)
+-- **User Story 3 (Phase 5, P2)**: Depends on User Story 2 (rejection matrix of the same endpoint, T006)
+-- **User Story 4 (Phase 6, P2)**: Depends on User Story 1 (the two-list rendering, T008–T010)
+-- **Polish (Phase 7)**: Depends on all user stories being complete
+-
+-### User Story Dependencies
+-
+-- **User Story 1 (P1)**: can start after Foundational **and** US2 — independently testable once its endpoint exists
+-- **User Story 2 (P1)**: can start after Foundational — no dependency on other stories
+-- **User Story 3 (P2)**: can start after US2 — locks in the same endpoint's guard-rails
+-- **User Story 4 (P2)**: can start after US1 — member view of the two-list rendering
+-
+-Note: the spec lists US1 before US2, but US1's independent test cannot pass without US2's endpoint ("The API is the mechanism every other user story depends on" — spec US-2), so within the P1 block US2 is implemented first.
+-
+-### Within Each User Story
+-
+-- Tests MUST be written and FAIL before implementation (TDD note in each phase)
+-- Data/column before API before UI
+-- Core implementation before validation/checkpoint
+-- Story complete before moving to the next
+-
+-### Parallel Opportunities
+-
+-- Phase 2: T002 (`app/db.py`) and T003 (`app/routes.py`) in parallel — different files
+-- US2: T004 (tests) and T005 (`app/schemas.py`) in parallel; T006 after T002/T003/T005
+-- US1: T007 (tests) and T012 (`static/style.css`) in parallel with the `static/app.js` work (T008–T011 are sequential — same file)
+-- After US1 completes: US3 (Phase 5) and US4 (Phase 6) in parallel — different files (`app/routes.py` + `tests/test_items_bought.py` vs. `static/app.js` + `tests/test_ui_bought.py`)
+-- Polish: T018 parallel with T017 once all code is in place
+-
+----
+-
+-## Parallel Example: User Story 1
+-
+-```bash
+-# Launch together (different files):
+-Task: "Write failing UI tests in tests/test_ui_bought.py"            # T007
+-Task: "Extend static/style.css for the Bought list + checkboxes"     # T012
+-
+-# Then sequentially in static/app.js (same file, T008 → T009 → T010 → T011):
+-Task: "Add the Bought h3/ul in renderOpenedList()"                   # T008
+-Task: "Rework renderItems() to split by bought, order preserved"     # T009
+-Task: "Shopper-only checkbox in renderItems()"                       # T010
+-Task: "toggleBought() + event wiring + error box handling"           # T011
+-```
+-
+----
+-
+-## Implementation Strategy
+-
+-### MVP First (the P1 block: User Story 2 + User Story 1)
+-
+-1. Complete Phase 1: Setup (baseline green)
+-2. Complete Phase 2: Foundational (CRITICAL — blocks all stories)
+-3. Complete Phase 3: User Story 2 (the endpoint the toggle depends on)
+-4. Complete Phase 4: User Story 1 (the shopper's tick-off flow)
+-5. **STOP and VALIDATE**: run the US1 and US2 independent tests — the shopper can tick items off with no reload and the state persists (SC-001–SC-003)
+-6. Deploy/demo if ready
+-
+-### Incremental Delivery
+-
+-1. Setup + Foundational → foundation ready (`bought` stored and reported everywhere)
+-2. Add US2 (endpoint) → test independently
+-3. Add US1 (shopper UI) → test independently → **MVP**
+-4. Add US3 (guard-rails) → test independently
+-5. Add US4 (member view) → test independently
+-6. Polish → full quickstart validation, regression green
+-7. Each story adds value without breaking previous stories
+-
+-### Parallel Team Strategy
+-
+-With multiple developers:
+-
+-1. Team completes Setup + Foundational together (T002 ∥ T003)
+-2. Once Foundational is done: Developer A takes US2 → then US1 (sequential, shared endpoint/UI)
+-3. After US1: Developer B: US3, Developer C: US4 (parallel — different files)
+-4. Polish phase validates all stories together
+-
+----
+-
+-## Notes
+-
+-- [P] tasks = different files, no dependencies on unfinished work
+-- [Story] label maps each task to its user story for traceability
+-- Every task is self-contained: exact file, exact symbols (`_item_row`, `_list_row`, `_item_shape`, `renderItems`, `renderOpenedList`, `myUserId`, `openedList`, `item-action` error box), and the governing FR/SC from spec.md
+-- Write tests first and confirm they FAIL before implementing
+-- Never start a server in the foreground — use `TestClient` or pytest-playwright (constitution)
+-- Commit after each task or logical group
+-- Stop at any checkpoint to validate the story independently
+-- All changes are additive within the existing four files (`app/db.py`, `app/schemas.py`, `app/routes.py`, `static/app.js`) plus `static/style.css` and `tests/` — no new modules, per plan.md Structure Decision
+diff --git a/specs/001-us-04/checklists/requirements.md b/specs/001-us-05/checklists/requirements.md
+similarity index 51%
+rename from specs/001-us-04/checklists/requirements.md
+rename to specs/001-us-05/checklists/requirements.md
+index 39e2830..ae9d2d8 100644
+--- a/specs/001-us-04/checklists/requirements.md
++++ b/specs/001-us-05/checklists/requirements.md
+@@ -1,4 +1,4 @@
+-# Specification Quality Checklist: The shopper marks items as bought
++# Specification Quality Checklist: Finish a Shopping Trip
+ 
+ **Purpose**: Validate specification completeness and quality before proceeding to planning
+ **Created**: 2026-12-13
+@@ -6,7 +6,7 @@
+ 
+ ## Content Quality
+ 
+-- [x] No implementation details (languages, frameworks, APIs)
++- [x] No implementation details (languages, frameworks, APIs) — *pass, with a documented exception: the Constitution ("The stories are the source of truth") requires copying API paths, status codes, JSON field names and UI labels from the stories exactly; those are written verbatim from `stories/US-05.md`*
+ - [x] Focused on user value and business needs
+ - [x] Written for non-technical stakeholders
+ - [x] All mandatory sections completed
+@@ -27,10 +27,10 @@
+ - [x] All functional requirements have clear acceptance criteria
+ - [x] User scenarios cover primary flows
+ - [x] Feature meets measurable outcomes defined in Success Criteria
+-- [x] No implementation details leak into specification
++- [x] No implementation details leak into specification — *same Constitution-documented exception as above*
+ 
+ ## Notes
+ 
+-- Items marked incomplete require spec updates before `/speckit.clarify` or `/speckit.plan`.
+-- **On implementation detail**: The spec quotes exact API paths, HTTP status codes, the `bought` JSON field, and the UI labels ("To buy", "Bought"). This is intentional: per the project constitution (Principle I), the story is the source of truth and these values must be copied exactly into the spec, plan, and code even though they are implementation details. They are therefore treated as spec content, not as leaked implementation detail.
+-- No `[NEEDS CLARIFICATION]` markers remain; all open points are recorded as informed defaults under Assumptions.
++- All items pass; no spec updates were needed.
++- API details (endpoints, status codes, JSON shape) and exact UI labels appear in the spec because the project Constitution mandates copying them verbatim from the story; the story wins over the "no implementation details" guidance.
++- Items marked incomplete would require spec updates before `/speckit.clarify` or `/speckit.plan`.
+diff --git a/specs/001-us-05/contracts/trips-api.md b/specs/001-us-05/contracts/trips-api.md
+new file mode 100644
+index 0000000..30d9494
+--- /dev/null
++++ b/specs/001-us-05/contracts/trips-api.md
+@@ -0,0 +1,97 @@
++# Contract: Trips API (US-05)
++
++Base prefix `/api`. Every endpoint requires `Authorization: Bearer <token>`; a missing or unknown token returns `401` (CONTRACT.md). Timestamps are ISO 8601 UTC strings (CONTRACT.md). Extra fields in responses are allowed and ignored (CONTRACT.md).
++
++Shared shapes (data model in `../data-model.md`):
++
++```jsonc
++// TripItem
++{ "name": string, "quantity": int, "note": string | null, "author_name": string }
++// Trip
++{ "id": int, "finished_at": string, "items": TripItem[] }
++```
++
++## 1. `POST /api/lists/{list_id}/trips` — finish the trip
++
++Finishes the list's current shopping trip: every bought item of the list becomes a trip item and is removed from the list; items that were not bought stay (FR-001).
++
++- **Body**: none (the endpoint takes no payload, so `422` cannot occur).
++- **Check order** (research R3): `401` (no/unknown token) → `404` (no such list) → `403` (caller is not the list's shopper) → `409` (no bought item). No DB write happens before all checks pass, so every rejected request leaves the list and its trips exactly as they were.
++- **Success**: `201`, body = the new `Trip`.
++
++| Condition | Status | Body |
++|-----------|--------|------|
++| Token missing or unknown | `401` | — |
++| List does not exist | `404` | — |
++| Caller is a member, not the shopper | `403` | — (the member may still *read* the trips) |
++| Caller has not joined the list | `403` | — |
++| The shopper has no bought item | `409` | — and nothing changes: no trip is created, the list is untouched (FR-003) |
++| The shopper finishes with ≥ 1 bought item | `201` | the new `Trip` |
++
++Example:
++
++```http
++POST /api/lists/AbC123/trips
++Authorization: Bearer <shopper-token>
++```
++
++```json
++{
++  "id": 7,
++  "finished_at": "2026-12-13T08:15:00.123456Z",
++  "items": [
++    { "name": "Milk", "quantity": 2, "note": "semi-skimmed", "author_name": "Anna" },
++    { "name": "Bread", "quantity": 1, "note": null, "author_name": "Bob" }
++  ]
++}
++```
++
++Trip items keep the name, quantity, note (including `null`) and author name of the list items at the moment the trip is finished (FR-007, SC-004). `items` order is the list items' creation order (research R4).
++
++## 2. `GET /api/lists/{list_id}/trips` — read the trips
++
++Returns all trips of the list, newest first (FR-005). The shopper and every member may read it; a list with no finished trips returns `200` with `[]` (spec edge case — an empty history, not an error).
++
++- **Body**: none.
++- **Check order**: `401` (no/unknown token) → `404` (no such list) → `403` (caller is not the shopper or a member).
++- **Success**: `200`, body = `Trip[]` ordered newest first.
++
++| Condition | Status | Body |
++|-----------|--------|------|
++| Token missing or unknown | `401` | — |
++| List does not exist | `404` | — |
++| Caller has not joined the list | `403` | — |
++| Shopper or member reads | `200` | `Trip[]`, newest first (may be `[]`) |
++
++Example:
++
++```http
++GET /api/lists/AbC123/trips
++Authorization: Bearer <member-token>
++```
++
++```json
++[
++  {
++    "id": 7,
++    "finished_at": "2026-12-13T08:15:00.123456Z",
++    "items": [
++      { "name": "Milk", "quantity": 2, "note": "semi-skimmed", "author_name": "Anna" },
++      { "name": "Bread", "quantity": 1, "note": null, "author_name": "Bob" }
++    ]
++  },
++  {
++    "id": 3,
++    "finished_at": "2026-12-11T17:40:12.000000Z",
++    "items": [
++      { "name": "Eggs", "quantity": 1, "note": null, "author_name": "Anna" }
++    ]
++  }
++]
++```
++
++## Invariants
++
++- One trip is created per successful finishing action; repeated trips are independent (spec edge case).
++- A finished trip is never modified or deleted by this feature.
++- `finished_at` is the moment the shopper finishes the trip (spec Assumptions).
+diff --git a/specs/001-us-05/contracts/trips-ui.md b/specs/001-us-05/contracts/trips-ui.md
+new file mode 100644
+index 0000000..46616d3
+--- /dev/null
++++ b/specs/001-us-05/contracts/trips-ui.md
+@@ -0,0 +1,38 @@
++# Contract: Trips UI (US-05)
++
++The shopping page (the opened-list view in `static/`) gains two blocks, both rendered in place and never requiring a page reload (CONTRACT.md: "The page updates without a full reload after any action"). Element labels are exactly as written in the story (constitution I); elements are found by accessible name and role, so the History list carries `aria-label="History"` (CONTRACT.md UI rules).
++
++The API behind the blocks is `contracts/trips-api.md`.
++
++## 1. "Finish shopping" button — shopper only
++
++- **Who sees it**: the shopper of the opened list (the user who created it) only. Members of the list do not see the button at all, and neither does a user who has not joined (FR-009, US-05.5).
++- **Where**: in the opened-list view, below the "Bought" list.
++- **Label**: exactly `Finish shopping`.
++- **State**:
++  - disabled while the "Bought" list is empty (FR-008, US-05.5);
++  - enabled as soon as at least one item is bought (FR-008) — the state flips in place as items move between "To buy" and "Bought", no reload.
++- **Behavior on press** (FR-011, US-05.6):
++  1. calls `POST /api/lists/{id}/trips`;
++  2. on `201`: "Bought" becomes empty, the returned trip becomes the first entry of "History", and this happens without a page reload;
++  3. on reload, the page shows the same state (bought items gone, the trip on top of "History") because it is stored server-side (SC-005).
++- **Errors** (shown in the existing inline error pattern, page state unchanged):
++  - `409` (nothing bought): a message that there is nothing bought to finish;
++  - `403` / `404` (unexpected for a shopper): a generic "could not finish the trip" message;
++  - `401`: the page returns to the sign-in state (existing global behavior).
++
++## 2. "History" list — everyone in the list
++
++- **Who sees it**: the shopper and every member of the opened list (FR-010). A user who has not joined never sees the opened list at all, so they see no History.
++- **Where**: in the opened-list view, below the "Bought" list (and the "Finish shopping" button when present).
++- **Structure**: a heading `History` and a list whose accessible name is `History` (`aria-label="History"`); exactly one list item per trip, newest first (FR-010, US-05.4).
++- **Each entry shows**:
++  - the UTC date of `finished_at` as `YYYY-MM-DD` (the first 10 characters of the stored UTC string — no client-local timezone conversion, research R6);
++  - the number of items as `1 item` or `N items` (exact singular/plural forms, US-05.6).
++- **Empty history**: the "History" heading and its (empty) list are shown; this is not an error (spec edge case).
++- **After a finish** (FR-011): the new trip is the first entry, dated today in UTC, without a reload.
++
++## Non-goals
++
++- No editing or deleting of trips in the UI (the spec defines no such action).
++- No per-item detail view of a trip (the story only requires date and item count).
+diff --git a/specs/001-us-05/data-model.md b/specs/001-us-05/data-model.md
+new file mode 100644
+index 0000000..8a6d4ee
+--- /dev/null
++++ b/specs/001-us-05/data-model.md
+@@ -0,0 +1,55 @@
++# Data Model: Finish a Shopping Trip (US-05)
++
++Phase 1 output for `specs/001-us-05/plan.md`. Existing entities (`users`, `lists`, `list_members`, `items`) are defined by the earlier features and are only referenced here; they are not changed by this feature.
++
++## New entities
++
++### Shopping trip (`trips` table)
++
++One finished shopping session for a list; one row per successful finishing action.
++
++| Field | Type / constraint | Source |
++|-------|-------------------|--------|
++| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | generated — exposed as the trip's `id` (int) |
++| `list_id` | `TEXT NOT NULL REFERENCES lists(id)` | the list whose bought items were finished — trips are per list (spec Assumptions) |
++| `finished_at` | `TEXT NOT NULL` | the moment the shopper finishes the trip; ISO 8601 UTC string (e.g. `2026-12-13T08:15:00.123456Z`), written by the finishing route (FR-006, research R6) |
++
++**Relationships**:
++- `lists` 1 ── * `trips`: a list owns many trips; a trip belongs to exactly one list.
++- `trips` 1 ── * `trip_items`: a trip contains the bought items' snapshots.
++
++**Ordering**: a list's trips are returned newest first = `trips.id DESC` (research R4).
++
++**State transitions**: a trip is created once and never modified or deleted by this feature (the spec defines no edit/delete of trips).
++
++### Trip item (`trip_items` table)
++
++An immutable snapshot of one list item at the moment the trip was finished.
++
++| Field | Type / constraint | Source |
++|-------|-------------------|--------|
++| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | generated; orders a trip's items in insertion (= the list items' creation) order |
++| `trip_id` | `INTEGER NOT NULL REFERENCES trips(id)` | the owning trip |
++| `name` | `TEXT NOT NULL` | copied from the list item's `name` (1–100 chars, trimmed — as stored by `items`) |
++| `quantity` | `INTEGER NOT NULL` | copied from the list item's `quantity` (1–99, as stored by `items`) |
++| `note` | `TEXT` (nullable) | copied from the list item's `note`, **`null` preserved as `null`** (FR-007, spec edge case) |
++| `author_name` | `TEXT NOT NULL` | the *name* of the user who added the item to the list, resolved by joining `users` at finishing time (spec Assumptions) |
++
++**Relationships**: `trips` 1 ── * `trip_items`. Intentionally **no** foreign key to `items` or `users`: the source item is deleted in the same transaction (research R1) and only the displayed fields survive, so the snapshot is self-contained.
++
++**Validation rules** (inherited from the items at snapshot time; re-checked nowhere because they are copied verbatim):
++- `name`: non-empty, ≤ 100 characters after trimming.
++- `quantity`: integer 1–99.
++- `note`: `null` or ≤ 200 characters.
++
++## API shapes (contract references)
++
++- **Trip** (returned by both endpoints, FR-006): `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}` — see `contracts/trips-api.md`.
++- **Trip list**: `GET` returns `[Trip, ...]` newest first; `POST` returns the single new `Trip`.
++- Extra fields on returned objects are allowed and ignored (CONTRACT.md, spec Assumptions).
++
++## What does NOT change
++
++- `items`: bought items are **deleted** on a successful finish (FR-001); nothing is added to the table.
++- `users`, `lists`, `list_members`: untouched.
++- No new index is required: `trips` is read per `list_id` (a per-list scan is fine at this scale, constitution IV); `trip_items` per `trip_id` is the same.
+diff --git a/specs/001-us-05/plan.md b/specs/001-us-05/plan.md
+new file mode 100644
+index 0000000..45a7696
+--- /dev/null
++++ b/specs/001-us-05/plan.md
+@@ -0,0 +1,78 @@
++# Implementation Plan: Finish a Shopping Trip (US-05)
++
++**Branch**: `001-us-05` | **Date**: 2026-12-13 | **Spec**: [spec.md](spec.md)
++
++**Input**: Feature specification from `/specs/001-us-05/spec.md`
++
++## Summary
++
++Let the shopper of a list finish a shopping trip: `POST /api/lists/{id}/trips` snapshots every bought item of the list into a new trip record (preserving name, quantity, note and author name), removes those items from the list, and returns `201` with the trip; with nothing bought it returns `409` and changes nothing; members and outsiders get `403` (research R3). `GET /api/lists/{id}/trips` returns all trips of the list newest first to the shopper and members (research R4). The UI gives the shopper a "Finish shopping" button — disabled while "Bought" is empty, hidden from members — and shows everyone in the list a "History" list with one entry per trip (UTC date `YYYY-MM-DD` + "N items"), updating in place without a reload (research R5, R6).
++
++## Technical Context
++
++**Language/Version**: Python 3.13 (backend, fixed by constitution); plain JavaScript (no build step, ES modules not required — the existing `static/app.js` is a single classic script)
++
++**Primary Dependencies**: FastAPI 0.136.3, pydantic 2.13.4, the standard library `sqlite3` module — exactly the packages in `requirements.txt`; no new packages (constitution II)
++
++**Storage**: SQLite via `app/db.py` (`get_db()`), tables created idempotently in `init_db()`. Two new tables: `trips` and `trip_items` (research R1, R2)
++
++**Testing**: pytest with `fastapi.testclient.TestClient` (same harness as `tests/conftest.py`); Playwright available for the UI story; no new test tooling
++
++**Target Platform**: Linux server (uvicorn) + any modern browser
++
++**Project Type**: web-service (FastAPI backend in `app/`) + vanilla HTML/CSS/JS frontend in `static/`
++
++**Performance Goals**: N/A — a single-family app; the finishing action is one short SQLite transaction (research R1)
++
++**Constraints**: fixed stack (constitution II); extend existing code, do not rewrite it (constitution III); no ORM, no pydantic v1 APIs; timestamps are ISO 8601 UTC strings (CONTRACT.md); labels exactly as written in the story
++
++**Scale/Scope**: 2 new API endpoints, 2 new tables, and one section of UI added to the opened-list view; no changes to existing endpoints' behavior
++
++## Constitution Check
++
++*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
++
++- **I. Stories are the source of truth**: PASS — every path, status code, JSON field and UI label in the spec/plan is copied verbatim from `stories/CONTRACT.md` and `stories/US-05.md` (e.g. `POST /api/lists/{id}/trips`, `201`, `409`, `403`, `{"id": int, "finished_at": string, "items": [{"name", "quantity", "note", "author_name"}]}`, button "Finish shopping", list "History", "1 item"/"N items").
++- **II. Fixed stack**: PASS — only FastAPI, pydantic 2, stdlib `sqlite3`, plain JS in `static/`; nothing added to `requirements.txt`.
++- **III. Keep what works**: PASS — the plan only adds: two tables in `init_db()`, two routes + small helpers in `routes.py`, no new schema models needed in `schemas.py` (the POST has no body), and new UI blocks in `app.js`. No existing route, column or UI behavior is touched.
++- **IV. Simplicity**: PASS — no new service layer, no new module; the finishing logic is one transaction in one route handler, mirroring the shape of `mark_item_bought` (research R1, R3).
++- **V. Project structure**: PASS — code stays in the constitution's tree (`app/`, `static/`, `tests/`); there is no `src/` or `backend/` folder.
++
++**Result**: all gates pass; no violations to justify.
++
++## Project Structure
++
++### Documentation (this feature)
++
++```text
++specs/001-us-05/
++├── plan.md              # This file (/speckit.plan command output)
++├── research.md          # Phase 0 output (/speckit.plan command)
++├── data-model.md        # Phase 1 output (/speckit.plan command)
++├── quickstart.md        # Phase 1 output (/speckit.plan command)
++├── contracts/           # Phase 1 output (/speckit.plan command)
++│   ├── trips-api.md     # the two trips endpoints
++│   └── trips-ui.md      # the "Finish shopping" button and the "History" list
++└── tasks.md             # Phase 2 output (/speckit.tasks command - NOT created by /speckit.plan)
++```
++
++### Source Code (repository root)
++
++```text
++app/
++  main.py      the FastAPI instance `app`; started as `uvicorn app.main:app` from the project root (unchanged)
++  db.py        SQLite connection: get_db(); init_db() gains the `trips` and `trip_items` tables
++  routes.py    APIRouter with prefix /api; gains POST /lists/{list_id}/trips and GET /lists/{list_id}/trips
++  schemas.py   request models (unchanged — the finishing POST has no body; no pydantic model needed)
++static/
++  index.html   unchanged
++  app.js       the opened-list view gains the "Finish shopping" button (shopper only) and the "History" list (everyone in the list)
++  style.css    minimal styling for the new button/list, consistent with the existing page
++tests/         the project's own tests (written by /speckit.implement, not this stage)
++```
++
++**Structure Decision**: the constitution's tree (principle V), not the template options. This feature adds two tables in `db.py`, two routes and two or three small helpers in `routes.py`, and one rendered section plus one handler in `static/app.js`. No new module is created — that would violate principle IV.
++
++## Complexity Tracking
++
++> No Constitution Check violations — this section is intentionally empty.
+diff --git a/specs/001-us-05/quickstart.md b/specs/001-us-05/quickstart.md
+new file mode 100644
+index 0000000..f85e855
+--- /dev/null
++++ b/specs/001-us-05/quickstart.md
+@@ -0,0 +1,65 @@
++# Quickstart: Finish a Shopping Trip (US-05)
++
++Run/validation guide proving the feature works end-to-end. Implementation details (where code goes, how transactions are written) belong in `tasks.md` and the implementation phase — this file only says *what to run and what to see*.
++
++- API contract: `contracts/trips-api.md`
++- Data model: `data-model.md`
++- UI contract: `contracts/trips-ui.md`
++
++## Prerequisites
++
++- Python with the packages from `requirements.txt` already installed (no new packages — constitution II).
++- Work from the project root. The app is started as `uvicorn app.main:app`; the API file comes from `SHOPPING_DB` (default `shopping.db`).
++- Never run a server in the foreground of the session (constitution): for API checks use `fastapi.testclient.TestClient` in a short script or a pytest test, e.g. a throwaway file that does:
++
++  ```python
++  import os, tempfile
++  os.environ["SHOPPING_DB"] = os.path.join(tempfile.mkdtemp(), "q.db")
++  from fastapi.testclient import TestClient
++  from app.main import app
++  client = TestClient(app)
++  ```
++
++## Scenario A — the shopper finishes a trip (US-05.1)
++
++1. Register a shopper (`POST /api/users`, name `Anna`), a list (`POST /api/lists`), and three items on it.
++2. Mark two of them bought (`PUT /api/items/{id}/bought`, `{"bought": true}`) as the shopper.
++3. **Run** `POST /api/lists/{list_id}/trips` as the shopper.
++4. **Expect** `201` with `{"id": int, "finished_at": "...Z", "items": [...]}` where `items` is exactly the two bought items, each keeping its name, quantity, note and `author_name`.
++5. **Run** `GET /api/lists/{list_id}/items`. **Expect** only the one not-bought item remains.
++
++## Scenario B — nothing bought (US-05.2)
++
++1. A list with no bought item (or with the previous trip already finished).
++2. **Run** `POST /api/lists/{list_id}/trips` as the shopper.
++3. **Expect** `409`; `GET /api/lists/{list_id}/trips` still returns `[]` and `GET /api/lists/{list_id}/items` is untouched.
++
++## Scenario C — access rules (US-05.3)
++
++1. Register a member (`Bob`) who joined the list and an outsider (`Carla`) who did not.
++2. **Run** `POST /api/lists/{list_id}/trips` as `Bob` and as `Carla`. **Expect** `403` for both; no trip created.
++3. **Run** `GET /api/lists/{list_id}/trips` as `Bob`. **Expect** `200` with all trips, newest first.
++4. **Run** the same `GET` as `Carla`. **Expect** `403`.
++5. **Run** both endpoints for a nonexistent list id as any authenticated user. **Expect** `404`.
++6. **Run** `POST` without a token. **Expect** `401`.
++
++## Scenario D — order and repeated trips (US-05.4)
++
++1. Finish a trip with two bought items; buy two more items (or re-add two); finish again.
++2. **Run** `GET /api/lists/{list_id}/trips`. **Expect** both trips, the later one first; each trip's items keep quantity, note (`null` stays `null`) and author name.
++
++## Scenario E — the page (US-05.5, US-05.6)
++
++Manual or Playwright (the project already depends on `playwright` + `pytest-playwright`, and `tests/test_ui_bought.py` shows the harness):
++
++1. As the shopper, open the list. **Expect** the "Finish shopping" button to be present but **disabled** while "Bought" is empty, and a "History" heading whose list is empty.
++2. Check an item as bought. **Expect** the button to enable in place (no reload).
++3. Press "Finish shopping". **Expect** "Bought" empty, the new trip on top of "History" showing today's UTC date as `YYYY-MM-DD` and `1 item` (or `N items`), all without a reload.
++4. Reload the page. **Expect** the same state: bought items gone, the trip still at the top of "History".
++5. Repeat steps 1–4 as the member. **Expect** no "Finish shopping" button, but the same "History" entries.
++
++## Done when
++
++- Scenarios A–D pass against a throwaway `SHOPPING_DB`.
++- Scenario E passes in a browser session.
++- The existing test suites (`tests/`) still pass — nothing from US-01…US-04 changed (constitution III).
+diff --git a/specs/001-us-05/research.md b/specs/001-us-05/research.md
+new file mode 100644
+index 0000000..a18f753
+--- /dev/null
++++ b/specs/001-us-05/research.md
+@@ -0,0 +1,80 @@
++# Research: Finish a Shopping Trip (US-05)
++
++Phase 0 output for `specs/001-us-05/plan.md`. Every unknown in the plan's Technical Context and every technology/integration choice is resolved here.
++
++## R1 — Shape of the finishing action: one transaction, snapshot then remove
++
++**Decision**: `POST /api/lists/{list_id}/trips` runs one SQLite transaction in a single `get_db()` connection: (1) select the list's bought items ordered by `id`; (2) if none → raise `409` before any `INSERT`/`DELETE` is executed, so nothing changes; (3) otherwise `INSERT` the trip row, `INSERT` one `trip_items` row per bought item, `DELETE` the bought `items` rows, then `conn.commit()`.
++
++**Rationale**: the story requires that with nothing bought the request "changes nothing", and that on success the bought items both appear in the new trip and disappear from the list. Doing both in one transaction on one connection makes the pair atomic; on a mid-way error a rollback (the handler's `finally: conn.close()` without a successful `commit`) leaves the list untouched. This mirrors the existing per-request, per-connection style in `routes.py` (e.g. `mark_item_bought`) and avoids any new abstraction (constitution IV).
++
++**Alternatives considered**:
++- Two round-trips (create trip, then delete items) — rejected: a failure between them would leave bought items duplicated (in trip and list) or orphaned.
++- A "soft delete" flag on `items` instead of removing them — rejected: the spec says bought items *leave* the list; `GET /items` would have to filter, and the list would accumulate dead rows, changing existing behavior (constitution III).
++
++## R2 — Storage of a trip: two tables with a denormalized item snapshot
++
++**Decision**: two new tables in `init_db()`:
++
++- `trips (id INTEGER PRIMARY KEY AUTOINCREMENT, list_id TEXT NOT NULL REFERENCES lists(id), finished_at TEXT NOT NULL)`
++- `trip_items (id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL REFERENCES trips(id), name TEXT NOT NULL, quantity INTEGER NOT NULL, note TEXT, author_name TEXT NOT NULL)`
++
++A trip item copies the bought item's `name`, `quantity`, `note` (including `null`) and the author's **name** (resolved by joining `users` at finishing time), not foreign keys to the `items`/`users` rows.
++
++**Rationale**: the story calls a trip item "a snapshot of a list item at the moment the trip was finished" and the items are deleted right after, so referencing them would either need cascade rules or dangling references. Copying the four displayed fields (plus `quantity`) is the smallest change that guarantees SC-004 (quantity, note and author name always preserved). `note TEXT` nullable matches the existing `items.note` convention. `id INTEGER PRIMARY KEY AUTOINCREMENT` on both tables matches the project's existing style (`users`, `items`) and gives a reliable monotonic id for newest-first ordering (R4).
++
++**Alternatives considered**:
++- `trip_items.item_id` referencing `items` with the item row kept — rejected: bought items must leave the list; keeping the row just to satisfy an FK would change `GET /items` semantics.
++- A JSON blob of items on the trip row — rejected: less consistent with the project's relational style and harder to query; the spec's contract shape (id, finished_at, items) is served identically either way.
++
++## R3 — Check order and status codes for `POST /api/lists/{list_id}/trips`
++
++**Decision**: `401` (no/unknown token, from `current_user`) → `404` (list does not exist, via `_list_row`) → `403` (caller is not the list owner) → `409` (no bought item) → `201` + the trip. On `409`, `403`, `404` and `401` the list and its trips are untouched.
++
++**Rationale**: it extends the exact ordering convention already used by the US-04 endpoint (`401 → 422 → 404 → 403`, `contracts/bought-api.md` of the previous feature). The finishing POST has **no request body**, so `422` cannot occur; `409` is the last check, after identity/ownership, because "nothing bought" is a business outcome of an authorized shopper's action, and the spec's acceptance scenarios pair `409` with "the list is untouched" — no DB write may precede it. Ownership is checked against `lists.owner_id` exactly like `mark_item_bought` (a member — even the author of the bought item — must get `403`).
++
++**Alternatives considered**:
++- `403` before `404` — rejected: the project convention and the contract's general rule ("if a list ... does not exist, the response is 404"; "if it exists but the user is neither the shopper nor a member ... 403") put 404 first.
++- Reusing `require_list_access` for ownership — rejected: that helper grants access to members too; finishing is shopper-only (same reason recorded for US-04).
++
++## R4 — Listing trips and newest-first order
++
++**Decision**: `GET /api/lists/{list_id}/trips` returns `200` with the list of trips ordered `trips.id DESC`, each shaped `{"id": int, "finished_at": string, "items": [{...}]}` where `items` are the `trip_items` rows of that trip ordered by their `id` (insertion order = the list items' creation order, so the shopper sees them in the order they added them). Access: `404` for a missing list, `403` for a non-member, via `require_list_access` (the shopper and members may both read, FR-005). An empty result is `[]`, not an error (spec edge case).
++
++**Rationale**: `AUTOINCREMENT` ids are monotonic, so `id DESC` is the cheapest reliable newest-first order (research R1), and it is per-list because every row carries its `list_id`. Reading reuses the shared access helper already used by `list_items` — the least new code that satisfies FR-005.
++
++**Alternatives considered**:
++- Ordering by `finished_at DESC` — rejected: two trips finished in the same second would tie; id order is unambiguous and matches "newest first" by creation.
++
++## R5 — UI: "Finish shopping" button and "History" list
++
++**Decision**: in `renderOpenedList()` the opened-list section gains, after the "Bought" block:
++
++- a `<button>` labelled exactly `Finish shopping`, rendered **only when `openedList.owner_id === myUserId`** (the shopper), with the `disabled` attribute while the rendered "Bought" list is empty and removed as soon as at least one bought item is rendered. It calls `POST /api/lists/{id}/trips` on click, then in place: removes the bought items from `openedList.items`, prepends the returned trip to the local trips state, and re-renders — no page reload (FR-008…FR-011).
++- an `<h3>` heading `History` followed by a list with `aria-label="History"`, rendered for **everyone in the list** (shopper and members), one `<li>` per trip newest first, each showing `YYYY-MM-DD` (the first 10 characters of the UTC `finished_at` string) and `1 item` / `N items`.
++
++Trips are loaded in `openList()` together with the items (`GET /api/lists/{id}/trips`), which is also what makes the finished state survive a page reload (SC-005). Errors from the finish call are shown in the existing `errorBox`/`showError` pattern: `409` → "There is nothing bought to finish.", `403` → "Only the shopper of the list can finish the trip." (members never see the button, so this covers the unexpected path).
++
++**Rationale**: it reuses the page's existing state machine (`openedList`, `renderItems`, `errorBox`, `api()`), keeps the labels exactly as written in `stories/US-05.md` (constitution I), finds elements by accessible name/role as CONTRACT.md requires (`aria-label` on the History list), and performs every action without a full page reload (CONTRACT.md UI rules).
++
++**Alternatives considered**:
++- Reloading the page after finishing — rejected: CONTRACT.md requires the page to update without a full reload after any action, and the spec makes it an acceptance criterion (SC-001).
++- A separate "History" page — rejected: the story says the entry appears in the shopping page's view; the UI must stay minimal (constitution IV).
++
++## R6 — Timestamp format and UTC date display
++
++**Decision**: `finished_at` is written as `datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")` — the exact pattern already used in `add_item` — so it is an ISO 8601 UTC string ending in `Z`, as FR-006 requires. The UI date is `finished_at.slice(0, 10)`, which is the UTC calendar date precisely because the stored string is UTC.
++
++**Rationale**: reusing the existing convention keeps all timestamps in the app in one shape, and slicing the stored UTC string avoids client-side timezone conversion, which could show the wrong calendar date to users in other timezones (spec: "the date shown in History is the UTC calendar date of that moment").
++
++**Alternatives considered**:
++- Letting the browser format the date locally — rejected: it would violate the UTC-date requirement for users outside UTC.
++- Storing an integer epoch — rejected: the contract requires an ISO 8601 string in the API response.
++
++## R7 — Tests and validation
++
++**Decision**: pytest tests in `tests/` on the same `TestClient` harness as the existing suites (fresh `SHOPPING_DB` per run, users/lists registered inline), covering: `201` + trip shape + list left with only the not-bought item; `409` + no change; member `403` (finishing) but `200` (reading); outsider `403` on both; `404` on a missing list; newest-first order across several trips; `null` note preserved; and a Playwright UI check of the button/history per the existing `test_ui_bought.py` pattern.
++
++**Rationale**: the existing tests (`tests/test_items_bought.py`) show the project's exact harness and style; the constitution forbids starting a server in the foreground, so `TestClient`/Playwright are the only allowed execution paths.
++
++**Alternatives considered**: manual curl validation — rejected: not repeatable and the constitution's workflow is test-first (see the previous features' tasks).
+diff --git a/specs/001-us-05/spec.md b/specs/001-us-05/spec.md
+new file mode 100644
+index 0000000..792302b
+--- /dev/null
++++ b/specs/001-us-05/spec.md
+@@ -0,0 +1,110 @@
++# Feature Specification: Finish a Shopping Trip
++
++**Feature Branch**: `001-us-05`
++
++**Created**: 2026-12-13
++
++**Status**: Draft
++
++**Input**: User description: "US-05 Finish a shopping trip — As the shopper, I want to finish the trip when I leave the shop, so that bought items leave the list and the family can see what was bought. Depends on: US-04."
++
++## User Scenarios & Testing *(mandatory)*
++
++### User Story 1 - The shopper finishes the trip (Priority: P1)
++
++The shopper has checked off what was bought at the shop. When they leave, they finish the trip: every bought item leaves the list and becomes part of a new trip record, so the family can see exactly what was bought and when. Items that were not bought stay on the list.
++
++**Why this priority**: This is the core action of the feature — without it, bought items never leave the list and no trip history exists for the family.
++
++**Independent Test**: Can be fully tested by finishing a trip that has bought items (receiving the new trip with exactly those items and the list left with only the not-bought item), and by finishing a trip with nothing bought (receiving `409` and no change).
++
++**Acceptance Scenarios**:
++
++1. **Given** a list with two bought items and one item that is not bought, **When** the shopper finishes the trip, **Then** a new trip is returned with exactly the two bought items and each keeps its quantity, note and author name, and the list then contains only the item that was not bought.
++2. **Given** a list where no item is bought, **When** the shopper finishes the trip, **Then** the request is rejected with `409` and nothing changes: no trip is created and the list is untouched.
++3. **Given** a list with bought items, **When** a member of the list tries to finish the trip, **Then** the request is rejected with `403`.
++4. **Given** a list with bought items, **When** a user who has not joined the list tries to finish the trip, **Then** the request is rejected with `403`.
++
++---
++
++### User Story 2 - The family sees what was bought (Priority: P2)
++
++Everyone in the list (the shopper and all members) can open the "History" of a list and see one entry per finished trip, newest first. Each entry shows the date the trip finished and how many items it contains, so the family always knows what was bought and by whom.
++
++**Why this priority**: The stated purpose of finishing a trip is that "the family can see what was bought"; the history is how that value is delivered to everyone who is not the shopper.
++
++**Independent Test**: Can be fully tested by reading the trips of a list as the shopper and as a member (receiving all trips, newest first, with the full trip shape) and by reading them as a user who has not joined (receiving `403`).
++
++**Acceptance Scenarios**:
++
++1. **Given** a list with several finished trips, **When** the shopper or a member reads the trips, **Then** all trips of the list are returned newest first, each as `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`.
++2. **Given** a list with finished trips, **When** a user who has not joined the list reads the trips, **Then** the request is rejected with `403`.
++3. **Given** a page for a list that has finished trips, **When** the shopper or a member views it, **Then** a list named "History" is shown with one list item per trip, newest first; each shows the UTC date of `finished_at` as `YYYY-MM-DD` and the number of items as "1 item" or "N items".
++
++---
++
++### User Story 3 - The page finishes the trip without a reload (Priority: P3)
++
++In the shopping page, the shopper sees a "Finish shopping" button that is disabled while the "Bought" section is empty. Pressing it finishes the trip in place: "Bought" becomes empty and the new trip appears at the top of "History", all without a page reload, and the result still holds after a reload.
++
++**Why this priority**: It is the presentation of the core action for the shopper; the API already delivers the value, so this is the least critical of the three but needed for the described shopping flow.
++
++**Independent Test**: Can be fully tested in the UI by checking an item (the button enables), pressing "Finish shopping" ("Bought" empties and the new trip tops "History" without a reload), and confirming a member's view never shows the button.
++
++**Acceptance Scenarios**:
++
++1. **Given** the shopper's page with nothing bought, **When** they view it, **Then** the "Finish shopping" button is present but disabled.
++2. **Given** the shopper's page, **When** an item is checked as bought, **Then** the "Finish shopping" button is enabled.
++3. **Given** a member's page, **When** they view the list, **Then** the "Finish shopping" button is not shown at all.
++4. **Given** the shopper's page with bought items, **When** they press "Finish shopping", **Then** "Bought" is empty, the new trip is the first item of "History" showing its date and item count, and this happens without a page reload; after a page reload the same state is shown.
++
++### Edge Cases
++
++- Finishing a trip whose list has no bought items at all: `409`, and neither the list nor any trip changes.
++- A trip item with no note: the note is `null` and is preserved as `null` in the trip.
++- Repeated trips: finishing a trip several times (bought items removed between finishes) produces several trips, all listed newest first.
++- An item that was not bought stays on the list and may be bought and finished in a later trip.
++- A nonexistent list: finishing or reading its trips returns `404`.
++- A user who is neither the shopper nor a member: both finishing and reading return `403`.
++- The history of a list with no finished trips at all: an empty "History" (no entries), not an error.
++
++## Requirements *(mandatory)*
++
++### Functional Requirements
++
++- **FR-001**: The system MUST allow the shopper of a list to finish a trip: every bought item of the list becomes an item of a new trip and is removed from the list; items that are not bought stay on the list.
++- **FR-002**: The finishing action MUST return `201` and the new trip.
++- **FR-003**: The system MUST return `409` and change nothing when no item of the list is bought.
++- **FR-004**: Only the shopper of a list MUST be able to finish its trip; members MUST get `403`, and users who have not joined the list MUST get `403`.
++- **FR-005**: The system MUST let the shopper and members read all trips of the list, returned newest first; a user who has not joined the list MUST get `403` for both finishing and reading, and a nonexistent list MUST return `404`.
++- **FR-006**: Every trip MUST expose `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`, where `finished_at` is an ISO 8601 UTC timestamp.
++- **FR-007**: Trip items MUST keep the name, quantity, note (including `null`), and author name of the list items at the moment the trip is finished.
++- **FR-008**: For the shopper, the page MUST show a button labelled "Finish shopping" that is disabled while "Bought" is empty and enabled as soon as at least one item is bought.
++- **FR-009**: The "Finish shopping" button MUST NOT be shown to members of the list.
++- **FR-010**: For everyone in the list, the page MUST show a list named "History" with one list item per trip, newest first; each entry MUST show the UTC date of `finished_at` as `YYYY-MM-DD` and the number of items as "1 item" or "N items".
++- **FR-011**: After "Finish shopping" is pressed, the page MUST show an empty "Bought" and the new trip at the top of "History" without a page reload, and the same state MUST be present after a page reload.
++
++### Key Entities
++
++- **Shopping trip**: One finished shopping session for a list. Attributes: identifier, the time it finished (UTC), and the set of items that were bought. It belongs to one list and is ordered newest first among the list's trips.
++- **Trip item**: A snapshot of a list item at the moment the trip was finished. Attributes: name, quantity, optional note, and the name of the user who added the item to the list.
++
++## Success Criteria *(mandatory)*
++
++### Measurable Outcomes
++
++- **SC-001**: The shopper finishes a trip with a single action and sees the result — bought items gone, new trip on top of "History" — immediately, without a page reload.
++- **SC-002**: 100% of finished trips appear in "History" for the shopper and every member, in newest-first order, each with the correct date and the correct item count ("1 item" or "N items").
++- **SC-003**: 100% of finishing attempts by non-shoppers (members and users who have not joined) are rejected, and 100% of finishing attempts with nothing bought are rejected without any change to the list or its trips.
++- **SC-004**: Trip items always preserve quantity, note and author name, so a family member can identify what was bought and who asked for it on every finished trip.
++- **SC-005**: The finished state (empty "Bought", top "History" entry) still holds after a page reload, so the family never sees bought items resurrect on the list.
++
++## Assumptions
++
++- The feature builds on US-04: items can already be marked as bought on a list, and that "Bought" grouping already exists in the UI.
++- `finished_at` is the moment the shopper finishes the trip; the date shown in "History" is the UTC calendar date of that moment.
++- Trip history is per list: each list has its own set of trips; one trip is created per finishing action.
++- The author name of a trip item is the name of the user who added that item to the list (users have a name and no password).
++- Trip state is stored by the application, so it survives a page reload without client-side storage.
++- Extra fields on returned objects are allowed and ignored; the fields listed above are the ones that must be present.
++- "Everyone in the list" means the shopper and all members; users who have not joined the list see none of this feature's data.
+diff --git a/specs/001-us-05/tasks.md b/specs/001-us-05/tasks.md
+new file mode 100644
+index 0000000..f943f76
+--- /dev/null
++++ b/specs/001-us-05/tasks.md
+@@ -0,0 +1,209 @@
++# Tasks: Finish a Shopping Trip (US-05)
++
++**Input**: Design documents from `specs/001-us-05/`
++
++**Prerequisites**: plan.md (required), spec.md (required for user stories), research.md, data-model.md, contracts/ (trips-api.md, trips-ui.md), quickstart.md
++
++**Tests**: Included — research R7 decides pytest with `fastapi.testclient.TestClient` (harness in `tests/conftest.py`) plus one Playwright UI check following the existing `tests/test_ui_bought.py` pattern. Tests are written FIRST and must FAIL before the implementation of their story.
++
++**Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
++
++## Format: `[ID] [P?] [Story] Description`
++
++- **[P]**: Can run in parallel (different files, no dependencies)
++- **[Story]**: Which user story this task belongs to (e.g., US1, US2, US3)
++- Include exact file paths in descriptions
++
++## Path Conventions
++
++- This project has no `src/` or `backend/` folder (constitution V). Backend code is `app/main.py`, `app/db.py`, `app/routes.py`; the frontend is `static/index.html`, `static/app.js`, `static/style.css`; tests are `tests/`.
++- Work from the project root. Never start a server in the foreground (constitution): verify via pytest/TestClient or Playwright.
++
++---
++
++## Phase 1: Setup (Shared Infrastructure)
++
++**Purpose**: Establish a green baseline before touching anything (US-01…US-04 already work — constitution III).
++
++- [X] T001 Run the existing test suite `pytest tests/ -q` from the project root and confirm it is fully green; record it as the baseline that must stay green after every later task (tests/)
++
++**Checkpoint**: Baseline green — the feature can be built without breaking US-01…US-04.
++
++---
++
++## Phase 2: Foundational (Blocking Prerequisites)
++
++**Purpose**: The two new tables exist. Both US1 (writing trips) and US2 (reading them) block on this.
++
++**⚠️ CRITICAL**: No user story work can begin until this phase is complete
++
++- [X] T002 Add the `trips` and `trip_items` tables to `init_db()` in `app/db.py`, idempotent `CREATE TABLE IF NOT EXISTS` matching `data-model.md` and research R2 exactly: `trips (id INTEGER PRIMARY KEY AUTOINCREMENT, list_id TEXT NOT NULL REFERENCES lists(id), finished_at TEXT NOT NULL)` and `trip_items (id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL REFERENCES trips(id), name TEXT NOT NULL, quantity INTEGER NOT NULL, note TEXT, author_name TEXT NOT NULL)`; no new index, no new module (constitution IV)
++
++**Checkpoint**: A fresh `SHOPPING_DB` (e.g. a throwaway temp file) gets both tables on app import; existing tables are untouched.
++
++---
++
++## Phase 3: User Story 1 - The shopper finishes the trip (Priority: P1) 🎯 MVP
++
++**Goal**: `POST /api/lists/{id}/trips` (contracts/trips-api.md §1): one transaction that snapshots every bought item into a new trip and removes those items from the list; `201` + the trip on success; `409` with nothing changed when nothing is bought; `403` for members and outsiders; `404` for a missing list; `401` without a token.
++
++**Independent Test**: Can be fully tested by finishing a trip that has bought items (receiving the new trip with exactly those items and the list left with only the not-bought item), and by finishing a trip with nothing bought (receiving `409` and no change) — spec.md US-05.1.
++
++### Tests for User Story 1 (write FIRST, confirm they FAIL)
++
++- [X] T003 [P] [US1] Write pytest tests for the finishing endpoint in tests/test_us5_finish.py using the `client` fixture from tests/conftest.py (register users/lists/items inline, mark items bought via `PUT /api/items/{id}/bought` per the tests/test_items_bought.py pattern): shopper with two bought + one not-bought item gets `201` and a trip of exactly `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}` with quantity, note (a `null` note stays `null`) and author name preserved, and `GET /api/lists/{id}/items` then shows only the not-bought item; nothing bought gets `409` with `GET /api/lists/{id}/trips` still `[]` and the items list untouched; a member who joined gets `403` (and `GET /api/lists/{id}/trips` stays `[]`); a user who has not joined gets `403`; a nonexistent list id gets `404`; a request without a token gets `401`. Run `pytest tests/test_us5_finish.py -q` and confirm the tests FAIL (endpoint does not exist yet)
++
++### Implementation for User Story 1
++
++- [X] T004 [US1] Implement `POST /lists/{list_id}/trips` (route decorator `@router.post("/lists/{list_id}/trips", status_code=201)`) in app/routes.py as one transaction on a single `get_db()` connection (research R1, mirroring `mark_item_bought`): fetch the list with the existing `_list_row` helper → `404` if missing; shopper-only ownership check `row["owner_id"] == user["id"]` else `403` (do NOT reuse `require_list_access` — it admits members, research R3); then in order: `SELECT` the list's bought items (`bought = 1`) ordered by `id`, joined with `users` for `author_name`, and if none raise `409` before any write; otherwise `INSERT` one `trips` row with `finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")` (the exact `add_item` pattern), `INSERT` one `trip_items` row per bought item copying `name`, `quantity`, `note` (including `NULL`) and the resolved `author_name`, `DELETE` exactly the bought `items` rows, `conn.commit()`; build and return the trip shape `{"id": int, "finished_at": string, "items": [...]}` with `items` in insertion order (research R4); no request body, no new pydantic model in app/schemas.py, no new module (plan.md Constitution Check)
++- [X] T005 [US1] Verify the story: run `pytest tests/test_us5_finish.py -q` and confirm green, then `pytest tests/ -q` and confirm the full baseline suite is still green (no US-01…US-04 regression)
++
++**Checkpoint**: User Story 1 is fully functional and independently testable — the API can finish a trip and the list reflects it. **This is the MVP.**
++
++---
++
++## Phase 4: User Story 2 - The family sees what was bought (Priority: P2)
++
++**Goal**: `GET /api/lists/{id}/trips` returns all trips of a list newest first to the shopper and members (`403` for outsiders, `404` for a missing list, `200 []` for an empty history); the opened-list view in the page shows a "History" list to everyone in the list — one entry per trip, `YYYY-MM-DD` (UTC) + "1 item"/"N items" (contracts/trips-ui.md §2).
++
++**Independent Test**: Can be fully tested by reading the trips of a list as the shopper and as a member (receiving all trips, newest first, with the full trip shape) and by reading them as a user who has not joined (receiving `403`); the "History" block renders the same entries in the page — spec.md US-05.2.
++
++### Tests for User Story 2 (write FIRST, confirm they FAIL)
++
++- [X] T006 [P] [US2] Write pytest tests for the history endpoint in tests/test_us5_history.py (same harness; seed trips by calling `POST /api/lists/{id}/trips` from US1 with bought items, or by inserting `trips`/`trip_items` rows directly via `get_db()`): shopper and a joined member each get `200` with all trips of the list in newest-first (`id DESC`) order, each trip `{"id": int, "finished_at": string, "items": [...]}` with that trip's `trip_items` in insertion order and a `null` note preserved as `null`; a list with no finished trips gets `200` with `[]`; a user who has not joined gets `403`; a nonexistent list id gets `404`; a request without a token gets `401`. Run `pytest tests/test_us5_history.py -q` and confirm the tests FAIL (endpoint does not exist yet)
++
++### Implementation for User Story 2
++
++- [X] T007 [US2] Implement `GET /lists/{list_id}/trips` (route decorator `@router.get("/lists/{list_id}/trips")`) in app/routes.py: `current_user` (401) → `require_list_access` (404, then 403 — shopper and members may both read, research R4) → `SELECT` the list's `trips` ordered `id DESC` with their `trip_items` ordered by `trip_items.id`, and return `Trip[]` shaped exactly as contracts/trips-api.md §2 (empty list → `[]`); reuse the existing helpers, add no new module
++- [X] T008 [US2] In static/app.js, load the list's trips when opening a list: in `openList()` fetch `GET /api/lists/{id}/trips` (via the existing `api()` helper) and store the result in the opened-list state (e.g. `openedList.trips`), and in `renderOpenedList()` render, after the "Bought" block, a heading `History` and a `<ul>` with `id` and `aria-label="History"` containing one `<li>` per trip newest first, each showing `trip.finished_at.slice(0, 10)` (the UTC `YYYY-MM-DD` — never a client-local conversion, research R6) and `1 item` or `N items` with exactly those singular/plural forms; render the heading and the (possibly empty) list for everyone in the list — an empty history is not an error (contracts/trips-ui.md §2); re-render this block in place whenever items move to/from "Bought" (the existing `renderItems()` re-render path) so the block stays consistent without a page reload
++- [X] T009 [US2] Add minimal styling for the "History" heading/list in static/style.css, consistent with the existing "To buy"/"Bought" blocks (no new framework, constitution II)
++- [X] T010 [US2] Verify the story: run `pytest tests/test_us5_history.py -q` and `pytest tests/ -q` and confirm green; then follow Scenario C of quickstart.md (member reads `200` newest first, outsider `403`, missing list `404`, no token `401`) and confirm the "History" block renders per contracts/trips-ui.md §2 in a browser (Scenario E steps 1 and 5, member part)
++
++**Checkpoint**: User Stories 1 AND 2 both work independently — the trip can be finished via the API and every member can read the history and see "History" in the page.
++
++---
++
++## Phase 5: User Story 3 - The page finishes the trip without a reload (Priority: P3)
++
++**Goal**: The shopper's page shows a "Finish shopping" button (disabled while "Bought" is empty, never shown to members); pressing it finishes the trip in place — "Bought" empties, the new trip tops "History", no page reload, and the state holds after a reload (contracts/trips-ui.md §1).
++
++**Independent Test**: Can be fully tested in the UI by checking an item (the button enables), pressing "Finish shopping" ("Bought" empties and the new trip tops "History" without a reload), and confirming a member's view never shows the button — spec.md US-05.3.
++
++### Tests for User Story 3 (write FIRST, confirm they FAIL)
++
++- [X] T011 [P] [US3] Write Playwright UI tests in tests/test_ui_trips.py following the existing tests/test_ui_bought.py harness (sign in as shopper and member, open a list): the "Finish shopping" button (find by role `button` and accessible name `Finish shopping`) is present but **disabled** while "Bought" (role `list`, name `Bought`) is empty; checking an item as bought enables the button in place; pressing it leaves "Bought" empty and puts a new entry first in "History" (role `list`, name `History`) showing today's UTC date `YYYY-MM-DD` and `1 item`/`N items`, all without a page reload (no navigation event); after `page.reload()` the same state is shown; the member's page shows **no** "Finish shopping" button but the same "History" entries (quickstart.md Scenario E; CONTRACT.md UI rules: elements are found by accessible name and role)
++
++### Implementation for User Story 3
++
++- [X] T012 [US3] In static/app.js, render the "Finish shopping" button in `renderOpenedList()` directly below the "Bought" list (above "History"), **only when the current user is the list's shopper** (`openedList.owner_id` equals the signed-in user's id — members must never see it, FR-009); set the `disabled` attribute while the rendered "Bought" list is empty and leave it enabled as soon as at least one bought item is rendered, with the state flipping in place whenever items move between "To buy" and "Bought" (i.e. re-rendered by the existing `toggleBought()`/`renderItems()` paths) without a page reload
++- [X] T013 [US3] In static/app.js, wire the "Finish shopping" button's click handler: call `POST /api/lists/{id}/trips` via the existing `api()` helper; on `201`, remove the bought items from `openedList.items`, prepend the returned trip to the local trips state (making it the first "History" entry), and re-render the opened-list view in place — no page reload (FR-011); on `409` show in the existing inline error pattern the message "There is nothing bought to finish."; on `403`/`404` (unexpected for a shopper) show a generic "Could not finish the trip." message; on `401` fall through to the existing sign-in handling; page state is unchanged on error (contracts/trips-ui.md §1)
++- [X] T014 [US3] Verify the story: run `pytest tests/test_ui_trips.py -q` and confirm green, then `pytest tests/ -q` for the full suite; then run Scenario E of quickstart.md end to end (shopper disabled→enabled→press→in-place result→reload holds, then member sees no button but the same "History")
++
++**Checkpoint**: All three user stories are independently functional — the shopper finishes the trip from the page, the family sees "History", and nothing requires a reload.
++
++---
++
++## Phase 6: Polish & Cross-Cutting Concerns
++
++**Purpose**: Cross-check every acceptance scenario and invariant against the implemented feature; confirm nothing from US-01…US-04 changed.
++
++- [X] T015 [P] Run all of quickstart.md (Scenarios A–E) against a throwaway `SHOPPING_DB` temp file and confirm each "Expect" holds, including repeated trips newest first (Scenario D) and a `null` note preserved (Scenario D)
++- [X] T016 [P] Audit the diff against the acceptance scenarios of spec.md, the invariants of contracts/trips-api.md, and the non-goals of contracts/trips-ui.md (no trip edit/delete anywhere, no per-item trip detail view), and confirm `app/schemas.py`, `app/main.py`, `static/index.html` and all pre-existing routes/labels are byte-for-byte behavior-unchanged (constitution III); fix any discrepancy found
++- [X] T017 Run the complete test suite `pytest tests/ -q` from the project root and confirm 100% green, including all US-01…US-04 suites
++
++**Checkpoint**: Feature complete — all three stories pass, all scenarios verified, baseline intact.
++
++---
++
++## Dependencies & Execution Order
++
++### Phase Dependencies
++
++- **Setup (Phase 1)**: No dependencies - can start immediately
++- **Foundational (Phase 2)**: Depends on Setup completion - BLOCKS all user stories (both stories read/write the `trips`/`trip_items` tables)
++- **User Stories (Phase 3–5)**: All depend on Foundational (Phase 2) completion
++  - US1 (P1): depends only on Phase 2
++  - US2 (P2): depends only on Phase 2; its GET endpoint is independent of the POST endpoint, and the "History" UI needs the GET endpoint (T008 after T007)
++  - US3 (P3): depends on US1 (the button calls `POST /api/lists/{id}/trips`) and on US2's "History" block + local trips state (the new trip is prepended to it, T012/T013 after T008)
++- **Polish (Phase 6)**: Depends on all desired user stories being complete
++
++### User Story Dependencies
++
++- **User Story 1 (P1)**: Can start after Foundational (Phase 2) — no dependencies on other stories; this is the MVP
++- **User Story 2 (P2)**: Can start after Foundational (Phase 2); the API endpoint is story-independent, but seeding "several trips" in tests is simplest once the US1 endpoint exists, so in practice Phase 4 follows Phase 3
++- **User Story 3 (P3)**: Starts after US1 (endpoint to call) and US2 (History block + trips state to update) — but is still independently verifiable via its own Playwright test
++
++### Within Each User Story
++
++- Tests (marked [P]) MUST be written and confirmed to FAIL before implementation
++- Foundational tables (Phase 2) before any endpoint
++- API endpoint before the UI that consumes it (T007 → T008; T004 → T012/T013)
++- Same-file work (e.g. two tasks both editing app/routes.py or static/app.js) is sequential, never parallel
++- Story complete before moving to the next priority
++
++### Parallel Opportunities
++
++- T003 and T006: the two API test files are separate files and can be written by two workers at once (both only need Phase 2; T006's seeding can use direct `trips`/`trip_items` inserts to stay independent of US1)
++- T008 and T009: different files (static/app.js vs static/style.css), both after T007 — run together
++- T011 and T012: different files (tests/test_ui_trips.py vs static/app.js) — run together, T013 still sequential with T012
++- T015 and T016: separate verification concerns (quickstart scenarios vs diff audit) — run together
++- Across stories: with the sequential dependency chain above, US1 → US2 → US3 is the practical order for a single worker; the [P] marks show where two workers can split files within a story
++
++---
++
++## Parallel Example: User Story 2
++
++```bash
++# After T007 (GET endpoint done), launch both UI pieces together:
++Task: "T008 [US2] History block in static/app.js"     (one worker)
++Task: "T009 [US2] History styling in static/style.css" (second worker)
++
++# Before that, the two stories' test suites can be drafted in parallel
++# from Phase 2 onward:
++Task: "T003 [US1] pytest tests in tests/test_us5_finish.py"
++Task: "T006 [US2] pytest tests in tests/test_us5_history.py" (seed trips via direct table inserts to stay independent)
++```
++
++---
++
++## Implementation Strategy
++
++### MVP First (User Story 1 Only)
++
++1. Complete Phase 1: Setup (baseline green)
++2. Complete Phase 2: Foundational (CRITICAL - blocks all stories)
++3. Complete Phase 3: User Story 1 (tests first, then the POST endpoint)
++4. **STOP and VALIDATE**: `pytest tests/test_us5_finish.py -q` + full suite green; Scenario A of quickstart.md passes
++5. The API alone already delivers the core value — bought items leave the list and a trip record exists
++
++### Incremental Delivery
++
++1. Complete Setup + Foundational → Foundation ready
++2. Add User Story 1 → Test independently → demo (MVP!)
++3. Add User Story 2 → Test independently (API + "History" block) → demo
++4. Add User Story 3 → Test independently (Playwright Scenario E) → done
++5. Each story adds value without breaking previous stories; the Phase 6 polish audit confirms constitution III
++
++### Parallel Team Strategy
++
++With two developers:
++
++1. Both complete Phase 1 + 2 (T001, T002) together
++2. Once Foundational is done:
++   - Developer A: US1 (T003 → T004 → T005)
++   - Developer B: US2 tests (T006, seeding trips directly) and, after T004 lands, the rest of US2 (T007 → T008 ∥ T009 → T010)
++3. US3 (T011 ∥ T012 → T013 → T014) follows; it needs both the POST endpoint and the "History" block
++4. Phase 6 (T015 ∥ T016 → T017) finishes the feature
++
++---
++
++## Notes
++
++- [P] tasks = different files, no dependencies on unfinished work
++- [Story] label maps each task to its user story for traceability (US1/US2/US3 = spec.md Priorities P1/P2/P3)
++- All paths, status codes, JSON fields and UI labels in these tasks are copied verbatim from `stories/CONTRACT.md`, `stories/US-05.md`, spec.md and `specs/001-us-05/contracts/` (constitution I)
++- No new packages, no new modules, no ORM (constitution II and IV): the only files touched are `app/db.py`, `app/routes.py`, `static/app.js`, `static/style.css`, plus new files under `tests/`
++- Confirm tests FAIL before implementing each story (test-first workflow)
++- Commit after each task or logical group
++- Stop at any checkpoint to validate the story independently against its "Independent Test" line and the quickstart.md scenario(s)
++- Avoid: vague tasks, same-file parallelism, cross-story dependencies that break story independence
+diff --git a/static/app.js b/static/app.js
+index ad56b11..dbf9ba0 100644
+--- a/static/app.js
++++ b/static/app.js
+@@ -208,6 +208,7 @@ async function openList(listId) {
+   try {
+     openedList = await api(path);
+     openedList.items = await api(path + "/items");
++    openedList.trips = await api(path + "/trips");
+   } catch (err) {
+     if (err.status === 401) return; // already cleared the token and rendered the sign-in view
+     showError("open", "Could not open that list.");
+@@ -277,6 +278,36 @@ function renderItems(items) {
+   if (!toBuy || !bought) return;
+   toBuy.replaceChildren(...items.filter((item) => !item.bought).map(itemLi));
+   bought.replaceChildren(...items.filter((item) => item.bought).map(itemLi));
++  // Keep the shopper's "Finish shopping" button in sync: disabled while the
++  // rendered "Bought" list is empty, enabled as soon as at least one item is
++  // bought (FR-008) — the state flips in place whenever items move.
++  const finish = document.querySelector("#finish-shopping");
++  if (finish) {
++    if (bought.children.length === 0) finish.setAttribute("disabled", "");
++    else finish.removeAttribute("disabled");
++  }
++  renderHistory();
++}
++
++// One "History" entry per trip (FR-010, US-05.4): the UTC date as YYYY-MM-DD —
++// the first 10 characters of the stored UTC string, never a client-local
++// conversion (research R6) — and exactly "1 item" or "N items".
++function historyLi(trip) {
++  const count = trip.items.length;
++  return el(
++    "li",
++    null,
++    trip.finished_at.slice(0, 10) + " \u2014 " + (count === 1 ? "1 item" : count + " items"),
++  );
++}
++
++// Re-render the "History" list in place from `openedList.trips` (stored
++// newest-first). Called from `renderItems()` so the block stays consistent
++// whenever items move between "To buy" and "Bought" (US-05.4, US-05.6).
++function renderHistory() {
++  const history = document.querySelector("#history");
++  if (!history || !openedList) return;
++  history.replaceChildren(...openedList.trips.map(historyLi));
+ }
+ 
+ // Set `item`'s quantity to `quantity` via PATCH and re-render in place (FR-014).
+@@ -304,6 +335,27 @@ async function changeQuantity(item, quantity) {
+   }
+ }
+ 
++// Finish the shopping trip: the POST snapshots every bought item into a trip
++// and removes those items from the list (contracts/trips-api.md §1). On `201`
++// the bought items leave the rendered list and the returned trip becomes the
++// first "History" entry — in place, without a reload (FR-011, US-05.6). A
++// rejected call leaves the rendered list and "History" unchanged.
++async function finishTrip() {
++  clearError("finish");
++  try {
++    const trip = await api("/api/lists/" + encodeURIComponent(openedList.id) + "/trips", {
++      method: "POST",
++    });
++    openedList.items = openedList.items.filter((item) => !item.bought);
++    openedList.trips = [trip, ...openedList.trips];
++    renderItems(openedList.items);
++  } catch (err) {
++    if (err.status === 401) return; // already cleared the token and rendered the sign-in view
++    if (err.status === 409) showError("finish", "There is nothing bought to finish.");
++    else showError("finish", "Could not finish the trip.");
++  }
++}
++
+ // Set `item`'s bought value via PUT and re-render in place (US-04.1, US-04.3).
+ // A rejected call (422/404) leaves the rendered list unchanged (US-04.3).
+ async function toggleBought(item, checked) {
+@@ -343,6 +395,17 @@ async function removeItem(item) {
+   }
+ }
+ 
++// The shopper-only "Finish shopping" button (US-05.5): present only when the
++// signed-in user created the list, and disabled while the rendered "Bought"
++// list is empty (FR-008). `renderItems()` keeps the disabled state in sync.
++function finishButton() {
++  const boughtCount = openedList.items.filter((item) => item.bought).length;
++  const btn = el("button", { type: "button", id: "finish-shopping" }, "Finish shopping");
++  if (boughtCount === 0) btn.setAttribute("disabled", "");
++  btn.addEventListener("click", () => finishTrip());
++  return btn;
++}
++
+ function renderOpenedList() {
+   const section = document.querySelector("#opened-list");
+   if (!section) return;
+@@ -361,6 +424,10 @@ function renderOpenedList() {
+     el("ul", { id: "to-buy", "aria-label": "To buy" }),
+     el("h3", null, "Bought"),
+     el("ul", { id: "bought", "aria-label": "Bought" }),
++    // "Finish shopping" is shopper-only (FR-009): members never see it.
++    ...(openedList.owner_id === myUserId ? [finishButton(), errorBox("finish")] : []),
++    el("h3", null, "History"),
++    el("ul", { id: "history", "aria-label": "History" }),
+     errorBox("item-action"),
+   );
+   renderItems(openedList.items);
+diff --git a/static/style.css b/static/style.css
+index e6efdaa..7856b9b 100644
+--- a/static/style.css
++++ b/static/style.css
+@@ -170,6 +170,19 @@ ul[aria-label="Bought"] .item-actions .item-delete:hover {
+   background: #fbeef0;
+ }
+ 
++/* US-05 — "History": one entry per trip (UTC date + item count); stays
++   visible (reserved space) even when empty, like "To buy" and "Bought" */
++ul[aria-label="History"] {
++  margin: 0.25rem 0 1rem;
++  padding: 0.25rem 0 0.25rem 1.5rem;
++  min-height: 2rem;
++}
++
++ul[aria-label="History"] li {
++  padding: 0.25rem 0;
++  color: #555;
++}
++
+ /* US-04 — the shopper-only "bought" checkbox, aligned with the item text */
+ ul[aria-label="To buy"] li input[type="checkbox"],
+ ul[aria-label="Bought"] li input[type="checkbox"] {
+diff --git a/stories/US-04.md b/stories/US-04.md
+deleted file mode 100644
+index abff2fe..0000000
+--- a/stories/US-04.md
++++ /dev/null
+@@ -1,24 +0,0 @@
+-# US-04 The shopper marks items as bought
+-
+-As the shopper, I want to tick items off in the shop, so that the family sees what is already bought.
+-
+-Depends on: US-03.
+-
+-## API
+-
+-- Items also contain `"bought": bool`, `false` for new items.
+-- `PUT /api/items/{id}/bought` with `{"bought": bool}` sets the flag and returns `200` and the item. Only the shopper of the item's list may do this, for any item in it; anyone else gets `403`.
+-
+-## UI
+-
+-- For the shopper, each item has a checkbox. Checking it moves the item from "To buy" to a second list named "Bought"; unchecking moves it back.
+-- Members see the "Bought" list too, but no checkboxes.
+-
+-## Acceptance criteria
+-
+-- **US-04.1** A new item has `bought` `false`.
+-- **US-04.2** The shopper marks a member's item as bought: `200` and `bought` `true`, also in the list; `{"bought": false}` reverts it.
+-- **US-04.3** A member gets `403`; `{"bought": "maybe"}` returns `422`; an unknown item id returns `404`.
+-- **US-04.4** The shopper checks an item, and it moves from "To buy" to "Bought"; this survives a page reload.
+-- **US-04.5** The shopper unchecks an item in "Bought", and it moves back to "To buy".
+-- **US-04.6** A member sees no checkboxes, and sees an item the shopper bought in "Bought".
+diff --git a/stories/US-05.md b/stories/US-05.md
+new file mode 100644
+index 0000000..a32730e
+--- /dev/null
++++ b/stories/US-05.md
+@@ -0,0 +1,27 @@
++# US-05 Finish a shopping trip
++
++As the shopper, I want to finish the trip when I leave the shop, so that bought items leave the list and the family can see what was bought.
++
++Depends on: US-04.
++
++## API
++
++- `POST /api/lists/{id}/trips` finishes a trip: every bought item of the list becomes an item of a new trip and is removed from the list; items that are not bought stay. Returns `201` and the trip. Only the shopper may do this; members get `403`.
++- If no item is bought, it returns `409` and changes nothing.
++- `GET /api/lists/{id}/trips` returns `200` and all trips of the list, newest first. The shopper and members may read it.
++- Trip: `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`.
++
++## UI
++
++- The shopper sees a button "Finish shopping", disabled while "Bought" is empty. Members do not see it.
++- Everyone in the list sees a list named "History" with one list item per trip, newest first. Each shows the UTC date of `finished_at` as `YYYY-MM-DD` and the number of items as "1 item" or "N items".
++- After "Finish shopping", "Bought" is empty and the new trip is at the top of "History", without a page reload.
++
++## Acceptance criteria
++
++- **US-05.1** With two bought items and one not bought, the shopper finishes the trip: `201` with the two items; the list then has only the item that was not bought.
++- **US-05.2** With no bought items, finishing returns `409` and no trip appears.
++- **US-05.3** A member gets `403` when finishing but can read the trips; a user who has not joined gets `403` for both.
++- **US-05.4** Trips are returned newest first; trip items keep quantity, note and author name.
++- **US-05.5** For the shopper "Finish shopping" is disabled while nothing is bought and enabled after an item is checked; a member does not see the button.
++- **US-05.6** After "Finish shopping", "Bought" is empty and the first item of "History" shows the date and "2 items"; this survives a page reload.
+diff --git a/tests/test_ui_trips.py b/tests/test_ui_trips.py
+new file mode 100644
+index 0000000..5dd06bd
+--- /dev/null
++++ b/tests/test_ui_trips.py
+@@ -0,0 +1,239 @@
++"""US3 — the shopper finishes the trip from the page (UI), pytest-playwright (US-05).
++
++Harness: a background uvicorn on a free port with a scratch SHOPPING_DB,
++following the us04_ui_check / test_ui_bought.py pattern (never a foreground
++server). Written first and confirmed FAILING before implementation
++(tasks.md T011).
++
++Covers quickstart.md Scenario E:
++- the "Finish shopping" button is present but disabled while "Bought" is empty;
++- checking an item enables it in place (no reload);
++- pressing it empties "Bought" and puts the new trip first in "History"
++  (today's UTC YYYY-MM-DD + "1 item"/"N items"), without a page reload;
++- the state holds after a page reload;
++- the member's page shows no "Finish shopping" button but the same "History".
++"""
++
++import os
++import socket
++import subprocess
++import sys
++import tempfile
++import time
++import urllib.request
++from datetime import datetime, timezone
++
++import pytest
++from playwright.sync_api import expect
++
++
++def _free_port() -> int:
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++@pytest.fixture(scope="session")
++def ui_server():
++    """Background uvicorn with its own scratch database, torn down afterwards."""
++    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++    work = tempfile.mkdtemp(prefix="us05-ui-")
++    db = os.path.join(work, "ui.db")
++    log = open(os.path.join(work, "uvicorn.log"), "ab")
++    port = _free_port()
++    base = f"http://127.0.0.1:{port}"
++    env = dict(os.environ, SHOPPING_DB=db)
++    proc = subprocess.Popen(
++        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
++        cwd=root,
++        env=env,
++        stdout=log,
++        stderr=log,
++    )
++    try:
++        for _ in range(100):
++            try:
++                urllib.request.urlopen(base + "/static/style.css", timeout=1)
++                break
++            except Exception:
++                if proc.poll() is not None:
++                    raise RuntimeError("server process exited early; see uvicorn.log")
++                time.sleep(0.2)
++        else:
++            raise RuntimeError("server did not come up")
++        yield base
++    finally:
++        proc.terminate()
++        try:
++            proc.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++            proc.wait(timeout=10)
++        log.close()
++        try:
++            os.remove(db)
++            os.rmdir(work)
++        except OSError:
++            pass
++
++
++@pytest.fixture()
++def page(browser, ui_server):
++    """A fresh context per test, started on the app root (own localStorage)."""
++    context = browser.new_context()
++    page = context.new_page()
++    page.goto(ui_server)
++    yield page
++    context.close()
++
++
++def sign_in(page, name):
++    page.get_by_label("Your name").fill(name)
++    page.get_by_role("button", name="Start").click()
++    page.get_by_text("Signed in as").wait_for(state="visible")
++
++
++def create_and_open_list(page, title):
++    page.get_by_label("List title").fill(title)
++    page.get_by_role("button", name="Create list").click()
++    page.get_by_role("button", name="Open").wait_for(state="visible")
++    page.get_by_role("button", name="Open").click()
++    # an empty <ul> has no size, so wait on the "To buy" heading (always visible)
++    page.get_by_role("heading", name="To buy").wait_for(state="visible")
++
++
++def add_item(page, name, quantity=None):
++    page.get_by_label("Item name").fill(name)
++    if quantity is not None:
++        page.get_by_label("Quantity").fill(str(quantity))
++    page.get_by_role("button", name="Add", exact=True).click()
++    page.get_by_role("list", name="To buy").locator("li").wait_for(state="visible")
++
++
++def finish_button(page):
++    return page.get_by_role("button", name="Finish shopping")
++
++
++def test_button_present_but_disabled_while_bought_is_empty(page):
++    sign_in(page, "Anna")
++    create_and_open_list(page, "Groceries")
++    add_item(page, "Milk")
++
++    # US-05.5: the shopper sees the button, disabled while "Bought" is empty
++    btn = finish_button(page)
++    expect(btn).to_be_visible()
++    expect(btn).to_be_disabled()
++    expect(page.locator("#bought li")).to_have_count(0)
++
++
++def test_checking_an_item_enables_the_button_in_place(page):
++    sign_in(page, "Anna")
++    create_and_open_list(page, "Groceries")
++    add_item(page, "Milk")
++
++    location = page.evaluate("window.location.href")
++    page.get_by_role("checkbox", name="Milk").check()
++    expect(page.locator("#bought li")).to_have_count(1)
++
++    # US-05.5: enabled as soon as at least one item is bought — in place, no reload
++    expect(finish_button(page)).to_be_enabled()
++    assert page.evaluate("window.location.href") == location
++
++
++def test_pressing_finishes_the_trip_in_place_and_tops_history(page):
++    sign_in(page, "Anna")
++    create_and_open_list(page, "Groceries")
++    add_item(page, "Milk")
++    add_item(page, "Bread", quantity=2)
++
++    # two bought items, one would stay — but finish removes only the bought ones
++    page.get_by_role("checkbox", name="Milk").check()
++    page.get_by_role("checkbox", name="Bread (2)").check()
++    expect(page.locator("#bought li")).to_have_count(2)
++
++    location = page.evaluate("window.location.href")
++    finish_button(page).click()
++
++    # US-05.6 / FR-011: "Bought" emptied, both items gone from the list
++    expect(page.locator("#bought li")).to_have_count(0)
++    expect(page.locator("#to-buy li")).to_have_count(0)
++
++    # the new trip is the first (and only) "History" entry
++    expect(page.get_by_role("list", name="History")).to_be_visible()
++    expect(page.locator("#history li")).to_have_count(1)
++    first = page.locator("#history li").first
++    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
++    expect(first).to_contain_text(today_utc)
++    expect(first).to_contain_text("2 items")
++
++    # with "Bought" empty again the button is disabled again — in place
++    expect(finish_button(page)).to_be_disabled()
++
++    # all of it without a page reload
++    assert page.evaluate("window.location.href") == location
++
++
++def test_state_holds_after_reload(page):
++    sign_in(page, "Anna")
++    create_and_open_list(page, "Groceries")
++    add_item(page, "Milk")
++
++    page.get_by_role("checkbox", name="Milk").check()
++    expect(page.locator("#bought li")).to_have_count(1)
++    finish_button(page).click()
++    expect(page.locator("#bought li")).to_have_count(0)
++    expect(page.locator("#history li")).to_have_count(1)
++
++    # FR-011 / SC-005: the stored trip shows again after a full reload
++    page.reload()
++    page.get_by_text("Signed in as").wait_for(state="visible")
++    page.get_by_role("button", name="Open").click()
++    page.get_by_role("heading", name="To buy").wait_for(state="visible")
++
++    expect(page.locator("#to-buy li")).to_have_count(0)
++    expect(page.locator("#bought li")).to_have_count(0)
++    first = page.locator("#history li").first
++    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
++    expect(first).to_contain_text(today_utc)
++    expect(first).to_contain_text("1 item")
++
++
++def test_member_sees_the_history_but_no_finish_button(browser, ui_server):
++    """US-05.5: members never see the button, but they do see the same "History"."""
++    a = browser.new_context()
++    ap = a.new_page()
++    ap.goto(ui_server)
++    sign_in(ap, "Anna")
++    create_and_open_list(ap, "Groceries")
++    add_item(ap, "Milk")
++    add_item(ap, "Bread")
++    ap.get_by_role("checkbox", name="Milk").check()
++    ap.get_by_role("checkbox", name="Bread").check()
++    expect(ap.locator("#bought li")).to_have_count(2)
++    finish_button(ap).click()
++    expect(ap.locator("#bought li")).to_have_count(0)
++    expect(ap.locator("#history li")).to_have_count(1)
++    list_id = ap.locator("#opened-list-id").inner_text()
++    a.close()
++
++    b = browser.new_context()
++    bp = b.new_page()
++    bp.goto(ui_server)
++    sign_in(bp, "Bob")
++    bp.get_by_label("List ID").fill(list_id)
++    bp.get_by_role("button", name="Join list").click()
++    bp.get_by_role("button", name="Open").wait_for(state="visible")
++    bp.get_by_role("button", name="Open").click()
++    bp.get_by_role("heading", name="To buy").wait_for(state="visible")
++
++    # the same "History" entry, newest first, with date and item count
++    expect(bp.get_by_role("list", name="History")).to_be_visible()
++    expect(bp.locator("#history li")).to_have_count(1)
++    first = bp.locator("#history li").first
++    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
++    expect(first).to_contain_text(today_utc)
++    expect(first).to_contain_text("2 items")
++
++    # FR-009: no "Finish shopping" button anywhere on the member's page
++    assert bp.get_by_role("button", name="Finish shopping").count() == 0
++    b.close()
+diff --git a/tests/test_us5_finish.py b/tests/test_us5_finish.py
+new file mode 100644
+index 0000000..40657bd
+--- /dev/null
++++ b/tests/test_us5_finish.py
+@@ -0,0 +1,162 @@
++"""US1 — the shopper finishes a trip via POST /api/lists/{id}/trips (US-05).
++
++Written first, failing, per the TDD note in specs/001-us-05/tasks.md (T003).
++Contract: specs/001-us-05/contracts/trips-api.md §1.
++"""
++
++
++def register(client, name):
++    r = client.post("/api/users", json={"name": name})
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def auth(user):
++    return {"Authorization": f"Bearer {user['token']}"}
++
++
++def create_list(client, user, title):
++    r = client.post("/api/lists", json={"title": title}, headers=auth(user))
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def add_item(client, user, list_id, name, quantity=None, note=None):
++    payload = {"name": name}
++    if quantity is not None:
++        payload["quantity"] = quantity
++    if note is not None:
++        payload["note"] = note
++    r = client.post(f"/api/lists/{list_id}/items", json=payload, headers=auth(user))
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def mark_bought(client, user, item):
++    r = client.put(f"/api/items/{item['id']}/bought", json={"bought": True}, headers=auth(user))
++    assert r.status_code == 200, r.text
++
++
++def get_items(client, user, list_id):
++    r = client.get(f"/api/lists/{list_id}/items", headers=auth(user))
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def test_finish_returns_trip_with_exactly_the_bought_items(client):
++    anna = register(client, "Anna")  # shopper / list owner
++    lst = create_list(client, anna, "Groceries")
++    milk = add_item(client, anna, lst["id"], "Milk", quantity=2, note="semi-skimmed")
++    bread = add_item(client, anna, lst["id"], "Bread", quantity=1)  # note stays null
++    butter = add_item(client, anna, lst["id"], "Butter")  # not bought
++
++    mark_bought(client, anna, milk)
++    mark_bought(client, anna, bread)
++
++    r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(anna))
++    assert r.status_code == 201, r.text  # FR-006
++    trip = r.json()
++    assert isinstance(trip["id"], int)
++    assert isinstance(trip["finished_at"], str)
++    assert trip["finished_at"].endswith("Z")  # ISO 8601 UTC (CONTRACT.md)
++    # exactly the two bought items, in the list items' creation order (R4)
++    assert trip["items"] == [
++        {"name": "Milk", "quantity": 2, "note": "semi-skimmed", "author_name": "Anna"},
++        {"name": "Bread", "quantity": 1, "note": None, "author_name": "Anna"},
++    ]
++    # FR-007: quantity, note (null stays null) and author name preserved
++
++    # FR-001: the bought items are gone; the not-bought item stays
++    remaining = get_items(client, anna, lst["id"])
++    assert [i["name"] for i in remaining] == ["Butter"]
++    assert all(i["bought"] is False for i in remaining)
++
++
++def test_finish_preserves_note_and_author_of_a_member_item(client):
++    anna = register(client, "Anna")  # shopper / list owner
++    bob = register(client, "Bob")  # member, author of one item
++    lst = create_list(client, anna, "Groceries")
++    client.post(f"/api/lists/{lst['id']}/join", headers=auth(bob))
++    milk = add_item(client, anna, lst["id"], "Milk", note="2 percent")
++    eggs = add_item(client, bob, lst["id"], "Eggs", quantity=6)  # note stays null
++
++    mark_bought(client, anna, milk)
++    mark_bought(client, anna, eggs)
++
++    r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(anna))
++    assert r.status_code == 201, r.text
++    assert r.json()["items"] == [
++        {"name": "Milk", "quantity": 1, "note": "2 percent", "author_name": "Anna"},
++        {"name": "Eggs", "quantity": 6, "note": None, "author_name": "Bob"},
++    ]
++
++
++def test_finish_with_nothing_bought_gets_409_and_changes_nothing(client):
++    anna = register(client, "Anna")
++    lst = create_list(client, anna, "Groceries")
++    add_item(client, anna, lst["id"], "Milk")
++    add_item(client, anna, lst["id"], "Bread")
++
++    r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(anna))
++    assert r.status_code == 409, r.text  # FR-003: nothing bought
++
++    r = client.get(f"/api/lists/{lst['id']}/trips", headers=auth(anna))
++    assert r.status_code == 200, r.text
++    assert r.json() == []  # no trip was created
++    # the list is untouched
++    remaining = get_items(client, anna, lst["id"])
++    assert sorted(i["name"] for i in remaining) == ["Bread", "Milk"]
++    assert all(i["bought"] is False for i in remaining)
++
++
++def test_member_gets_403_and_no_trip_is_created(client):
++    anna = register(client, "Anna")  # shopper / list owner
++    bob = register(client, "Bob")  # member
++    lst = create_list(client, anna, "Groceries")
++    client.post(f"/api/lists/{lst['id']}/join", headers=auth(bob))
++    milk = add_item(client, anna, lst["id"], "Milk")
++    mark_bought(client, anna, milk)
++
++    r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(bob))
++    assert r.status_code == 403, r.text  # FR-004: finishing is shopper-only
++
++    r = client.get(f"/api/lists/{lst['id']}/trips", headers=auth(anna))
++    assert r.status_code == 200
++    assert r.json() == []  # no trip created by the rejected request
++    # the bought item is still on the list
++    assert [i["name"] for i in get_items(client, anna, lst["id"])] == ["Milk"]
++
++
++def test_outsider_gets_403_and_no_trip_is_created(client):
++    anna = register(client, "Anna")
++    carla = register(client, "Carla")  # has not joined the list
++    lst = create_list(client, anna, "Groceries")
++    milk = add_item(client, anna, lst["id"], "Milk")
++    mark_bought(client, anna, milk)
++
++    r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(carla))
++    assert r.status_code == 403, r.text  # FR-004
++
++    r = client.get(f"/api/lists/{lst['id']}/trips", headers=auth(anna))
++    assert r.status_code == 200
++    assert r.json() == []
++    assert [i["name"] for i in get_items(client, anna, lst["id"])] == ["Milk"]
++
++
++def test_nonexistent_list_id_gets_404(client):
++    anna = register(client, "Anna")
++    r = client.post("/api/lists/does-not-exist/trips", headers=auth(anna))
++    assert r.status_code == 404, r.text
++
++
++def test_request_without_a_token_gets_401(client):
++    anna = register(client, "Anna")
++    lst = create_list(client, anna, "Groceries")
++    r = client.post(f"/api/lists/{lst['id']}/trips")
++    assert r.status_code == 401, r.text  # no Authorization header
++
++    r = client.post(
++        f"/api/lists/{lst['id']}/trips",
++        headers={"Authorization": "Bearer not-a-real-token"},
++    )
++    assert r.status_code == 401, r.text  # unknown token
+diff --git a/tests/test_us5_history.py b/tests/test_us5_history.py
+new file mode 100644
+index 0000000..43164ad
+--- /dev/null
++++ b/tests/test_us5_history.py
+@@ -0,0 +1,157 @@
++"""US2 — the family reads trip history via GET /api/lists/{id}/trips (US-05).
++
++Written first, failing, per the TDD note in specs/001-us-05/tasks.md (T006).
++Contract: specs/001-us-05/contracts/trips-api.md §2.
++Trips are seeded directly into `trips`/`trip_items` to stay independent of
++the US1 finishing endpoint.
++"""
++
++from app.db import get_db
++
++
++def register(client, name):
++    r = client.post("/api/users", json={"name": name})
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def auth(user):
++    return {"Authorization": f"Bearer {user['token']}"}
++
++
++def create_list(client, user, title):
++    r = client.post("/api/lists", json={"title": title}, headers=auth(user))
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def seed_trip(list_id, finished_at, items):
++    """Insert one trip and its trip_items directly in the DB (independent of US1)."""
++    conn = get_db()
++    try:
++        cur = conn.execute(
++            "INSERT INTO trips (list_id, finished_at) VALUES (?, ?)",
++            (list_id, finished_at),
++        )
++        trip_id = cur.lastrowid
++        for name, quantity, note, author_name in items:
++            conn.execute(
++                "INSERT INTO trip_items (trip_id, name, quantity, note, author_name) "
++                "VALUES (?, ?, ?, ?, ?)",
++                (trip_id, name, quantity, note, author_name),
++            )
++        conn.commit()
++    finally:
++        conn.close()
++    return trip_id
++
++
++def get_trips(client, user, list_id):
++    r = client.get(f"/api/lists/{list_id}/trips", headers=auth(user))
++    assert r.status_code == 200, r.text
++    return r.json()
++
++
++def test_shopper_reads_all_trips_newest_first(client):
++    anna = register(client, "Anna")  # shopper / list owner
++    lst = create_list(client, anna, "Groceries")
++    seed_trip(lst["id"], "2026-12-11T17:40:12.000000Z", [
++        ("Eggs", 1, None, "Anna"),
++    ])
++    seed_trip(lst["id"], "2026-12-13T08:15:00.123456Z", [
++        ("Milk", 2, "semi-skimmed", "Anna"),
++        ("Bread", 1, None, "Bob"),
++    ])
++
++    trips = get_trips(client, anna, lst["id"])
++    # newest first (FR-005): the later-inserted trip comes first
++    assert len(trips) == 2
++    assert trips[0]["finished_at"] == "2026-12-13T08:15:00.123456Z"
++    assert trips[1]["finished_at"] == "2026-12-11T17:40:12.000000Z"
++    # the full Trip shape, each trip's items in insertion order, null note kept null
++    assert trips[0]["items"] == [
++        {"name": "Milk", "quantity": 2, "note": "semi-skimmed", "author_name": "Anna"},
++        {"name": "Bread", "quantity": 1, "note": None, "author_name": "Bob"},
++    ]
++    assert trips[1]["items"] == [
++        {"name": "Eggs", "quantity": 1, "note": None, "author_name": "Anna"},
++    ]
++    assert isinstance(trips[0]["id"], int)
++    assert trips[0]["id"] > trips[1]["id"]
++
++
++def test_member_reads_all_trips_newest_first(client):
++    anna = register(client, "Anna")  # shopper
++    bob = register(client, "Bob")  # member
++    lst = create_list(client, anna, "Groceries")
++    client.post(f"/api/lists/{lst['id']}/join", headers=auth(bob))
++    seed_trip(lst["id"], "2026-12-10T09:00:00.000000Z", [
++        ("Milk", 1, None, "Bob"),
++    ])
++    seed_trip(lst["id"], "2026-12-12T18:30:00.000000Z", [
++        ("Butter", 1, "salted", "Bob"),
++    ])
++
++    trips = get_trips(client, bob, lst["id"])
++    assert [t["finished_at"] for t in trips] == [
++        "2026-12-12T18:30:00.000000Z",
++        "2026-12-10T09:00:00.000000Z",
++    ]
++    assert trips[0]["items"] == [
++        {"name": "Butter", "quantity": 1, "note": "salted", "author_name": "Bob"},
++    ]
++
++
++def test_trips_of_other_lists_are_not_mixed_in(client):
++    anna = register(client, "Anna")
++    carla = register(client, "Carla")
++    lst_anna = create_list(client, anna, "Anna's list")
++    lst_carla = create_list(client, carla, "Carla's list")
++    seed_trip(lst_carla["id"], "2026-12-12T10:00:00.000000Z", [
++        ("Rice", 1, None, "Carla"),
++    ])
++
++    # Anna's list has no trips at all — she sees [], never Carla's
++    trips = get_trips(client, anna, lst_anna["id"])
++    assert trips == []
++
++
++def test_list_with_no_finished_trips_gets_empty_array(client):
++    anna = register(client, "Anna")
++    lst = create_list(client, anna, "Empty")
++
++    # an empty history is 200 with [], not an error (contract §2)
++    trips = get_trips(client, anna, lst["id"])
++    assert trips == []
++
++
++def test_outsider_gets_403(client):
++    anna = register(client, "Anna")
++    dave = register(client, "Dave")  # has not joined the list
++    lst = create_list(client, anna, "Groceries")
++    seed_trip(lst["id"], "2026-12-12T10:00:00.000000Z", [
++        ("Milk", 1, None, "Anna"),
++    ])
++
++    r = client.get(f"/api/lists/{lst['id']}/trips", headers=auth(dave))
++    assert r.status_code == 403, r.text
++
++
++def test_nonexistent_list_id_gets_404(client):
++    anna = register(client, "Anna")
++    r = client.get("/api/lists/does-not-exist/trips", headers=auth(anna))
++    assert r.status_code == 404, r.text
++
++
++def test_request_without_a_token_gets_401(client):
++    anna = register(client, "Anna")
++    lst = create_list(client, anna, "Groceries")
++
++    r = client.get(f"/api/lists/{lst['id']}/trips")
++    assert r.status_code == 401, r.text  # no Authorization header
++
++    r = client.get(
++        f"/api/lists/{lst['id']}/trips",
++        headers={"Authorization": "Bearer not-a-real-token"},
++    )
++    assert r.status_code == 401, r.text  # unknown token
+diff --git a/us05_check.py b/us05_check.py
+new file mode 100644
+index 0000000..faeae7c
+--- /dev/null
++++ b/us05_check.py
+@@ -0,0 +1,141 @@
++"""US-05 quickstart Scenarios A-D (API validation), via TestClient (T015).
++
++Scenario E (the page) is covered by tests/test_ui_trips.py (Playwright).
++"""
++
++import os
++import tempfile
++
++os.environ["SHOPPING_DB"] = os.path.join(tempfile.mkdtemp(prefix="us05-"), "quickstart.db")
++
++from fastapi.testclient import TestClient
++from app.main import app
++
++
++def check(ok, label):
++    if not ok:
++        raise SystemExit(f"FAIL: {label}")
++    print(f"ok - {label}")
++
++
++with TestClient(app) as c:
++    # Shared setup: Anna (shopper), Bob (member), Carla (outsider).
++    anna = c.post("/api/users", json={"name": "Anna"}).json()
++    bob = c.post("/api/users", json={"name": "Bob"}).json()
++    carla = c.post("/api/users", json={"name": "Carla"}).json()
++    hA = {"Authorization": f"Bearer {anna['token']}"}
++    hB = {"Authorization": f"Bearer {bob['token']}"}
++    hC = {"Authorization": f"Bearer {carla['token']}"}
++
++    def new_item(lid, name, quantity=None, note=None, h=hA):
++        body = {"name": name}
++        if quantity is not None:
++            body["quantity"] = quantity
++        if note is not None:
++            body["note"] = note
++        return c.post(f"/api/lists/{lid}/items", json=body, headers=h).json()
++
++    def set_bought(item_id, h=hA):
++        return c.put(f"/api/items/{item_id}/bought", json={"bought": True}, headers=h)
++
++    # ---- Scenario A: the shopper finishes a trip (US-05.1) ----------------
++    lst = c.post("/api/lists", json={"title": "Groceries"}, headers=hA).json()
++    lid = lst["id"]
++    i_milk = new_item(lid, "Milk", note="semi-skimmed")
++    i_bread = new_item(lid, "Bread", quantity=2)
++    i_eggs = new_item(lid, "Eggs")
++    set_bought(i_milk["id"])
++    set_bought(i_eggs["id"])
++
++    r = c.post(f"/api/lists/{lid}/trips", headers=hA)
++    check(r.status_code == 201, "A: POST trips with two bought items -> 201")
++    trip = r.json()
++    check(isinstance(trip["id"], int) and trip["finished_at"].endswith("Z"),
++          "A: trip has int id and finished_at ending in Z")
++    check(len(trip["items"]) == 2, "A: trip has exactly the two bought items")
++    by_name = {i["name"]: i for i in trip["items"]}
++    check(by_name["Milk"] == {"name": "Milk", "quantity": 1, "note": "semi-skimmed",
++                              "author_name": "Anna"}, "A: Milk keeps quantity, note, author")
++    check(by_name["Eggs"] == {"name": "Eggs", "quantity": 1, "note": None,
++                              "author_name": "Anna"}, "A: Eggs' null note stays null")
++    items = c.get(f"/api/lists/{lid}/items", headers=hA).json()
++    check([i["name"] for i in items] == ["Bread"], "A: only the not-bought item remains")
++
++    # ---- Scenario B: nothing bought (US-05.2) ------------------------------
++    empty = c.post("/api/lists", json={"title": "Errands"}, headers=hA).json()
++    e_lid = empty["id"]
++    r = c.post(f"/api/lists/{e_lid}/trips", headers=hA)
++    check(r.status_code == 409, "B: POST trips with nothing bought -> 409")
++    check(c.get(f"/api/lists/{e_lid}/trips", headers=hA).json() == [],
++          "B: GET trips still []")
++    check(len(c.get(f"/api/lists/{e_lid}/items", headers=hA).json()) == 0,
++          "B: items list untouched")
++
++    # ---- Scenario C: access rules (US-05.3) --------------------------------
++    c.post(f"/api/lists/{lid}/join", headers=hB)  # Bob joins; Carla does not
++
++    set_bought(i_bread["id"])  # list has a bought item for the 403 tests
++    r = c.post(f"/api/lists/{lid}/trips", headers=hB)
++    check(r.status_code == 403, "C: member POST -> 403")
++    r = c.post(f"/api/lists/{lid}/trips", headers=hC)
++    check(r.status_code == 403, "C: outsider POST -> 403")
++    check(len(c.get(f"/api/lists/{lid}/items", headers=hA).json()) == 1,
++          "C: no trip created, list untouched")
++
++    r = c.get(f"/api/lists/{lid}/trips", headers=hB)
++    check(r.status_code == 200 and [t["id"] for t in r.json()] == [trip["id"]],
++          "C: member GET -> 200 with the trip (newest first)")
++    check(c.get(f"/api/lists/{lid}/trips", headers=hC).status_code == 403,
++          "C: outsider GET -> 403")
++
++    r = c.post("/api/lists/no-such-list/trips", headers=hA)
++    check(r.status_code == 404, "C: POST on nonexistent list -> 404")
++    check(c.get("/api/lists/no-such-list/trips", headers=hA).status_code == 404,
++          "C: GET on nonexistent list -> 404")
++    check(c.post(f"/api/lists/{lid}/trips").status_code == 401,
++          "C: POST without token -> 401")
++
++    # ---- Scenario D: order and repeated trips (US-05.4) --------------------
++    # A fresh list, so these two trips are the only ones and no leftover item
++    # survives the second finish (the quickstart's "all items left").
++    d = c.post("/api/lists", json={"title": "Repeat"}, headers=hA).json()
++    d_lid = d["id"]
++
++    # First trip: two bought items.
++    d_milk1 = new_item(d_lid, "Milk", note="semi-skimmed")
++    d_bread1 = new_item(d_lid, "Bread", quantity=2)
++    set_bought(d_milk1["id"])
++    set_bought(d_bread1["id"])
++    r = c.post(f"/api/lists/{d_lid}/trips", headers=hA)
++    check(r.status_code == 201, "D: first POST trips -> 201")
++    trip1 = r.json()
++    check(trip1["finished_at"].endswith("Z"), "D: first trip finished_at ends in Z")
++    check(trip1["items"] == [
++        {"name": "Milk", "quantity": 1, "note": "semi-skimmed", "author_name": "Anna"},
++        {"name": "Bread", "quantity": 2, "note": None, "author_name": "Anna"},
++    ], "D: first trip keeps name/quantity/note/author in order")
++
++    # Second trip: buy two more items, finish again.
++    d_milk2 = new_item(d_lid, "Milk", quantity=3)
++    d_bread2 = new_item(d_lid, "Bread")
++    set_bought(d_milk2["id"])
++    set_bought(d_bread2["id"])
++    r = c.post(f"/api/lists/{d_lid}/trips", headers=hA)
++    check(r.status_code == 201, "D: second POST trips -> 201")
++    trip2 = r.json()
++    check(trip2["id"] != trip1["id"], "D: a new, independent trip was created")
++    check(trip2["items"] == [
++        {"name": "Milk", "quantity": 3, "note": None, "author_name": "Anna"},
++        {"name": "Bread", "quantity": 1, "note": None, "author_name": "Anna"},
++    ], "D: second trip keeps quantity 3, null note, author")
++
++    r = c.get(f"/api/lists/{d_lid}/trips", headers=hA)
++    trips = r.json()
++    check([t["id"] for t in trips] == [trip2["id"], trip1["id"]],
++          "D: both trips, the later one first")
++    check(trips[0] == trip2, "D: second trip returned unchanged by GET")
++    check(trips[1] == trip1, "D: first trip unchanged (quantity, note, author)")
++    check(c.get(f"/api/lists/{d_lid}/items", headers=hA).json() == [],
++          "D: all items left the list after the second finish")
++
++print("ALL QUICKSTART SCENARIO A-D CHECKS PASSED")
