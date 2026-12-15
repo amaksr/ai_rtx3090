@@ -85,6 +85,8 @@
 
    Карта и короткий конвейер — отдельные конфигурации, по умолчанию выключены.
 
+   Крупные stories (`--set big`). Qwen4 35B A3B закрыл все stories набора во всех трёх комбинациях, так что предел размера на нём не найден. Чтобы его найти, US-01…US-06 склеены в одну story US-00 ([scripts/merge_stories.py](scripts/merge_stories.py)): тексты stories дословно, по разделу на каждую, без строк «Depends on»; 39 критериев. Попытка начинается с пустого проекта и проверяется всеми 39 тестами. После трёх провалов US-00 делится на US-00a (US-01…US-03) и US-00b (US-04…US-06). Лимиты времени этапов те же, что у обычных stories. Проекты и логи — в `<комбинация>-big`.
+
    Выход за этап измеряется, но не считается провалом. Таймауты: specify, plan и tasks — по 15 минут, implement — 40 минут.
 4. Story закрыта, если проходят её приёмочные тесты и тесты всех ранее закрытых stories (регрессия). Тесты, написанные самой моделью, не считаются.
 5. Провал — это красные тесты, таймаут или зацикливание. После 3 провалов Claude делит story на 2+ меньших, и они идут с шага 3. Глубина разбиения — не более 3.
@@ -100,12 +102,13 @@
 
 `runs/<модель>.jsonl`, одна строка на попытку:
 
-`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `run`, `num_ctx`, `stage`, `attempt`, `outcome`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `peak_ctx`, `stages`, `tests`, `layout`, `stray_py`, `sandbox`, `time_scale`, `series_start`, `archived`, `api_only`, `pipeline`, `repo_map`, `loop_rereads`, `leaks`, `claude_tokens`, `note`
+`story_id`, `parent_id`, `depth`, `model`, `frontend`, `lang`, `run`, `num_ctx`, `stage`, `attempt`, `outcome`, `set`, `spec_tokens`, `criteria_count`, `duration_s`, `local_tokens`, `peak_ctx`, `stages`, `tests`, `layout`, `stray_py`, `sandbox`, `time_scale`, `series_start`, `archived`, `api_only`, `pipeline`, `repo_map`, `loop_rereads`, `leaks`, `claude_tokens`, `note`
 
 - `stage` — этап, на котором попытка закончилась (`specify` … `implement`, `build`, `test`); `outcome` — `pass`, `fail`, `timeout`, `no_artifact` (этап не создал `spec.md`, `plan.md` или `tasks.md`), `agent_error`, `build_failed`
 - `stages.<этап>` — шаги, токены, длительность и `exit`: код выхода OpenCode, `null` при таймауте, `stopped`, если сессию остановил скрипт; для specify, plan и tasks — `overrun`, список откаченных файлов
 - `layout` — куда попытка положила код: `ok` — изменён `app/`, `wrong` — `app/` не тронут, а Python-файлы появились в другом месте (`src/`, `backend/`), `none` — кода нет; `stray_py` — Python-файлы вне `app/` и `tests/`. Это измерение, на исход попытки оно не влияет
 - `sandbox` — `docker` или `none` (локальный запуск без песочницы)
+- `set` — отдельный набор stories (`big` — склеенная US-00 и её части), `null` — обычный набор US-01…US-06
 - `time_scale` — множитель лимитов времени модели; `series_start` — сколько попыток story было до текущей серии; `archived` — документы закрытых stories, убранные из проекта перед попыткой; `api_only` — story только про API, интерфейсные файлы после implement откачены; `pipeline` — `full` или `short`; `repo_map` — сколько файлов в карте проекта (0 — карты не было); `loop_rereads` — порог сторожа зацикливания; у этапов — `max_rereads` и `reread_file`, сколько раз подряд перечитан самый перечитываемый файл без изменений
 - `leaks` — вызовы инструментов, которые касались наших тестов (`stories/tests`, `test_us0N.py`) или репо эксперимента; собственные тесты модели сюда не попадают
 - `spec_tokens` — токены story в токенизаторе самой модели (Ollama `prompt_eval_count`); `num_ctx` — контекст, с которым сервер реально загрузил модель (`/api/ps`)

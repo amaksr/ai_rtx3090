@@ -25,6 +25,10 @@ story and of every story closed before it. Results:
 A story id is US-NN for a story from the backlog. A story split by Claude adds
 a letter per level: US-02a and US-02b are the children of US-02, US-02ab is a
 child of US-02a. Its file lists the criteria it covers, as `- **US-02.3** ...`.
+
+--set NAME keeps a separate story set apart from the backlog runs: its projects
+and logs go to <combo>-NAME (e.g. vanilla-en-big for US-00, the whole backlog
+merged into one story by scripts/merge_stories.py).
 """
 
 import argparse
@@ -736,6 +740,8 @@ def parse_args():
     p.add_argument("--run", type=int, required=True, help="run number, 1 to 3")
     p.add_argument("--story", required=True, help="story id, e.g. US-01 or US-02a")
     p.add_argument("--note", default="", help="free text for the log")
+    p.add_argument("--set", default="",
+                   help="a story set run apart from the backlog, e.g. big: projects and logs go to <combo>-<set>")
     p.add_argument("--new-series", action="store_true",
                    help="start a new series of attempts for this story after a harness change")
     p.add_argument("--api-only", action="store_true",
@@ -767,7 +773,7 @@ def main() -> int:
     story_file = REPO / "stories" / a.lang / f"{a.story}.md"
     if not story_file.exists():
         sys.exit(f"no story file {story_file}")
-    combo = f"{a.frontend}-{a.lang}"
+    combo = f"{a.frontend}-{a.lang}" + (f"-{a.set}" if a.set else "")
     slug = a.model.replace(":", "_").replace("/", "_")
     root = a.work.resolve() / slug / combo / f"run{a.run}"
     project = root / "project"
@@ -954,6 +960,7 @@ def main() -> int:
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "story_id": a.story, "parent_id": parent_id, "depth": len(suffix),
         "model": a.model, "server": provider, "frontend": a.frontend, "lang": a.lang, "run": a.run,
+        "set": a.set or None,
         "num_ctx": num_ctx, "stage": last_stage, "attempt": attempt, "outcome": outcome,
         "spec_tokens": spec_tokens, "criteria_count": len(criteria),
         "duration_s": round(time.time() - started),
