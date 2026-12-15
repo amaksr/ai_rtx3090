@@ -3,6 +3,9 @@
 Usage (with OLLAMA_URL set and the image from docker/Dockerfile built):
     python scripts/run_story.py --model gpt-oss:20b --frontend vanilla --lang en --run 1 --story US-01
 
+A model in SERVER runs on another OpenAI-compatible server instead of Ollama;
+for Strata set STRATA_URL (e.g. http://localhost:8091) and STRATA_API_KEY.
+
 The agent, Spec Kit, npm and the tests run in Docker containers; only the
 model's project is mounted into the agent's, at /workspace (see Sandbox).
 
@@ -51,12 +54,18 @@ SHORT_STAGES = ["specify", "implement"]
 STAGE_TIMEOUT_S = {"specify": 900, "plan": 900, "tasks": 900, "implement": 2400}
 # Stage time limits are multiplied by this for slow models. qwen3.8:27b is dense:
 # at the base limits it ran out of time in plan, tasks and implement (2026-12-10).
-TIME_SCALE = {"qwen3.8:27b": 2.5, "qwen3.8-64k:27b": 2.5}
+# Qwen4 gets the same limits as qwen3.8 to keep the runs comparable.
+TIME_SCALE = {"qwen3.8:27b": 2.5, "qwen3.8-64k:27b": 2.5, "qwen4-35b-a3b-ud-iq4_xs": 2.5}
 # Context the server should give the model. Ollama gives 32768 on the RTX 3090 by
 # default; qwen3.8-64k:27b is qwen3.8:27b with num_ctx 65536 (docker/Modelfile.qwen3.8-64k),
 # still 100% on the GPU (131072 is not: 29% of it goes to the CPU).
-CONTEXT = {"qwen3.8-64k:27b": 65536}
+# Qwen4 35B A3B (UD-IQ4_XS) runs in Strata with CONTEXT=256k, PARALLEL=1, DRAFTING=mtp:
+# 256K fits on the RTX 3090 only with Ollama and docling stopped (2026-12-14).
+CONTEXT = {"qwen3.8-64k:27b": 65536, "qwen4-35b-a3b-ud-iq4_xs": 262144}
 DEFAULT_CONTEXT = 32768
+# Models served by something other than Ollama: the provider in opencode.json,
+# whose URL is in <PROVIDER>_URL and API key in <PROVIDER>_API_KEY.
+SERVER = {"qwen4-35b-a3b-ud-iq4_xs": "strata"}
 # Watchdog: a stage is stopped, outcome "loop", once the agent has read one file this
 # many times with no file written or edited in between. In the qwen3.8 logs of
 # US-01..US-04 passing stages reached 31 such reads (US-02a a2 plan), stuck ones 26 to 46:
@@ -258,7 +267,9 @@ class Sandbox:
         if stdin:
             cmd.append("-i")
         for key, value in env.items():
-            cmd += ["-e", f"{key}={value}"]
+            # None: docker takes the value from its own environment, so a secret
+            # stays out of the command line.
+            cmd += ["-e", key if value is None else f"{key}={value}"]
         return cmd + [self.image] + list(argv), project, None, name
 
     def run(self, argv, project: Path, subdir="", env=None) -> str:
@@ -286,7 +297,7 @@ class Sandbox:
         match = re.search(r"\d+\.\d+\.\d+", out)
         return match.group(0) if match else "?"
 
-    def opencode_env(self, project: Path) -> dict:
+    def opencode_env(self, project: Path, provider: str) -> dict:
         """OpenCode sees only the project config: no global config, skills or CLAUDE.md.
 
         OpenCode takes its working folder from PWD when it is set (as in Git
@@ -296,32 +307,58 @@ class Sandbox:
             config, xdg = "/etc/sdd/opencode.json", f"{self.HOME}/.config"
         else:
             config, xdg = str(REPO / "opencode.json"), str(self.home / ".config")
-        return {"OPENCODE_CONFIG": config, "OPENCODE_DISABLE_CLAUDE_CODE": "1",
-                "XDG_CONFIG_HOME": xdg, "PWD": self.path(project),
-                "OLLAMA_URL": os.environ["OLLAMA_URL"]}
+        env = {"OPENCODE_CONFIG": config, "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+               "XDG_CONFIG_HOME": xdg, "PWD": self.path(project)}
+        prefix = provider.upper()
+        env[f"{prefix}_URL"] = os.environ[f"{prefix}_URL"]
+        if provider != "ollama":
+            key = f"{prefix}_API_KEY"
+            env[key] = None if self.docker else os.environ[key]
+        return env
 
     def opencode_mounts(self):
         return [(REPO / "opencode.json", "/etc/sdd/opencode.json:ro,z")] if self.docker else []
 
 
-# ---------- Ollama ----------
+# ---------- model server ----------
 
-def count_tokens(ollama_url: str, model: str, text: str) -> int | None:
-    """Tokens of the text in the model's own tokenizer (prompt_eval_count of a raw prompt)."""
+def server_headers(provider: str) -> dict:
+    key = os.environ.get(f"{provider.upper()}_API_KEY")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def count_tokens(provider: str, url: str, model: str, text: str) -> int | None:
+    """Tokens of the text in the model's own tokenizer.
+
+    Ollama: prompt_eval_count of a raw prompt. Strata has no tokenize endpoint:
+    prompt_tokens of a chat message with the text, minus that of an empty one.
+    """
     try:
-        r = httpx.post(f"{ollama_url}/api/generate", timeout=600, json={
-            "model": model, "prompt": text, "raw": True, "stream": False,
-            "options": {"num_predict": 1}})
-        return r.json().get("prompt_eval_count")
-    except httpx.HTTPError:
+        if provider == "ollama":
+            r = httpx.post(f"{url}/api/generate", timeout=600, json={
+                "model": model, "prompt": text, "raw": True, "stream": False,
+                "options": {"num_predict": 1}})
+            return r.json().get("prompt_eval_count")
+        counts = []
+        for content in (text, ""):
+            r = httpx.post(f"{url}/v1/chat/completions", timeout=600,
+                           headers=server_headers(provider), json={
+                               "model": model, "max_tokens": 1,
+                               "messages": [{"role": "user", "content": content}]})
+            counts.append(r.json()["usage"]["prompt_tokens"])
+        return counts[0] - counts[1]
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
         return None
 
 
-def loaded_context(ollama_url: str, model: str) -> int | None:
+def loaded_context(provider: str, url: str, model: str) -> int | None:
     """Context length the server gave the loaded model."""
     try:
-        models = httpx.get(f"{ollama_url}/api/ps", timeout=30).json().get("models", [])
-    except httpx.HTTPError:
+        if provider != "ollama":
+            props = httpx.get(f"{url}/props", timeout=30, headers=server_headers(provider)).json()
+            return props["default_generation_settings"]["n_ctx"]
+        models = httpx.get(f"{url}/api/ps", timeout=30).json().get("models", [])
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
         return None
     for m in models:
         if m.get("name") == model or m.get("model") == model:
@@ -692,7 +729,8 @@ def run_tests(sb: Sandbox, project: Path, lang: str, criteria: list[str],
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--model", required=True, help="Ollama model, e.g. gpt-oss:20b")
+    p.add_argument("--model", required=True,
+                   help="Ollama model, e.g. gpt-oss:20b, or a model in SERVER")
     p.add_argument("--frontend", required=True, choices=["vanilla", "react"])
     p.add_argument("--lang", required=True, choices=["en", "ru"])
     p.add_argument("--run", type=int, required=True, help="run number, 1 to 3")
@@ -718,9 +756,12 @@ def parse_args():
 
 def main() -> int:
     a = parse_args()
-    ollama_url = os.environ.get("OLLAMA_URL", "").rstrip("/")
-    if not ollama_url:
-        sys.exit("Set OLLAMA_URL, e.g. http://localhost:11434")
+    provider = SERVER.get(a.model, "ollama")
+    server_url = os.environ.get(f"{provider.upper()}_URL", "").rstrip("/")
+    if not server_url:
+        sys.exit(f"Set {provider.upper()}_URL, e.g. http://localhost:11434")
+    if provider != "ollama" and not os.environ.get(f"{provider.upper()}_API_KEY"):
+        sys.exit(f"Set {provider.upper()}_API_KEY")
     if not STORY_ID.match(a.story):
         sys.exit(f"bad story id {a.story}")
     story_file = REPO / "stories" / a.lang / f"{a.story}.md"
@@ -786,7 +827,7 @@ def main() -> int:
     git(project, "add", "-A")
     git(project, "commit", "-q", "-m", f"{prefix} input")
 
-    env = sb.opencode_env(project)
+    env = sb.opencode_env(project, provider)
     time_scale = TIME_SCALE.get(a.model, 1)
 
     log_dir = a.out / "runs" / slug / combo / f"run{a.run}"
@@ -794,7 +835,7 @@ def main() -> int:
     print(f"{a.model} {combo} run{a.run} {a.story} attempt {attempt}, "
           f"{len(criteria)} criteria, base {base}, time limits x{time_scale}")
 
-    spec_tokens = count_tokens(ollama_url, a.model, story_text)
+    spec_tokens = count_tokens(provider, server_url, a.model, story_text)
     started = time.time()
     stages, outcome, last_stage, leaks = {}, None, None, []
     short = a.pipeline == "short"
@@ -819,7 +860,7 @@ def main() -> int:
         t0 = time.time()
         code = sb.run_logged(
             ["opencode", "run", "--standalone", "--auto", "--format", "json",
-             "-m", f"ollama/{a.model}", "--title", f"{prefix} {stage}"],
+             "-m", f"{provider}/{a.model}", "--title", f"{prefix} {stage}"],
             project, log_path, round(STAGE_TIMEOUT_S[stage] * time_scale), env=env,
             mounts=sb.opencode_mounts(), stdin_text=prompt, stop_when=stop_when)
         watch.update()
@@ -876,7 +917,7 @@ def main() -> int:
         if outcome:
             break
 
-    num_ctx = loaded_context(ollama_url, a.model)
+    num_ctx = loaded_context(provider, server_url, a.model)
     layout = layout_of(project, base) if "implement" in stages else None
     tests = None
     if not outcome and a.frontend == "react":
@@ -912,7 +953,7 @@ def main() -> int:
     record = {
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "story_id": a.story, "parent_id": parent_id, "depth": len(suffix),
-        "model": a.model, "frontend": a.frontend, "lang": a.lang, "run": a.run,
+        "model": a.model, "server": provider, "frontend": a.frontend, "lang": a.lang, "run": a.run,
         "num_ctx": num_ctx, "stage": last_stage, "attempt": attempt, "outcome": outcome,
         "spec_tokens": spec_tokens, "criteria_count": len(criteria),
         "duration_s": round(time.time() - started),

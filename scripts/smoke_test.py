@@ -53,7 +53,7 @@ def main() -> int:
     code = sb.run_logged(
         ["opencode", "run", "--standalone", "--auto", "--format", "json",
          "-m", f"ollama/{a.model}", PROMPT],
-        workdir, log_path, TIMEOUT_S, env=sb.opencode_env(workdir),
+        workdir, log_path, TIMEOUT_S, env=sb.opencode_env(workdir, "ollama"),
         mounts=sb.opencode_mounts())
     if code is None:
         print(f"timeout after {TIMEOUT_S} s")
