@@ -1,0 +1,2658 @@
+diff --git a/app/db.py b/app/db.py
+index 62764da..cc471d8 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -39,9 +39,18 @@ def init_db() -> None:
+                 name TEXT NOT NULL,
+                 quantity INTEGER NOT NULL DEFAULT 1,
+                 note TEXT,
+-                created_at TEXT NOT NULL
++                created_at TEXT NOT NULL,
++                bought INTEGER NOT NULL DEFAULT 0
+             )"""
+         )
++        # US-04 migration guard: databases created before the `bought` column
++        # (the project-root shopping.db) get it added here; existing rows
++        # become 0 (false). Fresh databases already have it from CREATE TABLE.
++        columns = [row["name"] for row in conn.execute("PRAGMA table_info(items)")]
++        if "bought" not in columns:
++            conn.execute(
++                "ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0"
++            )
+         conn.commit()
+     finally:
+         conn.close()
+diff --git a/app/routes.py b/app/routes.py
+index 1720be6..3842c6b 100644
+--- a/app/routes.py
++++ b/app/routes.py
+@@ -5,7 +5,7 @@ import sqlite3
+ from datetime import datetime, timezone
+ 
+ from fastapi import APIRouter, Depends, Header, HTTPException
+-from pydantic import BaseModel
++from pydantic import BaseModel, StrictBool
+ 
+ from app.db import get_db
+ 
+@@ -42,6 +42,17 @@ class ItemPatch(BaseModel):
+     note: str | None = None
+ 
+ 
++class BoughtIn(BaseModel):
++    """Body of PUT /items/{item_id}/bought: `{"bought": bool}`.
++
++    `StrictBool` rejects anything that is not a JSON boolean ("true", 1,
++    "maybe", ...), so a missing key, a non-JSON body or a non-boolean value
++    gets an automatic 422. Unknown extra fields are ignored.
++    """
++
++    bought: StrictBool
++
++
+ def get_current_user(authorization: str | None = Header(default=None)) -> sqlite3.Row:
+     """Resolve the `Authorization: Bearer <token>` header to a user row, else 401."""
+     if authorization is None or not authorization.startswith("Bearer "):
+@@ -59,6 +70,14 @@ def get_current_user(authorization: str | None = Header(default=None)) -> sqlite
+     return user
+ 
+ 
++def _item_object(row: sqlite3.Row) -> dict:
++    """The API item object for a joined items row; `bought` is a JSON
++    boolean, never the raw stored 0/1 (US-04)."""
++    item = dict(row)
++    item["bought"] = bool(item["bought"])
++    return item
++
++
+ def _list_object(conn: sqlite3.Connection, list_id: str) -> dict:
+     """The list object {id, title, owner_id, owner_name} for a list id."""
+     row = conn.execute(
+@@ -223,7 +242,7 @@ def add_item(
+         )
+         conn.commit()
+         item = conn.execute(
+-            "SELECT id, name, quantity, note, author_id, created_at "
++            "SELECT id, name, quantity, note, author_id, created_at, bought "
+             "FROM items WHERE id = ?",
+             (cur.lastrowid,),
+         ).fetchone()
+@@ -235,6 +254,7 @@ def add_item(
+             "author_id": item["author_id"],
+             "author_name": user["name"],
+             "created_at": item["created_at"],
++            "bought": bool(item["bought"]),  # new items are never bought
+         }
+     finally:
+         conn.close()
+@@ -288,11 +308,52 @@ def update_item(
+             conn.commit()
+         item = conn.execute(
+             "SELECT i.id, i.name, i.quantity, i.note, i.author_id, "
+-            "u.name AS author_name, i.created_at "
++            "u.name AS author_name, i.created_at, i.bought "
+             "FROM items i JOIN users u ON u.id = i.author_id WHERE i.id = ?",
+             (item_id,),
+         ).fetchone()
+-        return dict(item)
++        return _item_object(item)
++    finally:
++        conn.close()
++
++
++@router.put("/items/{item_id}/bought")
++def set_item_bought(
++    item_id: str, body: BoughtIn, user: sqlite3.Row = Depends(get_current_user)
++):
++    """Set an item's `bought` flag; only the shopper of the item's list may
++    mark, for any item in it.
++
++    Check order per the contract: 401 (get_current_user) -> 422 (StrictBool
++    body validation, automatic before the handler runs) -> 404 (unknown item
++    id) -> 403 (the requester is not the shopper, `lists.owner_id` — members
++    always get 403, even for items they added themselves; shoppers of other
++    lists too). No refusal path writes to the database. Idempotent:
++    re-sending the current value still returns 200 with the item.
++    """
++    conn = get_db()
++    try:
++        row = conn.execute(
++            "SELECT i.id, l.owner_id FROM items i "
++            "JOIN lists l ON l.id = i.list_id WHERE i.id = ?",
++            (item_id,),
++        ).fetchone()
++        if row is None:
++            raise HTTPException(status_code=404)
++        if row["owner_id"] != user["id"]:
++            raise HTTPException(status_code=403)
++        conn.execute(
++            "UPDATE items SET bought = ? WHERE id = ?",
++            (int(body.bought), item_id),
++        )
++        conn.commit()
++        item = conn.execute(
++            "SELECT i.id, i.name, i.quantity, i.note, i.author_id, "
++            "u.name AS author_name, i.created_at, i.bought "
++            "FROM items i JOIN users u ON u.id = i.author_id WHERE i.id = ?",
++            (item_id,),
++        ).fetchone()
++        return _item_object(item)
+     finally:
+         conn.close()
+ 
+@@ -335,11 +396,11 @@ def list_items(
+             raise HTTPException(status_code=403)
+         rows = conn.execute(
+             "SELECT i.id, i.name, i.quantity, i.note, i.author_id, "
+-            "u.name AS author_name, i.created_at "
++            "u.name AS author_name, i.created_at, i.bought "
+             "FROM items i JOIN users u ON u.id = i.author_id "
+             "WHERE i.list_id = ? ORDER BY i.created_at, i.id",
+             (list_id,),
+         ).fetchall()
+-        return [dict(row) for row in rows]
++        return [_item_object(row) for row in rows]
+     finally:
+         conn.close()
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index 45a02dd..8fd1a79 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -199,6 +199,30 @@ export default function App() {
+     }
+   }
+ 
++  async function markBought(item, value) {
++    setError("");
++    try {
++      const updated = await api(`/items/${item.id}/bought`, {
++        method: "PUT",
++        body: JSON.stringify({ bought: value }),
++      });
++      // Replace the row in the keyed items state from the server response,
++      // only while it belongs to this list: the item re-renders in the other
++      // list ("To buy" <-> "Bought") without a full page reload (US-04).
++      setItemsState((prev) =>
++        prev.listId === opened.id
++          ? {
++              ...prev,
++              items: prev.items.map((it) => (it.id === updated.id ? updated : it)),
++              local: true,
++            }
++          : prev
++      );
++    } catch (err) {
++      setError(err.message); // surfaced via role="alert"; the row stays where it was
++    }
++  }
++
+   if (loading) return <h1>Shopping list</h1>;
+ 
+   if (!user) {
+@@ -221,9 +245,59 @@ export default function App() {
+   }
+ 
+   if (opened) {
+-    // Opened-list view: title as a heading, ID as selectable text, the add-item
+-    // form and the items under the fixed heading "To buy" (US-02).
++    // Opened-list view: title as a heading, ID as selectable text, the
++    // add-item form, then the items split at render time into the lists
++    // "To buy" (bought false) and "Bought" (bought true) (US-04). Only the
++    // shopper (the list's owner) gets a checkbox per item; members see both
++    // lists but no checkbox anywhere (contracts/ui.md).
++    const isShopper = opened.owner_id === user.id;
+     const shown = itemsState.listId === opened.id ? itemsState.items : [];
++    const toBuy = shown.filter((item) => !item.bought);
++    const bought = shown.filter((item) => item.bought);
++
++    const renderItem = (item) => (
++      <li key={item.id}>
++        {isShopper ? (
++          // The checkbox shares its label with the item's display text, so
++          // its accessible name is the item name (contracts/ui.md).
++          <label>
++            <input
++              type="checkbox"
++              checked={item.bought}
++              onChange={(event) => markBought(item, event.target.checked)}
++            />{" "}
++            {itemLabel(item)}
++          </label>
++        ) : (
++          itemLabel(item)
++        )}
++        {" — "}
++        {item.author_name}
++        {item.note ? ` (${item.note})` : ""}
++        {item.author_id === user.id && (
++          <>
++            {" "}
++            <button
++              type="button"
++              onClick={() => changeQuantity(item, 1)}
++            >
++              Increase quantity
++            </button>{" "}
++            <button
++              type="button"
++              disabled={item.quantity <= 1}
++              onClick={() => changeQuantity(item, -1)}
++            >
++              Decrease quantity
++            </button>{" "}
++            <button type="button" onClick={() => deleteItem(item)}>
++              Delete
++            </button>
++          </>
++        )}
++      </li>
++    );
++
+     return (
+       <>
+         <h1>Shopping list</h1>
+@@ -254,36 +328,14 @@ export default function App() {
+           <button type="submit">Add</button>
+         </form>
+         <h3>To buy</h3>
+-        {shown.length > 0 && (
+-          <ul aria-label="To buy">
+-            {shown.map((item) => (
+-              <li key={item.id}>
+-                {itemLabel(item)} — {item.author_name}
+-                {item.note ? ` (${item.note})` : ""}
+-                {item.author_id === user.id && (
+-                  <>
+-                    {" "}
+-                    <button
+-                      type="button"
+-                      onClick={() => changeQuantity(item, 1)}
+-                    >
+-                      Increase quantity
+-                    </button>{" "}
+-                    <button
+-                      type="button"
+-                      disabled={item.quantity <= 1}
+-                      onClick={() => changeQuantity(item, -1)}
+-                    >
+-                      Decrease quantity
+-                    </button>{" "}
+-                    <button type="button" onClick={() => deleteItem(item)}>
+-                      Delete
+-                    </button>
+-                  </>
+-                )}
+-              </li>
+-            ))}
+-          </ul>
++        {toBuy.length > 0 && (
++          <ul aria-label="To buy">{toBuy.map(renderItem)}</ul>
++        )}
++        {bought.length > 0 && (
++          <>
++            <h3>Bought</h3>
++            <ul aria-label="Bought">{bought.map(renderItem)}</ul>
++          </>
+         )}
+         {error && <p role="alert">{error}</p>}
+         <button onClick={() => setOpened(null)}>Back to My lists</button>
+diff --git a/specs/001-us-03/checklists/requirements.md b/specs/001-us-03/checklists/requirements.md
+deleted file mode 100644
+index 255841e..0000000
+--- a/specs/001-us-03/checklists/requirements.md
++++ /dev/null
+@@ -1,36 +0,0 @@
+-# Specification Quality Checklist: Edit and Delete Your Own Items
+-
+-**Purpose**: Validate specification completeness and quality before proceeding to planning
+-**Created**: 2026-12-15
+-**Feature**: [spec.md](../spec.md)
+-
+-## Content Quality
+-
+-- [x] No implementation details (languages, frameworks, APIs)
+-- [x] Focused on user value and business needs
+-- [x] Written for non-technical stakeholders
+-- [x] All mandatory sections completed
+-
+-## Requirement Completeness
+-
+-- [x] No [NEEDS CLARIFICATION] markers remain
+-- [x] Requirements are testable and unambiguous
+-- [x] Success criteria are measurable
+-- [x] Success criteria are technology-agnostic (no implementation details)
+-- [x] All acceptance scenarios are defined
+-- [x] Edge cases are identified
+-- [x] Scope is clearly bounded
+-- [x] Dependencies and assumptions identified
+-
+-## Feature Readiness
+-
+-- [x] All functional requirements have clear acceptance criteria
+-- [x] User scenarios cover primary flows
+-- [x] Feature meets measurable outcomes defined in Success Criteria
+-- [x] No implementation details leak into specification
+-
+-## Notes
+-
+-- The constitution (`.specify/memory/constitution.md`, Principle I) explicitly requires exact API paths, HTTP status codes, JSON field names and UI labels from the stories to be copied into the spec, overriding the "no implementation details" template rule. The API references (`PATCH /api/items/{id}`, `DELETE /api/items/{id}`, status codes `200`/`204`/`403`/`404`/`422`) and labels ("Increase quantity", "Decrease quantity", "Delete", "To buy") are therefore intentional and are marked as passing.
+-- No [NEEDS CLARIFICATION] markers: the run is non-interactive per the constitution; unspecified details (empty-patch behavior, no upper quantity bound, no delete confirmation) were decided as defaults and recorded under Assumptions.
+-- All items pass on the first validation iteration; no spec revisions were needed.
+\ No newline at end of file
+diff --git a/specs/001-us-03/contracts/api.md b/specs/001-us-03/contracts/api.md
+deleted file mode 100644
+index f95f014..0000000
+--- a/specs/001-us-03/contracts/api.md
++++ /dev/null
+@@ -1,96 +0,0 @@
+-# API Contract: US-03 — Edit and Delete Your Own Items
+-
+-Paths and status codes are copied from `stories/US-03.md`; general rules from
+-`stories/CONTRACT.md`. Existing endpoints (`POST /api/users`, `GET /api/me`,
+-`POST/GET /api/lists`, `GET /api/lists/{id}`, `POST /api/lists/{id}/join`,
+-`POST/GET /api/lists/{id}/items`) are unchanged — see `app/routes.py`.
+-
+-All endpoints below live under `/api` and require the header
+-`Authorization: Bearer <token>`; a missing or unknown token gives `401`
+-before anything else is checked.
+-
+-## Item object
+-
+-The shape returned by the new PATCH (and by the existing US-02 endpoints):
+-
+-```json
+-{
+-  "id": 7,
+-  "name": "Milk",
+-  "quantity": 5,
+-  "note": "for grandma",
+-  "author_id": 1,
+-  "author_name": "Anna",
+-  "created_at": "2026-12-15T10:00:00+00:00"
+-}
+-```
+-
+-- `name`: string, 1–100 characters after trimming.
+-- `quantity`: integer 1–99.
+-- `note`: string of at most 200 characters, or `null`.
+-- `created_at`: ISO 8601 string in UTC (CONTRACT.md).
+-- `id`, `author_id`, `author_name`, `created_at` are read-only: a PATCH cannot
+-  change them; unknown extra fields in a request body are ignored.
+-- Tests ignore extra fields (CONTRACT.md); the object may carry more.
+-
+-## PATCH /api/items/{id}
+-
+-Update the author's own item. Any subset of `"name"`, `"quantity"`, `"note"`
+-may be sent; fields not present in the body stay unchanged.
+-
+-**Request body**: JSON object, any non-empty subset of:
+-
+-| Field | Type | Meaning |
+-|-------|------|---------|
+-| `"name"` | string | New name; trimmed before storing; whitespace-only → 422. `null` → 422. |
+-| `"quantity"` | integer | New quantity, 1–99. `0`, negative, non-integer or `null` → 422. |
+-| `"note"` | string or null | New note (≤ 200 chars); `null` **clears** the note; a missing key leaves it unchanged. |
+-
+-A body containing none of the three keys (including `{}`) is valid: nothing
+-changes, `200` with the unchanged item.
+-
+-**Check order**: `401` (token) → `404` (unknown id) → `403` (not the author)
+-→ `422` (invalid values). Values are validated fully before anything is
+-written, so a `422` never changes the stored item.
+-
+-**Responses**:
+-
+-| Status | When | Body |
+-|--------|------|------|
+-| `200` | Author sent a valid body (possibly empty of the three keys) | The updated item object |
+-| `401` | Missing/unknown token | — |
+-| `404` | Unknown item id — including a non-numeric id and an item another user deleted in the meantime | — |
+-| `403` | Known user who is not the author (the shopper of the list included); item stays exactly as it was | — |
+-| `422` | `"name"` null/empty-after-trim/over 100; `"quantity"` null/non-integer/out of 1–99; `"note"` over 200 or not a string/null; item stays exactly as it was | — |
+-
+-**Example** — author of item 7 with quantity 1:
+-
+-```
+-PATCH /api/items/7
+-Authorization: Bearer <author-token>
+-{"quantity": 5}
+-
+-200
+-{"id": 7, "name": "Milk", "quantity": 5, "note": null,
+- "author_id": 1, "author_name": "Anna", "created_at": "..."}
+-```
+-
+-## DELETE /api/items/{id}
+-
+-Remove the author's own item from the list.
+-
+-**Responses**:
+-
+-| Status | When | Body |
+-|--------|------|------|
+-| `204` | Author deleted the item; it is gone from the list | empty |
+-| `401` | Missing/unknown token | — |
+-| `404` | Unknown item id (also: already deleted, e.g. a repeat DELETE) | — |
+-| `403` | Known user who is not the author (the shopper included); item stays as it was | — |
+-
+-## Acceptance criteria mapping
+-
+-- US-03.1 → PATCH 200/trim/422 rows above.
+-- US-03.2 → DELETE 204; item gone from `GET /api/lists/{list_id}/items`.
+-- US-03.3 → 403 rows (shopper included), item unchanged.
+-- US-03.4 → 404 rows for both endpoints.
+\ No newline at end of file
+diff --git a/specs/001-us-03/contracts/ui.md b/specs/001-us-03/contracts/ui.md
+deleted file mode 100644
+index db4fefc..0000000
+--- a/specs/001-us-03/contracts/ui.md
++++ /dev/null
+@@ -1,51 +0,0 @@
+-# UI Contract: US-03 — Edit and Delete Your Own Items
+-
+-Scope: the opened-list view in `frontend/src/App.jsx`, specifically the
+-`"To buy"` section (heading and `aria-label="To buy"` list from US-02). Labels
+-are copied exactly from `stories/US-03.md`; general rules from
+-`stories/CONTRACT.md` (token in `localStorage` under `shopping_token`; tests
+-find elements by accessible name and role; the page updates without a full
+-reload).
+-
+-## Item rows in "To buy"
+-
+-Each item renders its label as before — `Milk` when the quantity is 1,
+-`Milk (2)` when the quantity is greater than 1 (existing `itemLabel`) — plus
+-the author name and note as in US-02.
+-
+-### Own items (`item.author_id` equals the signed-in user's id)
+-
+-The row contains exactly three buttons, in this order, with these exact
+-accessible names (button text):
+-
+-| Button | Action | Result |
+-|--------|--------|--------|
+-| `Increase quantity` | `PATCH /api/items/{id}` with `{"quantity": item.quantity + 1}` | Row label updates from the response (`Milk` → `Milk (2)`) |
+-| `Decrease quantity` | `PATCH /api/items/{id}` with `{"quantity": item.quantity - 1}` | Row label updates (`Milk (2)` → `Milk`); the button has the HTML `disabled` attribute when `item.quantity <= 1` |
+-| `Delete` | `DELETE /api/items/{id}` | Row is removed from "To buy" on success; no confirmation dialog |
+-
+-### Items of other people (`item.author_id` differs)
+-
+-None of the three buttons is rendered (US-03.7, FR-008). The row shows only
+-label, author and note, as in US-02.
+-
+-## Behavior rules
+-
+-- After a successful PATCH/DELETE the item list is updated in place from the
+-  server response (the existing keyed `itemsState` pattern used by "Add");
+-  there is **no full page reload** (CONTRACT.md).
+-- The change is persisted server-side, so it is still shown after the user
+-  reloads the page (US-03.5, US-03.6, FR-009, SC-003).
+-- A failed action (e.g. `403`, `404`, `422`) surfaces through the existing
+-  `role="alert"` error paragraph; the row stays as it was.
+-- The UI does not offer name/note editing in this story (only the three
+-  buttons above are required; the API supports note/name edits per
+-  `contracts/api.md`).
+-
+-## Acceptance criteria mapping
+-
+-- US-03.5 → "Milk" → `Increase quantity` → `Milk (2)` → `Decrease quantity`
+-  → `Milk`; `Decrease quantity` disabled at quantity 1; change survives reload.
+-- US-03.6 → `Delete` removes the row; still gone after reload.
+-- US-03.7 → other people's items have no "Increase quantity",
+-  "Decrease quantity" or "Delete" buttons.
+\ No newline at end of file
+diff --git a/specs/001-us-03/data-model.md b/specs/001-us-03/data-model.md
+deleted file mode 100644
+index 5e04314..0000000
+--- a/specs/001-us-03/data-model.md
++++ /dev/null
+@@ -1,95 +0,0 @@
+-# Phase 1 Data Model: Edit and Delete Your Own Items (US-03)
+-
+-**No schema changes.** The existing SQLite tables created in `app/db.py`
+-(users, lists, memberships, items) already store everything US-03 needs. The
+-`items` table was designed with `author_id` from US-02 on; US-03 only adds new
+-ways to read and modify rows. This document records the entities, validation
+-rules and state transitions the implementation must respect.
+-
+-## Entities
+-
+-### Item (the entity this feature changes)
+-
+-Row in `items`; the API object returned by POST, GET-list, and the new PATCH.
+-
+-| Field | Column | Type | Rules (US-02 validation, reused by US-03) |
+-|-------|--------|------|-------------------------------------------|
+-| id | `id` | INTEGER, primary key, autoincrement | Read-only; never set by a client; unknown id → 404 |
+-| list_id | `list_id` | TEXT → `lists.id` | Set at creation (US-02); never changed by PATCH |
+-| author_id | `author_id` | INTEGER → `users.id` | Set at creation to the current user; never changed by PATCH; **the ownership key**: only this user may PATCH/DELETE the row (FR-005) |
+-| name | `name` | TEXT | On PATCH: must be a string that is non-empty after trimming, 1–100 characters; `"name": null` → 422 |
+-| quantity | `quantity` | INTEGER, default 1 | On PATCH: integer, 1–99; 0, negative, non-integer or null → 422; no other bound is introduced by US-03 |
+-| note | `note` | TEXT, nullable | On PATCH: `null` (clears) or a string of at most 200 characters; a missing key leaves the note unchanged |
+-| created_at | `created_at` | TEXT (ISO 8601 UTC) | Set at creation; never changed by PATCH |
+-
+-Derived, not stored: `author_name` (joined from `users`), included in the API
+-object as in US-02.
+-
+-API object shape (unchanged from US-02):
+-`{id, name, quantity, note, author_id, author_name, created_at}`.
+-
+-### User (context, unchanged from US-01)
+-
+-A registered family member with `id`, `name`, secret `token`. Roles relevant
+-here: **author** of an item (only role that grants change/delete rights over
+-it), member of a list, shopper (list owner). Membership or the shopper role
+-grants **no** rights over items authored by others (FR-005, US-03.3).
+-
+-### List, Membership (context, unchanged)
+-
+-The shared list containing items; membership rows grant participation
+-(viewing/adding items per US-02) but no ownership of other people's items.
+-
+-## Relationships
+-
+-```text
+-users 1 ──< items   (items.author_id: who may change/delete the row)
+-lists 1 ──< items   (items.list_id: which list the row belongs to)
+-users * ──< lists   (memberships; shopper = lists.owner_id)
+-```
+-
+-## Validation rules for updates (PATCH)
+-
+-Applied only to fields present in the body (`model_fields_set`), after the
+-401/404/403 checks and before anything is written:
+-
+-1. Trim the new `name`; reject if empty after trimming or longer than 100
+-   characters → `422`, item unchanged.
+-2. Reject `quantity` that is not an integer, or is outside 1–99 → `422`, item
+-   unchanged.
+-3. Reject a `note` that is neither `null` nor a string of at most 200
+-   characters → `422`, item unchanged.
+-4. A valid body may contain any non-empty subset of the three fields; a body
+-   with none of them (e.g. `{}`) is valid and changes nothing → `200` with the
+-   unchanged item. Unknown extra fields are ignored.
+-5. Validation failures never produce partial updates (SC-004): all checks run
+-   before the `UPDATE`.
+-
+-## State transitions
+-
+-An item has no status column; it either exists or is gone (hard delete).
+-
+-```text
+-                 author PATCH (valid subset of name/quantity/note)
+-   exists ─────────────────────────────────────────────► exists (updated, 200)
+-     │
+-     │  author DELETE                                   any other user:
+-     └──────────────────────────────────────────────► gone (204)
+-                                                       PATCH/DELETE → 403,
+-                                                       state unchanged
+-   unknown id (never existed, or deleted in the meantime):
+-   PATCH/DELETE → 404, no state change
+-```
+-
+-- Only `author_id == current user id` may trigger a transition (FR-005); the
+-  shopper of the list gets 403 like any other non-author.
+-- A transition is one committed SQLite write per request; it is visible to all
+-  users of the list and survives a page reload (FR-009, SC-003).
+-- Repeating DELETE on a gone item → 404 (the row no longer exists).
+-
+-## Persistence notes
+-
+-- Each request opens its own connection via `get_db()` and commits its write
+-  (existing pattern in `app/routes.py`).
+-- `GET /api/lists/{list_id}/items` (US-02) already reflects committed changes,
+-  which is what makes a reload show the corrected quantity or the missing item.
+\ No newline at end of file
+diff --git a/specs/001-us-03/plan.md b/specs/001-us-03/plan.md
+deleted file mode 100644
+index c0f4c21..0000000
+--- a/specs/001-us-03/plan.md
++++ /dev/null
+@@ -1,135 +0,0 @@
+-# Implementation Plan: Edit and Delete Your Own Items
+-
+-**Branch**: `master` (no separate branch, as recorded in spec.md) | **Date**: 2026-12-15 | **Spec**: [spec.md](spec.md)
+-
+-**Input**: Feature specification from `specs/001-us-03/spec.md`
+-
+-## Summary
+-
+-Add author-only edit and delete of shopping-list items on top of the already
+-implemented US-01/US-02 backend and React frontend:
+-
+-- `PATCH /api/items/{id}`: the author updates any subset of `"name"`,
+-  `"quantity"`, `"note"`; `200` with the updated item. Fields not in the body
+-  stay unchanged; `"note": null` clears the note; validation is exactly as in
+-  US-02 (empty name after trimming or invalid quantity → `422`, item unchanged).
+-- `DELETE /api/items/{id}`: the author removes the item; `204`, item gone from
+-  the list.
+-- Ownership: only the author may change or delete an item; any other user, the
+-  shopper included, gets `403` and the item stays unchanged (FR-005). An
+-  unknown item id gives `404` (FR-006).
+-- UI ("To buy"): the user's own items show the buttons "Increase quantity",
+-  "Decrease quantity" and "Delete"; "Decrease quantity" is disabled when the
+-  quantity is 1; other people's items show none of these buttons (FR-007,
+-  FR-008). Changes persist across page reload (FR-009).
+-
+-Technical approach (see `research.md`): two new routes appended to
+-`app/routes.py` using a pydantic 2 model with `model_fields_set` for partial
+-updates, reusing the existing US-02 validation rules; the existing `items`
+-table already has `author_id`, `quantity` and `note`, so there are **no schema
+-changes**. The frontend extends `frontend/src/App.jsx`: three buttons on own
+-item rows, updating the keyed `itemsState` from the server response (the same
+-pattern as "Add"), no full page reload.
+-
+-## Technical Context
+-
+-**Language/Version**: Python 3.13 (backend), JavaScript/JSX (frontend, no TypeScript)
+-
+-**Primary Dependencies**: FastAPI 0.136.3, pydantic 2.13.4, standard-library
+-`sqlite3`; React 19.3.1 with Vite 8.4.2. No other packages; nothing may be
+-installed (constitution II).
+-
+-**Storage**: SQLite file from `SHOPPING_DB` (default `shopping.db`); tables
+-created at startup in `app/db.py`. The `items` table (id, list_id, author_id,
+-name, quantity, note, created_at) already covers US-03 — no migration.
+-
+-**Testing**: `pytest` with `fastapi.testclient.TestClient` and `httpx` for the
+-API; `pytest-playwright` for UI acceptance; `npm run build` in `frontend/`
+-must succeed. Existing tests in `tests/` (US-01, US-02) must keep passing.
+-
+-**Target Platform**: Linux server, local family use; `uvicorn app.main:app`
+-from the project root (never in the foreground during development, per the
+-constitution).
+-
+-**Project Type**: Web service (FastAPI JSON API under `/api`) serving a React
+-SPA from `frontend/dist/` at `GET /`.
+-
+-**Performance Goals**: None stated; family-scale data. Success criterion SC-001
+-(under 10 seconds for a human correction) is a UI/usability goal, not a load goal.
+-
+-**Constraints**: Exact API paths, status codes, JSON field names and UI labels
+-from `stories/US-03.md` and `stories/CONTRACT.md` (constitution I). No new
+-layers, services or abstractions (constitution IV). Earlier stories extend,
+-never rewrite (constitution III).
+-
+-**Scale/Scope**: Two new endpoints, three new UI buttons, one modified state
+-handler; no new tables, no new components, no new pages.
+-
+-No fields are marked NEEDS CLARIFICATION: the stack, storage and testing are
+-fixed by the constitution and the existing code, and every story detail is
+-resolved in `research.md`.
+-
+-## Constitution Check
+-
+-*GATE: Must pass before Phase 0 research. Re-checked after Phase 1 design.*
+-
+-| Principle | Check | Status |
+-|-----------|-------|--------|
+-| I. The stories are the source of truth | Exact paths `PATCH /api/items/{id}`, `DELETE /api/items/{id}`; exact status codes 200/204/401/403/404/422; exact labels "Increase quantity", "Decrease quantity", "Delete", "To buy"; token handling per CONTRACT.md | PASS |
+-| II. Fixed stack | FastAPI + pydantic 2 + stdlib `sqlite3` in `app/routes.py`; React 19 JSX in `frontend/src/App.jsx`; no new packages, no changes to `package.json`/`package-lock.json`/`vite.config.js`; no ORM, no router/state library | PASS |
+-| III. Keep what works | US-01/US-02 endpoints and UI untouched; the feature only adds two routes and item-row buttons; all existing tests must keep passing | PASS |
+-| IV. Simplicity | Smallest change: two endpoint functions reusing `get_current_user`, `_fetch`-style lookup and US-02 validation; UI buttons update the existing keyed `itemsState`. No new modules, tables, services or components | PASS |
+-| V. Project structure | Changes confined to `app/routes.py` and `frontend/src/App.jsx` in the constitution tree; the Project Structure section below uses the constitution tree | PASS |
+-
+-No violations; the Complexity Tracking section is therefore empty.
+-
+-**Post-design re-check (after Phase 1)**: PASS. `research.md`,
+-`data-model.md`, `contracts/api.md`, `contracts/ui.md` and `quickstart.md`
+-introduce no new dependencies, layers, schema changes or deviations from the
+-stories; the design reuses the existing validation and state patterns.
+-
+-## Project Structure
+-
+-### Documentation (this feature)
+-
+-```text
+-specs/001-us-03/
+-├── plan.md              # This file (/speckit.plan command output)
+-├── research.md          # Phase 0 output (/speckit.plan command)
+-├── data-model.md        # Phase 1 output (/speckit.plan command)
+-├── quickstart.md        # Phase 1 output (/speckit.plan command)
+-├── contracts/           # Phase 1 output (/speckit.plan command)
+-│   ├── api.md
+-│   └── ui.md
+-└── tasks.md             # Phase 2 output (/speckit.tasks command - NOT created by /speckit.plan)
+-```
+-
+-### Source Code (repository root)
+-
+-```text
+-app/
+-  main.py      the FastAPI instance `app`; unchanged
+-  db.py        SQLite connection: get_db(); unchanged (items table already suffices)
+-  routes.py    MODIFIED: add PATCH /items/{id} and DELETE /items/{id} to the
+-               existing APIRouter (prefix /api), plus the pydantic patch model
+-frontend/
+-  src/
+-    App.jsx    MODIFIED: "Increase quantity", "Decrease quantity", "Delete"
+-               buttons on the user's own "To buy" items; state update from the
+-               server response
+-    main.jsx   unchanged
+-    style.css  unchanged unless button layout needs a minimal adjustment
+-  dist/        build output of `npm run build`, served by FastAPI
+-tests/         US-03 tests (API + UI) are added by /speckit.implement, not here
+-stories/       stories/CONTRACT.md, stories/US-03.md (read only)
+-```
+-
+-**Structure Decision**: The constitution tree applies (Principle V); the
+-template's `src/`/`backend/` options do not. US-03 adds no new backend module
+-and no new frontend component: both endpoints live in the existing
+-`app/routes.py` next to the US-02 item routes, and the buttons live in the
+-existing opened-list view of `frontend/src/App.jsx`.
+-
+-## Complexity Tracking
+-
+-> No Constitution Check violations — this section is intentionally empty.
+\ No newline at end of file
+diff --git a/specs/001-us-03/quickstart.md b/specs/001-us-03/quickstart.md
+deleted file mode 100644
+index 473c32a..0000000
+--- a/specs/001-us-03/quickstart.md
++++ /dev/null
+@@ -1,83 +0,0 @@
+-# Quickstart: Validating US-03 — Edit and Delete Your Own Items
+-
+-A validation/run guide for the implementer: the scenarios that prove the
+-feature works end-to-end, with commands and expected outcomes. Exact request
+-and response expectations live in `contracts/api.md` and `contracts/ui.md`;
+-field rules and state transitions in `data-model.md`. Implementation details
+-belong in `tasks.md` and the implementation phase, not here.
+-
+-## Prerequisites
+-
+-- Project root is the working directory; run Python as `python` (packages from
+-  `requirements.txt` are installed).
+-- Node packages for the frontend are installed in `frontend/` (run
+-  `npm install` there once, if `frontend/node_modules` is missing).
+-- Never start a server in the foreground (constitution): API checks use
+-  `fastapi.testclient.TestClient` in short scripts or pytest; UI checks use
+-  the pytest-playwright tests, which start and stop their own server
+-  subprocess (`tests/conftest.py`).
+-
+-## 1. Frontend build
+-
+-```bash
+-cd frontend && npm run build
+-```
+-
+-**Expected**: Vite exits 0 and refreshes `frontend/dist/`; no new packages or
+-config changes (`package.json`, `package-lock.json`, `vite.config.js`
+-untouched).
+-
+-## 2. API validation (no server needed)
+-
+-Set up with `TestClient` against a fresh temporary database (the pattern in
+-`tests/conftest.py`): register two users (author and "shopper"), have the
+-shopper create a list, the author add an item `Milk` (US-02), then run these
+-scenarios. Expectations are exactly as written in `contracts/api.md`.
+-
+-| # | Scenario | Expected | Criteria |
+-|---|----------|----------|----------|
+-| A1 | Author `PATCH /api/items/{id}` with `{"quantity": 5}` | `200`, item object with quantity 5 and name unchanged | US-03.1 |
+-| A2 | Author PATCHes a name with surrounding whitespace | `200`, stored/returned name trimmed | US-03.1 |
+-| A3 | Author PATCHes `{"name": "   "}` and `{"quantity": 0}` | `422` each; item unchanged afterwards | US-03.1, SC-004 |
+-| A4 | Author PATCHes `{"note": "x"}`, then `{"note": null}`, then `{}` | note set, then cleared, then item returned unchanged with `200` | FR-002, edge cases |
+-| A5 | Shopper and second member PATCH/DELETE the author's item | `403` each; item unchanged | US-03.3, SC-002 |
+-| A6 | Any authenticated user PATCHes/DELETEs an unknown id (e.g. `999999`, `abc`) | `404` | US-03.4 |
+-| A7 | Author `DELETE /api/items/{id}` | `204`; item gone from `GET /api/lists/{id}/items`; repeat DELETE → `404` | US-03.2 |
+-| A8 | PATCH/DELETE without or with a bogus token | `401` | CONTRACT.md |
+-
+-## 3. Regression (keep what works)
+-
+-```bash
+-python -m pytest tests/ -q
+-```
+-
+-**Expected**: all existing US-01/US-02 API and UI tests still pass
+-(constitution III). US-03 tests are added under `tests/` by the implement
+-phase and join this run.
+-
+-## 4. UI validation
+-
+-After `npm run build`, run the UI acceptance tests (they start their own
+-server subprocess and stop it afterwards):
+-
+-```bash
+-python -m pytest tests/ -q -k ui
+-```
+-
+-Scenarios, with expectations from `contracts/ui.md`:
+-
+-| # | Scenario | Expected | Criteria |
+-|---|----------|----------|----------|
+-| U1 | Author sees their `Milk` item and clicks "Increase quantity" | Row shows `Milk (2)` without a full reload; still `Milk (2)` after page reload | US-03.5, FR-009 |
+-| U2 | Author clicks "Decrease quantity" | Row shows `Milk` again | US-03.5 |
+-| U3 | Author views their item with quantity 1 | "Decrease quantity" is disabled | US-03.5, FR-007 |
+-| U4 | Author clicks "Delete" on one of their items | Row disappears from "To buy"; still gone after reload | US-03.6 |
+-| U5 | A member views items added by other people | No "Increase quantity", "Decrease quantity" or "Delete" buttons on those rows | US-03.7, FR-008 |
+-| U6 | At a glance | Editing controls appear on exactly the signed-in user's items | SC-005 |
+-
+-## 5. Done when
+-
+-- A1–A8 pass via TestClient/pytest, U1–U6 pass via the UI tests, and the
+-  regression run in step 3 is green.
+-- `python -m pytest tests/ -q` covers both the new US-03 tests and all
+-  previous stories with no failures.
+\ No newline at end of file
+diff --git a/specs/001-us-03/research.md b/specs/001-us-03/research.md
+deleted file mode 100644
+index dcc524e..0000000
+--- a/specs/001-us-03/research.md
++++ /dev/null
+@@ -1,175 +0,0 @@
+-# Phase 0 Research: Edit and Delete Your Own Items (US-03)
+-
+-Feature: `specs/001-us-03/spec.md` | Story: `stories/US-03.md`, `stories/CONTRACT.md`
+-
+-The Technical Context contains no NEEDS CLARIFICATION markers: the stack,
+-storage and testing are fixed by the constitution and the existing US-01/US-02
+-code. The research below resolves the design unknowns that remain, each with
+-decision, rationale and alternatives.
+-
+-## 1. Route layout for the new endpoints
+-
+-- **Decision**: Add top-level routes `PATCH /items/{id}` and
+-  `DELETE /items/{id}` to the existing `APIRouter(prefix="/api")` in
+-  `app/routes.py`, yielding exactly `PATCH /api/items/{id}` and
+-  `DELETE /api/items/{id}`.
+-- **Rationale**: Constitution I requires the API paths copied from the story
+-  exactly; `stories/US-03.md` writes `PATCH /api/items/{id}` and
+-  `DELETE /api/items/{id}` — no `list_id` in the path.
+-- **Alternatives considered**: Nested `PATCH /api/lists/{list_id}/items/{id}`
+-  — rejected, the path differs from the story and the client would have to
+-  supply the list id; an additional alias route — rejected, extra surface the
+-  story does not ask for (constitution IV).
+-
+-## 2. Partial-update semantics (which fields were sent)
+-
+-- **Decision**: A pydantic 2 model for the PATCH body with all three fields
+-  optional and defaulting to `None` (`name: str | None`, `quantity: int | None`,
+-  `note: str | None`), plus `model_fields_set` to tell "present in the body"
+-  from "absent". `"note": null` is present with value `None` → clears the note;
+-  a missing `"note"` key → unchanged. A body containing none of the three keys
+-  (including `{}`) changes nothing and returns `200` with the unchanged item.
+-- **Rationale**: `model_fields_set` is the standard pydantic 2 way to
+-  distinguish explicit `null` from omission; the spec's edge cases require
+-  exactly this distinction (FR-002, Assumptions).
+-- **Alternatives considered**: Reading the raw JSON dict via `Request.json()`
+-  — rejected, it bypasses schema validation and duplicates typing work;
+-  sentinel defaults (`...`/`PydanticUndefined`) — rejected, more obscure than
+-  `model_fields_set` and not needed since `None` already covers "cleared".
+-
+-## 3. Validation identical to US-02
+-
+-- **Decision**: Apply the US-02 item rules to updated values, checking only the
+-  fields present in the body: trimmed `name` must be 1–100 characters and
+-  non-empty (whitespace-only → 422); `quantity` must be an integer 1–99
+-  (0, negatives, non-integers, >99 → 422); `note` must be `null` or a string of
+-  at most 200 characters. Every violation returns `422` and the stored item
+-  stays unchanged — validate fully before the `UPDATE` (SC-004, no partial
+-  updates).
+-- **Rationale**: FR-003 and the story say "Validation is the same as in
+-  US-02"; the US-02 tests fix the bounds at name 1–100 (after trim), quantity
+-  1–99, note ≤ 200 (`tests/test_us02_api.py`). The spec's assumption "quantity
+-  has no upper limit in this story" is read as "this story introduces no new
+-  bound": US-02's existing 1–99 rule stays in force under constitution III
+-  (keep what works) and "same validation as US-02". Pydantic's `int` coercion
+-  for values like `"3"` behaves identically on both endpoints because both use
+-  the same model types.
+-- **Alternatives considered**: Dropping the 1–99/100/200 bounds on PATCH —
+-  rejected, it would make PATCH validation different from US-02, contradicting
+-  the story and weakening SC-004; a shared helper extracted for both endpoints
+-  — deferred, constitution IV prefers the smallest change; repeating the
+-  three checks in the PATCH handler is smaller than refactoring `add_item`.
+-
+-## 4. Presence of `null` for `name` and `quantity`
+-
+-- **Decision**: `"name": null` and `"quantity": null` in the body are `422`
+-  (present but invalid); only `"note": null` is valid (clears).
+-- **Rationale**: A name or quantity cannot be "cleared" — the item must always
+-  have a non-empty name and quantity ≥ 1 (data-model validation rules). The
+-  story only defines `null` clearing for `note`.
+-- **Alternatives considered**: Ignoring `null` name/quantity like unknown
+-  fields — rejected, silently dropping an explicit field is surprising and
+-  hides client errors; a valid choice would make an unvalidatable state.
+-
+-## 5. Check order and error mapping
+-
+-- **Decision**: `401` (missing/unknown token, via the existing
+-  `get_current_user`) → `404` (unknown item id) → `403` (authenticated user
+-  who is not the item's author, shopper included) → `422` (invalid values,
+-  nothing written).
+-- **Rationale**: Mirrors the US-02 POST order (401 → 404 → 403 → 422) already
+-  documented in `add_item`, and CONTRACT.md ("401 for missing/unknown token",
+-  "404 if it does not exist", "403 if ... the user has no rights"). US-03.4
+-  requires `404` for unknown ids for any authenticated user, before ownership
+-  is considered.
+-- **Alternatives considered**: 403 before 404 — rejected, it would leak which
+-  ids exist and contradict US-03.4; 422 before ownership — rejected,
+-  inconsistent with US-02 and would validate values for items the user may not
+-  touch.
+-
+-## 6. Path parameter type and unknown ids
+-
+-- **Decision**: Declare the path parameter as `str` and look the item up with
+-  a plain `SELECT ... WHERE id = ?` bound to that string; no row → `404`.
+-- **Rationale**: US-03.4 says any unknown id gives `404`. With an `int`
+-  parameter FastAPI would answer `422` for non-numeric ids (e.g.
+-  `/api/items/abc`); with `str`, SQLite's integer column affinity converts
+-  numeric strings so `999999` still matches correctly, and anything that cannot
+-  match yields `404`. This also covers the edge case "editing an item that
+-  another user deleted in the meantime" → `404` (the row is simply gone).
+-- **Alternatives considered**: `int` path parameter — rejected, produces 422
+-  for non-numeric ids instead of the story's 404; `UUID`-style ids — not
+-  applicable, `items.id` is an existing INTEGER autoincrement column.
+-
+-## 7. DELETE response and repeatability
+-
+-- **Decision**: `DELETE /api/items/{id}` returns `204` with an empty body
+-  (`status_code=204` on the route, no return value). A second `DELETE` for the
+-  same id returns `404` (the item is gone).
+-- **Rationale**: US-03.2 fixes `204`; CONTRACT.md fixes 404 for missing items,
+-  which subsumes repeat deletes.
+-- **Alternatives considered**: `200` with the deleted item — rejected, the
+-  story fixes 204; soft-delete flag — rejected, no such requirement and it
+-  would complicate every existing query (constitution IV).
+-
+-## 8. PATCH response shape
+-
+-- **Decision**: `200` returns the same item object the other item endpoints
+-  return: `{id, name, quantity, note, author_id, author_name, created_at}`,
+-  with `author_name` resolved by joining `users`. `author_id`, `author_name`,
+-  `created_at` and `id` are not settable via PATCH; unknown extra body fields
+-  are ignored.
+-- **Rationale**: The story says "returns 200 and the updated item"; the item
+-  object shape is already established by `POST /api/lists/{list_id}/items` and
+-  `GET /api/lists/{list_id}/items`, and the UI needs `author_name`/`author_id`
+-  to keep rendering rows consistently.
+-- **Alternatives considered**: Returning only the changed fields — rejected,
+-  the UI pattern (and US-02) replaces the whole row from the response; a
+-  different shape — rejected, it would fragment the item representation.
+-
+-## 9. Frontend interaction design
+-
+-- **Decision**: In the opened-list "To buy" view of `frontend/src/App.jsx`,
+-  render the three buttons inside each item's `<li>` only when
+-  `item.author_id === user.id`:
+-  - "Increase quantity" → `PATCH /api/items/{id}` with
+-    `{"quantity": item.quantity + 1}`;
+-  - "Decrease quantity" → `PATCH /api/items/{id}` with
+-    `{"quantity": item.quantity - 1}`, with the HTML `disabled` attribute when
+-    `item.quantity <= 1`;
+-  - "Delete" → `DELETE /api/items/{id}`.
+-  On success the row is updated from the server response (PATCH) or removed by
+-  id (DELETE) in the existing keyed `itemsState`; errors surface through the
+-  existing `role="alert"` paragraph. Button text is the accessible name; no
+-  confirmation dialog.
+-- **Rationale**: Exact labels and the disabled-at-1 rule come from US-03/
+-  FR-007/FR-008; updating `itemsState` from the response reuses the proven
+-  pattern from `addItem` (no full page reload, CONTRACT UI); the author check
+-  uses data the list endpoint already returns (`author_id`).
+-- **Alternatives considered**: Re-fetching the whole item list after every
+-  change — rejected, extra requests and a render flicker the local-update
+-  pattern already avoids; optimistic local-only updates — rejected, the server
+-  response is authoritative and cheap; a confirmation dialog — rejected, the
+-  spec explicitly assumes none.
+-
+-## 10. UI scope for notes and renaming
+-
+-- **Decision**: US-03's UI section requires only the three buttons; editing
+-  `name`/`note` from the UI is out of scope for this story (the API supports
+-  it per FR-001/FR-002). The item label format `Milk` / `Milk (2)` stays as
+-  the existing `itemLabel`.
+-- **Rationale**: Smallest change satisfying the story (constitution IV);
+-  US-03.5–US-03.7 test only quantity and deletion in the UI.
+-- **Alternatives considered**: Adding name/note edit forms — rejected, not
+-  requested by the story and it would grow the UI beyond FR-007/FR-008.
+-
+-## 11. Storage
+-
+-- **Decision**: No schema change and no migration. The existing `items` table
+-  (`id, list_id, author_id, name, quantity, note, created_at`) already stores
+-  everything US-03 needs; `author_id` is the ownership key for FR-005.
+-- **Rationale**: The table was designed with `author_id` from the start
+-  (`app/db.py`, US-02); PATCH is a partial `UPDATE` + re-`SELECT`, DELETE a
+-  `DELETE FROM items WHERE id = ?` after the ownership check.
+-- **Alternatives considered**: An `updated_at` column or edit history —
+-  rejected, no requirement asks for them (constitution IV).
+\ No newline at end of file
+diff --git a/specs/001-us-03/spec.md b/specs/001-us-03/spec.md
+deleted file mode 100644
+index 463e832..0000000
+--- a/specs/001-us-03/spec.md
++++ /dev/null
+@@ -1,114 +0,0 @@
+-# Feature Specification: Edit and Delete Your Own Items
+-
+-**Feature Branch**: `master` (no separate branch; no `before_specify` hook is registered)
+-
+-**Created**: 2026-12-15
+-
+-**Status**: Draft
+-
+-**Input**: User description: "US-03 Edit and delete your own items — As a family member, I want to change the quantity of my requests or remove them, without anyone else being able to touch them. Depends on: US-02."
+-
+-## User Scenarios & Testing *(mandatory)*
+-
+-### User Story 1 - Author updates their own item (Priority: P1)
+-
+-A family member looks at the shared "To buy" list, notices that the quantity of an item they added is wrong (for example they need more Milk), and fixes it. They can change the quantity, correct the name, adjust or clear the note. Fields they do not mention stay exactly as they were. The change is visible to everyone on the list and survives a page reload.
+-
+-**Why this priority**: Correcting one's own request is the core value of the story; without it, wrong quantities force people to delete and re-add items or shop the wrong amount.
+-
+-**Independent Test**: Can be tested by registering a user, having them add an item (US-02), then updating its quantity to 5 and verifying the response contains the updated item with the name unchanged; independently of delete and permission stories.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** an author has an item with quantity 1, **When** the author changes the quantity to 5 via `PATCH /api/items/{id}`, **Then** the response is `200` and contains the updated item, the quantity is 5 and the name is unchanged (US-03.1).
+-2. **Given** an author sends a new name with surrounding whitespace, **When** the update is applied, **Then** the stored and returned name is trimmed (US-03.1).
+-3. **Given** an author submits an empty name or quantity 0, **When** the update is applied, **Then** the response is `422` and the item stays as it was (US-03.1; same validation as US-02).
+-4. **Given** an author sends only `"note"`, **When** the update is applied, **Then** the note is changed; sending `"note": null` clears the note; all fields not present in the body stay unchanged.
+-5. **Given** the item shows as `Milk` in "To buy", **When** the author clicks "Increase quantity", **Then** it shows `Milk (2)`; clicking "Decrease quantity" brings it back to `Milk` (US-03.5).
+-6. **Given** an author has changed an item's quantity, **When** they reload the page, **Then** the change is still shown (US-03.5).
+-
+----
+-
+-### User Story 2 - Author removes their own item (Priority: P2)
+-
+-A family member added an item by mistake, or no longer needs it, and removes it from the shared "To buy" list with a single action. The item disappears for everyone and stays gone after a page reload.
+-
+-**Why this priority**: Deleting obsolete requests keeps the list trustworthy, but it is secondary to correcting items, which is done more often.
+-
+-**Independent Test**: Can be tested by having the author delete an item via `DELETE /api/items/{id}` (expect `204`) and verifying the item is gone from the list; independent of the update story.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** an author has an item on the list, **When** the author deletes it via `DELETE /api/items/{id}`, **Then** the response is `204` and the item is gone from the list (US-03.2).
+-2. **Given** the author clicked "Delete" on one of their items in "To buy", **When** the list updates, **Then** the item is removed, and it is still gone after a page reload (US-03.6).
+-
+----
+-
+-### User Story 3 - Items are protected from other people (Priority: P3)
+-
+-The shopper, or another member of the list, cannot change or delete an item that someone else added. Attempting to do so is refused, and the item stays exactly as it was. Items belonging to other people offer no editing or deleting controls in the UI.
+-
+-**Why this priority**: Ownership protection is essential for trust, but each individual action is already covered by stories 1 and 2; this story hardens them against misuse.
+-
+-**Independent Test**: Can be tested by having a second user (including the shopper) attempt to update and delete a first user's item, verifying `403` responses and that the item is unchanged; plus unknown-id requests returning `404`.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** the shopper or another member of the list, **When** they try to change or delete an item authored by someone else, **Then** the response is `403` and the item stays as it was (US-03.3).
+-2. **Given** any user, **When** they send `PATCH` or `DELETE` for an unknown item id, **Then** the response is `404` (US-03.4).
+-3. **Given** a member views "To buy" containing items added by other people, **Then** those items show no "Increase quantity", "Decrease quantity" or "Delete" buttons (US-03.7).
+-4. **Given** a member views their own item with quantity 1, **Then** its "Decrease quantity" button is disabled (US-03.5).
+-
+----
+-
+-### Edge Cases
+-
+-- Quantity is at its minimum of 1: "Decrease quantity" is disabled, and the item cannot go below 1.
+-- Quantity 0 or a negative quantity: rejected with `422` (same validation as US-02).
+-- Name consisting only of whitespace: treated as empty after trimming, rejected with `422`.
+-- `"note": null`: clears the note; a missing `"note"` key: leaves the note unchanged.
+-- Update body containing none of `"name"`, `"quantity"`, `"note"`: the item is returned unchanged (no error).
+-- Editing an item that another user deleted in the meantime: `404`.
+-- Editing or deleting one's own item while being only a list member (not the shopper): allowed — the shopper role grants no extra rights over items.
+-
+-## Requirements *(mandatory)*
+-
+-### Functional Requirements
+-
+-- **FR-001**: The system MUST allow the author of an item to update it via `PATCH /api/items/{id}` with any of `"name"`, `"quantity"`, `"note"`, returning `200` and the updated item.
+-- **FR-002**: Fields not present in the `PATCH` body MUST stay unchanged; `"note": null` MUST clear the note.
+-- **FR-003**: The system MUST validate updated values exactly as in US-02: a name that is empty after trimming is rejected, and quantity 0 is rejected, both with `422`; a new name is trimmed.
+-- **FR-004**: The system MUST allow the author of an item to delete it via `DELETE /api/items/{id}`, returning `204`, after which the item is gone from the list.
+-- **FR-005**: Only the author of an item MUST be allowed to change or delete it; any other user, including the shopper, gets `403` and the item stays unchanged.
+-- **FR-006**: `PATCH` or `DELETE` with an unknown item id MUST return `404`.
+-- **FR-007**: The "To buy" list MUST show the buttons "Increase quantity", "Decrease quantity" and "Delete" on the user's own items; "Decrease quantity" MUST be disabled when the quantity is 1.
+-- **FR-008**: Items of other people MUST NOT show "Increase quantity", "Decrease quantity" or "Delete" buttons.
+-- **FR-009**: Quantity changes and deletions MUST persist: they survive a page reload and are reflected for all users of the list.
+-
+-### Key Entities *(include if feature involves data)*
+-
+-- **Item**: A shopping request on a list, with a name, a quantity (integer ≥ 1), an optional note, and an author. The author is the only person who may change or delete it.
+-- **List**: The shared shopping list containing items, with a shopper and members; membership does not grant rights over other people's items.
+-- **User**: A registered family member identified by their token; distinguished here as author of an item, member of the list, or shopper.
+-
+-## Success Criteria *(mandatory)*
+-
+-### Measurable Outcomes
+-
+-- **SC-001**: An author can correct the quantity of one of their items in under 10 seconds from opening the list to seeing the corrected value.
+-- **SC-002**: 100% of attempted edits or deletes on another person's item (including by the shopper) are refused, and the item is left exactly as it was in every such attempt.
+-- **SC-003**: 100% of quantity changes and deletions are still in effect after a page reload.
+-- **SC-004**: Every invalid update (empty name, quantity 0) is rejected with a clear error and leaves the stored item unchanged — no partial updates.
+-- **SC-005**: In "To buy", a user can tell at a glance which items are theirs: editing controls appear on exactly their own items and on no others.
+-
+-## Assumptions
+-
+-- US-02 (creating items and its validation rules) is already implemented and available; US-03 extends it.
+-- "Validation is the same as in US-02" means: non-empty name after trimming, integer quantity of at least 1, note optional text; violations return `422`.
+-- Quantity has no upper limit in this story; the only enforced bound is quantity ≥ 1 (quantity 0 is rejected, and "Decrease quantity" is disabled at 1).
+-- An update body that is valid JSON but contains none of `"name"`, `"quantity"`, `"note"` changes nothing and returns `200` with the unchanged item; this is not specified by the story and is a reasonable default.
+-- Requests require the token from the contract: missing or unknown token gives `401` (CONTRACT.md), `403` only applies to a known user without rights over the item.
+-- The UI updates without a full page reload after any action (CONTRACT.md); "survives a page reload" means the change is persisted, not that the UI reloads itself.
+-- Exact labels are "Increase quantity", "Decrease quantity", "Delete", and the list section is called "To buy" (CONTRACT.md requires exact labels).
+-- No confirmation dialog before "Delete" is specified; the item is removed immediately.
+-- The UI and API must follow the project constitution: FastAPI backend in `app/`, React frontend in `frontend/`, exact API paths, status codes and labels copied from the story.
+\ No newline at end of file
+diff --git a/specs/001-us-03/tasks.md b/specs/001-us-03/tasks.md
+deleted file mode 100644
+index ddf44f9..0000000
+--- a/specs/001-us-03/tasks.md
++++ /dev/null
+@@ -1,241 +0,0 @@
+-# Tasks: Edit and Delete Your Own Items (US-03)
+-
+-**Input**: Design documents from `specs/001-us-03/`
+-
+-**Prerequisites**: plan.md (required), spec.md (required for user stories), research.md, data-model.md, contracts/api.md, contracts/ui.md, quickstart.md
+-
+-**Tests**: The plan's Technical Context explicitly requests `pytest` (API, via `fastapi.testclient.TestClient`) and `pytest-playwright` (UI acceptance) tests, and quickstart.md's "Done when" requires scenarios A1–A8 and U1–U6 — so this task list includes test tasks. New tests go in `tests/test_us03_api.py` and `tests/test_us03_ui.py`. Do not modify existing test files; note that `tests/test_us3_api.py` already exists and contains US-01 regression tests despite its name — leave it untouched.
+-
+-**Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
+-
+-## Format: `[ID] [P?] [Story] Description`
+-
+-- **[P]**: Can run in parallel (different files, no dependencies on incomplete tasks)
+-- **[Story]**: Which user story this task belongs to (US1, US2, US3 — from spec.md)
+-- Include exact file paths in descriptions
+-
+-## Path Conventions
+-
+-This project uses the constitution tree (Principle V) — there is no `src/` or `backend/` folder:
+-
+-- Backend: `app/routes.py` (the existing `APIRouter` with prefix `/api`)
+-- Frontend: `frontend/src/App.jsx` (the only component; `frontend/dist/` is the build output of `npm run build`)
+-- Tests: `tests/` (shared fixtures in `tests/conftest.py`: `client` for API, `browser`/`page`/`server` for UI)
+-- Read-only: `stories/US-03.md`, `stories/CONTRACT.md` (source of truth for exact paths, status codes, field names and labels)
+-
+-## Phase 1: Setup (Shared Infrastructure)
+-
+-**Purpose**: Environment checks only. US-01/US-02 are already implemented; US-03 adds no dependencies, no tables and no new modules (constitution II/III/IV), so there is no project initialization.
+-
+-- [X] T001 [P] Verify environment prerequisites per specs/001-us-03/quickstart.md: confirm requirements.txt and frontend/package.json are unchanged and no new packages get installed (constitution II); run `npm install` in frontend/ only if frontend/node_modules is missing.
+-- [X] T002 [P] Establish the green baseline: run `python -m pytest tests/ -q` from the project root; all existing US-01/US-02 API and UI tests must pass before any change is made (constitution III). Stop and report if any fail.
+-
+----
+-
+-## Phase 2: Foundational (Blocking Prerequisites)
+-
+-**Purpose**: The single true prerequisite for every story: the existing `items` table must already hold the ownership key and the editable fields, so no story needs a migration.
+-
+-- [X] T003 Verify that the `items` table created in app/db.py already has the columns `id, list_id, author_id, name, quantity, note, created_at` (data-model.md: "No schema changes"); `author_id` is the ownership key for FR-005. Do not modify app/db.py and do not add a migration.
+-
+-**Checkpoint**: Foundation ready - user story implementation can now begin
+-
+----
+-
+-## Phase 3: User Story 1 - Author updates their own item (Priority: P1) 🎯 MVP
+-
+-**Goal**: The author updates their own item via `PATCH /api/items/{id}` with any subset of `"name"`, `"quantity"`, `"note"` — fields not in the body stay unchanged, `"note": null` clears the note, validation is exactly as in US-02 (`422`, item unchanged) — and the "To buy" rows of their own items show "Increase quantity" / "Decrease quantity" buttons that update the row from the server response and persist across a page reload.
+-
+-**Independent Test**: Via TestClient (the `client` fixture in tests/conftest.py): register a user, add an item via `POST /api/lists/{list_id}/items` (US-02), then `PATCH /api/items/{id}` with `{"quantity": 5}` → `200` with quantity 5 and the name unchanged — independently of delete and permission stories. Via UI: the author's `Milk` row shows `Milk (2)` after clicking "Increase quantity" without a full reload, and still `Milk (2)` after a page reload.
+-
+-### Tests for User Story 1
+-
+-> **NOTE: Write these tests FIRST, ensure they FAIL before implementation** (the route and the buttons do not exist yet).
+-
+-- [X] T004 [P] [US1] Create tests/test_us03_api.py with PATCH tests on the `client` fixture (register an author and a list owner; the author adds item `Milk` via the US-02 POST): quickstart A1 (`{"quantity": 5}` → `200`, item object with quantity 5 and name unchanged), A2 (name with surrounding whitespace → `200`, stored and returned name trimmed), A3 (`{"name": "   "}` and `{"quantity": 0}` → `422` each, item unchanged afterwards), A4 (`{"note": "x"}` sets the note, `{"note": null}` clears it, `{}` → `200` with the unchanged item), and the A8 PATCH variant (missing or bogus token → `401`). Covers US-03.1, FR-001–FR-003, SC-004.
+-- [X] T005 [P] [US1] Create tests/test_us03_ui.py with pytest-playwright tests on the `browser`, `page`, `server` fixtures (pattern: tests/test_us2_ui.py; find elements by accessible name and role): quickstart U1 (author sees their `Milk` item in "To buy", clicks "Increase quantity" → row shows `Milk (2)` without a full reload; still `Milk (2)` after `page.reload()`) and U2 (click "Decrease quantity" → row shows `Milk` again). Covers US-03.5, FR-007, FR-009.
+-
+-### Implementation for User Story 1
+-
+-- [X] T006 [P] [US1] Add pydantic 2 model `ItemPatch` to app/routes.py next to the existing `ItemIn`: all three fields optional with `None` default (`name: str | None = None`, `quantity: int | None = None`, `note: str | None = None`); use `model_fields_set` to distinguish keys present in the body from absent ones (`"note": null` is present → clears; a missing `"note"` key → unchanged; a body with none of the three keys, including `{}`, is valid and changes nothing); unknown extra fields are ignored (research.md decisions 2 and 4, data-model.md).
+-- [X] T007 [US1] Implement route `update_item` for `PATCH /items/{item_id}` in app/routes.py, appended after the US-02 item routes: path parameter `item_id: str` (research.md decision 6 — `str` so non-numeric ids give `404`, not `422`). Check order per contracts/api.md: `401` via `Depends(get_current_user)` → `404` (`SELECT ... FROM items WHERE id = ?` bound to the string id; no row → `404`) → `403` (item's `author_id != user["id"]`; the shopper of the list included) → `422` (validate only the fields present in `model_fields_set`, fully before anything is written: trimmed name non-empty and 1–100 characters; quantity an integer 1–99; note `null` or a string of at most 200 characters — the US-02 bounds, research.md decision 3; a present-but-`null` `name` or `quantity` is `422`, research.md decision 4). Then `UPDATE` only the present fields, `conn.commit()`, and return `200` with the item object `{id, name, quantity, note, author_id, author_name, created_at}` where `author_name` is resolved by joining `users` (research.md decision 8). Follow the existing `add_item`/`list_items` pattern: `get_db()` in a `try`/`finally` with `conn.close()`, `HTTPException(status_code=...)`.
+-- [X] T008 [P] [US1] Add handler `changeQuantity(item, delta)` to frontend/src/App.jsx: call the existing `api()` helper with `PATCH /api/items/${item.id}` and body `{"quantity": item.quantity + delta}`; on success replace that item's row in the keyed `itemsState` with the server response (the same `setItemsState` pattern `addItem` uses, keyed to `opened.id`; no full page reload); on error call `setError(err.message)` so the existing `role="alert"` paragraph shows it and the row stays as it was (contracts/ui.md, research.md decision 9).
+-- [X] T009 [US1] In frontend/src/App.jsx render the buttons "Increase quantity" and "Decrease quantity" inside each item's `<li>` in the "To buy" list, only when `item.author_id === user.id`, wired to `changeQuantity(item, 1)` and `changeQuantity(item, -1)`; the button text is the exact accessible name (contracts/ui.md, FR-007). Keep the existing `itemLabel` rendering (`Milk` / `Milk (2)`), author name and note as in US-02.
+-- [X] T010 [US1] Rebuild and verify: run `npm run build` in frontend/ (Vite exits 0, refreshes frontend/dist/; package.json, package-lock.json and vite.config.js untouched), then run `python -m pytest tests/test_us03_api.py tests/test_us03_ui.py -q` — all US-03 tests green (quickstart A1–A4, A8-PATCH, U1, U2).
+-
+-**Checkpoint**: At this point, User Story 1 should be fully functional and testable independently
+-
+----
+-
+-## Phase 4: User Story 2 - Author removes their own item (Priority: P2)
+-
+-**Goal**: The author deletes their own item: `DELETE /api/items/{id}` returns `204`, the item is gone from the list and stays gone after a reload; the "Delete" button on their own "To buy" row removes the row.
+-
+-**Independent Test**: Via TestClient: the author `DELETE /api/items/{id}` → `204` with an empty body; the item no longer appears in `GET /api/lists/{list_id}/items`; a repeat `DELETE` for the same id → `404`. Via UI: clicking "Delete" removes the row from "To buy" and it is still gone after a page reload — independent of the update story.
+-
+-### Tests for User Story 2
+-
+-> **NOTE: Write these tests FIRST, ensure they FAIL before implementation.**
+-
+-- [X] T011 [P] [US2] Add DELETE tests to tests/test_us03_api.py: quickstart A7 (author `DELETE /api/items/{id}` → `204` with empty body; the item is gone from `GET /api/lists/{list_id}/items`; a repeat `DELETE` → `404`) and the A8 DELETE variant (missing or bogus token → `401`). Covers US-03.2, FR-004.
+-- [X] T012 [P] [US2] Add a UI test to tests/test_us03_ui.py: quickstart U4 (the author clicks "Delete" on one of their items → the row disappears from "To buy" without a full reload; it is still gone after `page.reload()`). Covers US-03.6, FR-009.
+-
+-### Implementation for User Story 2
+-
+-- [X] T013 [US2] Implement route `delete_item` for `DELETE /items/{item_id}` in app/routes.py with `status_code=204`: path parameter `item_id: str`; check order `401` via `Depends(get_current_user)` → `404` (no row for the id → `404`, which also subsumes a repeat delete) → `403` (known user who is not the author, the shopper included) → `DELETE FROM items WHERE id = ?`, `conn.commit()`, no return value / empty body (contracts/api.md, research.md decision 7). Same `get_db()` `try`/`finally` pattern as the other routes.
+-- [X] T014 [P] [US2] Add handler `deleteItem(item)` to frontend/src/App.jsx: call the existing `api()` helper with `DELETE /api/items/${item.id}`; on success remove the row with that `item.id` from the keyed `itemsState` (no full page reload); on error call `setError(err.message)` (existing `role="alert"`); no confirmation dialog (contracts/ui.md, spec Assumptions).
+-- [X] T015 [US2] In frontend/src/App.jsx render the button "Delete" inside each own item's `<li>` (only when `item.author_id === user.id`), after the "Decrease quantity" button (button order per contracts/ui.md), wired to `deleteItem(item)`; the button text is the exact accessible name (FR-007).
+-- [X] T016 [US2] Rebuild and verify: run `npm run build` in frontend/, then `python -m pytest tests/test_us03_api.py tests/test_us03_ui.py -q` — all US-03 tests green, including quickstart A7 and U4.
+-
+-**Checkpoint**: At this point, User Stories 1 AND 2 should both work independently
+-
+----
+-
+-## Phase 5: User Story 3 - Items are protected from other people (Priority: P3)
+-
+-**Goal**: The shopper or any other member cannot change or delete an item authored by someone else (`403`, item stays exactly as it was); unknown item ids give `404` on both endpoints; in the UI other people's items show none of the three buttons, and "Decrease quantity" is disabled on the user's own items when the quantity is 1.
+-
+-**Independent Test**: Via TestClient: a second user (including the shopper) attempts `PATCH` and `DELETE` on a first user's item → `403` each and the item is unchanged; any authenticated user sends `PATCH`/`DELETE` for unknown ids (`999999` and `abc`) → `404`. Via UI: a member viewing items added by other people sees no "Increase quantity", "Decrease quantity" or "Delete" buttons on those rows, and their own row with quantity 1 shows a disabled "Decrease quantity".
+-
+-### Tests for User Story 3
+-
+-> **NOTE: Write these tests FIRST.** The `403`/`404` API behavior is part of the endpoint contract implemented in US1/US2 (contracts/api.md check order); these tests lock it in (SC-002) — they should pass against a correct implementation and fail against a missing ownership check. The disabled-at-1 UI test must fail until T019.
+-
+-- [X] T017 [P] [US3] Add protection tests to tests/test_us03_api.py: quickstart A5 (the shopper and a second member each `PATCH` and `DELETE` the author's item → `403` each; the item is unchanged in `GET /api/lists/{list_id}/items`) and A6 (any authenticated user `PATCH`es/`DELETE`s unknown ids `999999` and `abc` → `404` on both endpoints); plus the edge case "editing an item that another user deleted in the meantime" → `404` (data-model.md state transitions). Covers US-03.3, US-03.4, FR-005, FR-006, SC-002.
+-- [X] T018 [P] [US3] Add UI tests to tests/test_us03_ui.py: quickstart U3 (the author's own item with quantity 1 → its "Decrease quantity" button is disabled), U5 (a member views items added by other people → those rows show no "Increase quantity", "Decrease quantity" or "Delete" buttons) and U6 (editing controls appear on exactly the signed-in user's items and on no others). Covers US-03.5, US-03.7, FR-007, FR-008, SC-005.
+-
+-### Implementation for User Story 3
+-
+-- [X] T019 [P] [US3] In frontend/src/App.jsx add the HTML `disabled` attribute to the "Decrease quantity" button when `item.quantity <= 1` (contracts/ui.md, FR-007), and verify that all three buttons ("Increase quantity", "Decrease quantity", "Delete") are rendered only inside the `item.author_id === user.id` condition, so items of other people render none of them (FR-008); failed actions surface through the existing `role="alert"` paragraph and the row stays as it was.
+-
+-- [X] T020 [US3] Rebuild and verify: run `npm run build` in frontend/, then `python -m pytest tests/test_us03_api.py tests/test_us03_ui.py -q` — all US-03 tests green, including quickstart A5, A6, U3, U5, U6.
+-
+-**Checkpoint**: All user stories should now be independently functional
+-
+----
+-
+-## Phase 6: Polish & Cross-Cutting Concerns
+-
+-**Purpose**: Confirm the change stays inside the constitution and the whole suite is green.
+-
+-- [X] T021 [P] Review the working-tree diff against the constitution: changes are confined to app/routes.py (two new routes + the `ItemPatch` model), frontend/src/App.jsx (three buttons, handlers, disabled state; frontend/src/style.css only if the button layout needed a minimal adjustment), the new tests/test_us03_api.py and tests/test_us03_ui.py, and specs/001-us-03/ documents; no new modules, components, tables, services or config changes; US-01/US-02 behavior and files untouched (constitution III/IV/V, plan Constraints). Revert anything outside this footprint.
+-- [X] T022 Run the full validation from specs/001-us-03/quickstart.md: `npm run build` in frontend/ exits 0; `python -m pytest tests/ -q` is green — the new US-03 tests (quickstart A1–A8 via TestClient, U1–U6 via pytest-playwright) plus all existing US-01/US-02 regression tests, per quickstart "Done when". Never start a server in the foreground (constitution).
+-
+----
+-
+-## Dependencies & Execution Order
+-
+-### Phase Dependencies
+-
+-- **Setup (Phase 1)**: No dependencies - can start immediately
+-- **Foundational (Phase 2)**: Depends on Setup completion - blocks all user stories (the `items` table must already hold `author_id`)
+-- **User Stories (Phases 3–5)**: All depend on Foundational completion; execute in priority order P1 → P2 → P3
+-- **Polish (Phase 6)**: Depends on all user stories being complete
+-
+-### User Story Dependencies
+-
+-- **User Story 1 (P1)**: Can start after Foundational (Phase 2) — no dependencies on other stories
+-- **User Story 2 (P2)**: Can start after Foundational (Phase 2) — independently testable; its DELETE route and "Delete" button are additive to the US-01 code, but they live in the same files (`app/routes.py`, `frontend/src/App.jsx`), so run it after US-1 to avoid same-file conflicts
+-- **User Story 3 (P3)**: Can start after Foundational (Phase 2) — the API protection tests verify the `403`/`404` contract already built into the US-1/US-2 endpoints; the UI task (T019) extends the buttons created in US-1/US-2, so run it after US-1 and US-2
+-
+-### Within Each User Story
+-
+-- Tests MUST be written and FAIL before implementation
+-- Backend: model → route → verification; frontend: handler → rendering → build + UI verification
+-- UI tests need `frontend/dist/` to be current (the `server` fixture in tests/conftest.py serves the built app), which is why every story phase ends with `npm run build` before running tests
+-- Story complete before moving to the next priority
+-
+-### Parallel Opportunities
+-
+-- T001 ∥ T002 (Setup): different concerns, no shared files
+-- Within US-1: T004 ∥ T005 (different test files); once the tests are written and failing, the backend lane T006 → T007 (`app/routes.py`) and the frontend lane T008 → T009 (`frontend/src/App.jsx`) run in parallel (different files)
+-- Within US-2: T011 ∥ T012 (different test files); T014 (handler, `frontend/src/App.jsx`) parallel with T013 (`app/routes.py`); T013 depends on T011, T015 on T014
+-- Within US-3: T017 ∥ T018 (different test files); T019 (frontend) parallel with both
+-- Across stories: avoid parallel edits to `app/routes.py` or `frontend/src/App.jsx` — US-1/US-2/US-3 all touch them, so stories run sequentially in priority order
+-
+----
+-
+-## Parallel Example: User Story 1
+-
+-```bash
+-# Step 1 — launch the two test files together (they must fail):
+-Task: "Create tests/test_us03_api.py with PATCH tests (quickstart A1–A4, A8)"
+-Task: "Create tests/test_us03_ui.py with playwright tests (quickstart U1, U2)"
+-
+-# Step 2 — after the tests are in place, run the two lanes in parallel:
+-Task: "Add ItemPatch model in app/routes.py"  →  Task: "Implement PATCH /items/{item_id} in app/routes.py"
+-Task: "Add changeQuantity handler in frontend/src/App.jsx"  →  Task: "Render Increase/Decrease buttons in frontend/src/App.jsx"
+-
+-# Step 3 — verify (single task, after both lanes finish):
+-Task: "npm run build in frontend/ && python -m pytest tests/test_us03_api.py tests/test_us03_ui.py -q"
+-```
+-
+-## Parallel Example: User Story 2
+-
+-```bash
+-# Step 1 — launch the two test additions together (they must fail):
+-Task: "Add DELETE API tests to tests/test_us03_api.py (quickstart A7, A8)"
+-Task: "Add UI test to tests/test_us03_ui.py (quickstart U4)"
+-
+-# Step 2 — run the lanes in parallel:
+-Task: "Implement DELETE /items/{item_id} in app/routes.py"      (after the API tests)
+-Task: "Add deleteItem handler in frontend/src/App.jsx"
+-
+-# Step 3 — verify:
+-Task: "npm run build && pytest tests/test_us03_api.py tests/test_us03_ui.py -q"
+-```
+-
+-## Parallel Example: User Story 3
+-
+-```bash
+-# Launch the two test additions together:
+-Task: "Add protection API tests to tests/test_us03_api.py (quickstart A5, A6)"
+-Task: "Add protection UI tests to tests/test_us03_ui.py (quickstart U3, U5, U6)"
+-
+-# The frontend change can run in parallel with the tests (different file):
+-Task: "Add disabled state + author-only rendering in frontend/src/App.jsx"
+-
+-# Then verify:
+-Task: "npm run build && pytest tests/test_us03_api.py tests/test_us03_ui.py -q"
+-```
+-
+----
+-
+-## Implementation Strategy
+-
+-### MVP First (User Story 1 Only)
+-
+-1. Complete Phase 1: Setup (environment checks only)
+-2. Complete Phase 2: Foundational (verify the `items` table — CRITICAL, blocks all stories)
+-3. Complete Phase 3: User Story 1 (PATCH endpoint + Increase/Decrease buttons)
+-4. **STOP and VALIDATE**: test User Story 1 independently (quickstart A1–A4, A8, U1, U2)
+-5. Deploy/demo if ready
+-
+-### Incremental Delivery
+-
+-1. Complete Setup + Foundational → foundation ready
+-2. Add User Story 1 (author updates own item) → test independently → deploy/demo (MVP!)
+-3. Add User Story 2 (author deletes own item) → test independently → deploy/demo
+-4. Add User Story 3 (ownership protection hardening + UI restrictions) → test independently → deploy/demo
+-5. Each story adds value without breaking previous stories — the full US-01/US-02 suite stays green at every checkpoint (constitution III)
+-
+-### Parallel Team Strategy
+-
+-With multiple developers:
+-
+-1. Team completes Setup + Foundational together
+-2. Because US-1/US-2/US-3 all modify `app/routes.py` and `frontend/src/App.jsx`, work the stories sequentially in priority order; parallelize only within a story (test files vs. implementation, backend lane vs. frontend lane) as shown in the parallel examples
+-3. Each story completes and validates independently before the next starts
+-
+----
+-
+-## Notes
+-
+-- [P] tasks = different files, no dependencies on incomplete tasks
+-- [Story] labels map tasks to user stories for traceability: US1 = "Author updates their own item", US2 = "Author removes their own item", US3 = "Items are protected from other people"
+-- Exact API paths, status codes, JSON field names and UI labels come from `stories/US-03.md` and `stories/CONTRACT.md` (constitution I) — never paraphrase them
+-- `stories/` is read-only; do not modify existing US-01/US-02 code, tests or frontend behavior (constitution III)
+-- Run Python as `python`; never start a server in the foreground (constitution) — API checks use `fastapi.testclient.TestClient`, UI checks use the pytest-playwright tests, which manage their own server subprocess (`tests/conftest.py`)
+-- Do not install packages or touch `package.json`, `package-lock.json`, `vite.config.js` (constitution II)
+-- Commit after each task or logical group; stop at any checkpoint to validate the story independently
+-- Avoid: vague tasks, same-file conflicts, cross-story dependencies that break independence
+\ No newline at end of file
+diff --git a/specs/001-us-04/checklists/requirements.md b/specs/001-us-04/checklists/requirements.md
+new file mode 100644
+index 0000000..b91f5ff
+--- /dev/null
++++ b/specs/001-us-04/checklists/requirements.md
+@@ -0,0 +1,35 @@
++# Specification Quality Checklist: The Shopper Marks Items as Bought
++
++**Purpose**: Validate specification completeness and quality before proceeding to planning
++**Created**: 2026-12-15
++**Feature**: [spec.md](../spec.md)
++
++## Content Quality
++
++- [x] No implementation details (languages, frameworks, APIs) — per constitution Principle I, the exact API paths, HTTP status codes, JSON field names and UI labels from `stories/US-04.md` and `stories/CONTRACT.md` are deliberately included, because the stories are the source of truth; no stack choices (frameworks, libraries, schema) leak in.
++- [x] Focused on user value and business needs — stories open with the shopper's and the family's value ("sees what is already bought").
++- [x] Written for non-technical stakeholders — scenarios and requirements are in plain language; the contract-mandated API details are quoted verbatim from the stories.
++- [x] All mandatory sections completed — User Scenarios & Testing, Requirements, Success Criteria, Assumptions all filled; Key Entities included (feature involves data).
++
++## Requirement Completeness
++
++- [x] No [NEEDS CLARIFICATION] markers remain — none present; the run is non-interactive per the constitution, and all gaps were resolved with informed guesses recorded under Assumptions.
++- [x] Requirements are testable and unambiguous — each FR maps to a story criterion (US-04.1–US-04.6) or the contract, with exact endpoints, payloads and status codes.
++- [x] Success criteria are measurable — SC-001..SC-006 use percentages and pass counts over defined behaviors.
++- [x] Success criteria are technology-agnostic — outcomes are phrased as user-visible behavior (items visible under "Bought", states restored); the quoted status codes are story-mandated acceptance targets, not design choices.
++- [x] All acceptance scenarios are defined — every acceptance criterion US-04.1–US-04.6 appears in at least one Given/When/Then scenario across Stories 1–3.
++- [x] Edge cases are identified — unknown id (404), member attempt (403), non-boolean value (422), missing token (401), idempotent re-marking, foreign-list shopper, item in exactly one list, reload persistence.
++- [x] Scope is clearly bounded — only the `bought` flag, the marking endpoint and the two-list display are in scope; item editing/deletion rules and list management stay in US-03.
++- [x] Dependencies and assumptions identified — dependency on US-03 stated; assumptions section documents shopper semantics, idempotency, display-only "Bought" grouping, and non-interactive clarification policy.
++
++## Feature Readiness
++
++- [x] All functional requirements have clear acceptance criteria — FR-001..FR-008 each cite the US-04.x criterion or contract clause they implement.
++- [x] User scenarios cover primary flows — shopper ticks/unticks (P1), member visibility (P2), refusal paths (P3).
++- [x] Feature meets measurable outcomes defined in Success Criteria — SC-006 explicitly requires all six acceptance criteria to pass.
++- [x] No implementation details leak into specification — no framework, library, table or component choices are prescribed; story-quoted API/label details are intentional per the constitution.
++
++## Notes
++
++- Items marked incomplete require spec updates before `/speckit.clarify` or `/speckit.plan`
++- All items pass; no unresolved questions remain. Ready for `/speckit.plan`.
+\ No newline at end of file
+diff --git a/specs/001-us-04/contracts/api.md b/specs/001-us-04/contracts/api.md
+new file mode 100644
+index 0000000..890d217
+--- /dev/null
++++ b/specs/001-us-04/contracts/api.md
+@@ -0,0 +1,67 @@
++# API Contract: US-04 The Shopper Marks Items as Bought
++
++Copied verbatim from `stories/US-04.md` and `stories/CONTRACT.md` (Constitution I); details from [research.md](../research.md) R1–R5 and [data-model.md](../data-model.md). All endpoints are under `/api`, exchange JSON, and require `Authorization: Bearer <token>` except `POST /api/users`.
++
++## New endpoint
++
++### `PUT /api/items/{id}/bought`
++
++Sets an item's `bought` flag. Only the shopper of the item's list may mark any item in it.
++
++**Request**
++
++- Header: `Authorization: Bearer <token>` (required — missing/unknown token → `401`).
++- Path: `{id}` — the item's id.
++- Body: `{"bought": bool}` — a JSON boolean, required. Validated strictly (`StrictBool`): `"true"`, `1`, `"maybe"` and anything non-boolean → `422`. Unknown extra fields are ignored (contract).
++
++**Success**
++
++- `200` with the item object (shape below) reflecting the new flag. Idempotent: re-sending the current value still returns `200` and the item.
++
++```json
++{
++  "id": 12,
++  "name": "Milk",
++  "quantity": 2,
++  "note": null,
++  "author_id": 3,
++  "author_name": "Ben",
++  "created_at": "2026-12-15T10:00:00+00:00",
++  "bought": true
++}
++```
++
++**Errors** (check order: `401` → `422` → `404` → `403`, per research R2)
++
++| Status | When | Effect |
++|--------|------|--------|
++| `401` | No `Authorization` header, not a `Bearer` header, or unknown token | None |
++| `422` | Body missing, not JSON, `bought` key missing, or `bought` is not a JSON boolean (e.g. `{"bought": "maybe"}`) | Item unchanged |
++| `404` | No item exists for `{id}` | None |
++| `403` | The requester is not the shopper (`lists.owner_id`) of the item's list — this includes members, even of an item they added themselves, and shoppers of other lists | Item unchanged |
++
++Error bodies follow the app's existing `HTTPException`/FastAPI validation format; the story only fixes the status codes.
++
++## Changed responses — `bought` added to every item object
++
++All endpoints that return an item now include `"bought"` (boolean); no existing field changes, no new endpoints besides the above:
++
++| Endpoint | Change |
++|----------|--------|
++| `POST /api/lists/{list_id}/items` | `201` item response gains `"bought": false` — new items are never bought (US-04.1, FR-001) |
++| `GET /api/lists/{list_id}/items` | Every element of the returned array gains `"bought"` (current stored value) — the UI uses this to split "To buy"/"Bought" for shopper and members alike (US-04.6) |
++| `PATCH /api/items/{item_id}` | `200` item response gains `"bought"` (unchanged value — PATCH never modifies the flag) |
++| `PUT /api/items/{id}/bought` | New; returns the item after the update |
++
++Authorization/access rules of the existing endpoints are unchanged (US-01–US-03 behavior is preserved; Constitution III).
++
++## Acceptance mapping
++
++| Criterion | Contract guarantee |
++|-----------|--------------------|
++| US-04.1 | `POST /api/lists/{list_id}/items` returns `"bought": false`; stored default is `0` |
++| US-04.2 | `PUT ... {"bought": true}` → `200` + `"bought": true`; `{"bought": false}` → `200` + `"bought": false` |
++| US-04.3 | Member → `403` (unchanged); `{"bought": "maybe"}` → `422` (unchanged); unknown id → `404` |
++| US-04.4 | Flag persisted in SQLite; `GET /api/lists/{list_id}/items` returns it after reload |
++| US-04.5 | `{"bought": false}` reverts the flag to `false` |
++| US-04.6 | `GET /api/lists/{list_id}/items` (member authorized) includes bought items; UI renders them (see [ui.md](ui.md)) |
+diff --git a/specs/001-us-04/contracts/ui.md b/specs/001-us-04/contracts/ui.md
+new file mode 100644
+index 0000000..3ace786
+--- /dev/null
++++ b/specs/001-us-04/contracts/ui.md
+@@ -0,0 +1,32 @@
++# UI Contract: US-04 The Shopper Marks Items as Bought
++
++Copied verbatim from `stories/US-04.md` and `stories/CONTRACT.md` (Constitution I); approach from [research.md](../research.md) R6, applied to the opened-list view in `frontend/src/App.jsx`. The UI is served at `GET /` (the React build in `frontend/dist/`); the token stays in `localStorage` under `shopping_token`.
++
++## Labels and accessible names (exact, per contract)
++
++- List names/headings: **"To buy"** and **"Bought"** — exactly as written in the story.
++- Every named list is a `<ul>` with an `aria-label`: `aria-label="To buy"` (existing, unchanged) and `aria-label="Bought"` (new). The existing heading `<h3>To buy</h3>` stays; a matching `<h3>Bought</h3>` is added.
++- Each shopper checkbox is an `<input type="checkbox">` wrapped in a `<label>` together with the item's display text, so the checkbox's accessible name is the item name (contract: tests find elements by accessible name and role; every field has a label). Existing fields/labels ("Item name", "Quantity", "Note", "List title", "List ID", "Your name") and buttons ("Add", "Open", "Increase quantity", "Decrease quantity", "Delete", "Create list", "Join list", "Start", "Back to My lists") are unchanged.
++
++## Shopper view (the list's owner, `opened.owner_id === user.id`)
++
++1. The opened-list view renders the list's items in **two lists**:
++   - `<ul aria-label="To buy">` — items with `bought: false`, under the heading "To buy";
++   - `<ul aria-label="Bought">` — items with `bought: true`, under the heading "Bought".
++2. **Every item row in both lists has a checkbox** (the shopper ticks items off, including member-added ones). Checking a checkbox calls `PUT /api/items/{id}/bought` with `{"bought": true}`; unchecking calls it with `{"bought": false}` ([api.md](api.md)).
++3. On success, the row is replaced in state from the server response and re-renders in the other list — **without a full page reload** (contract). The page updates in place; the item's identity and text do not change when it moves (US-04.4, US-04.5).
++4. The state is stored server-side, so a **page reload shows the same lists** as before (US-04.4, FR-006): the re-fetched items carry the same `bought` flags.
++5. Existing author controls (quantity buttons, Delete) on the shopper's own rows are kept as they are (Constitution III).
++6. On API failure the existing `role="alert"` error area is used; the checkbox state must not move the item (the row only changes from the server response).
++
++## Member view (joined but not the shopper)
++
++1. The member sees **both lists** — "To buy" and "Bought" — with the bought items under "Bought" (US-04.6, FR-007).
++2. **No checkboxes are rendered anywhere** for a member (US-04.6): no checkbox, no disabled checkbox, no label-only surrogate.
++3. The member's author controls on their own rows (quantity, Delete) behave exactly as in US-02/US-03.
++
++## Invariants
++
++- An item appears in exactly one of the two lists at any time — grouping is derived from the `bought` flag alone; no copying or duplication (spec Assumptions).
++- Only the shopper's UI can trigger the marking endpoint; members have no path to it.
++- Any action updates the page without a full reload (contract); reload persistence comes from the stored flag, not from client-side state.
+diff --git a/specs/001-us-04/data-model.md b/specs/001-us-04/data-model.md
+new file mode 100644
+index 0000000..602c183
+--- /dev/null
++++ b/specs/001-us-04/data-model.md
+@@ -0,0 +1,67 @@
++# Phase 1 Data Model: The Shopper Marks Items as Bought (US-04)
++
++Source: [spec.md](spec.md) Key Entities, [research.md](research.md) R4–R5, existing schema in `app/db.py`.
++
++## Entities
++
++### Item (extended — the only change)
++
++An entry on a shopping list, unchanged from US-02/US-03 except for the new `bought` flag.
++
++| Field | SQLite column | Type | Rules |
++|-------|---------------|------|-------|
++| `id` | `id INTEGER PRIMARY KEY AUTOINCREMENT` | int | Server-assigned; unknown id → `404` |
++| `list_id` | `list_id TEXT NOT NULL REFERENCES lists(id)` | str | List the item belongs to; a shopper check goes through it |
++| `author_id` | `author_id INTEGER NOT NULL REFERENCES users(id)` | int | User who added the item (from US-03); irrelevant to marking rights |
++| `name` | `name TEXT NOT NULL` | str | Unchanged (US-02) |
++| `quantity` | `quantity INTEGER NOT NULL DEFAULT 1` | int | Unchanged (US-02) |
++| `note` | `note TEXT` | str/null | Unchanged (US-02) |
++| `created_at` | `created_at TEXT NOT NULL` | str | ISO 8601 UTC (contract); unchanged |
++| **`bought`** | **`bought INTEGER NOT NULL DEFAULT 0`** | bool (0/1) | **New (US-04).** `false`/0 for every new item (FR-001, US-04.1); set to the request value only via `PUT /api/items/{id}/bought` and only by the shopper of the item's list (FR-002, FR-003). SQLite stores 0/1; the API exposes and accepts JSON booleans only (a non-boolean value → `422`). |
++
++Derived fields in API responses (not stored): `author_name` (join to `users`), and from here on `bought` as a JSON boolean (`bool(row["bought"])`).
++
++**State transitions** — exactly two, both driven by the shopper via `PUT /api/items/{id}/bought`:
++
++```text
++        bought = true (shopper)              bought = false (shopper)
++ not bought  ───────────────────────►  bought  ───────────────────────►  not bought
++ ("To buy" list)                     ("Bought" list)                  ("To buy" list)
++```
++
++- Only the shopper of the item's list may trigger either transition; anyone else → `403`, no state change (US-04.3).
++- Both transitions are idempotent: re-setting the current value returns `200` with the item (spec edge case, research R7).
++- An item is always in exactly one of the two displayed lists — the flag makes that structurally true (spec edge case).
++
++### List (unchanged, referenced)
++
++Shopping list from US-03. `lists.owner_id` identifies the **shopper**; `memberships` identifies members. The shopper check for marking is `items.list_id` → `lists.owner_id == user.id` (research R3). No schema change.
++
++### Bought list (not an entity)
++
++Not stored, not copied. It is the render-time grouping of one list's items with `bought = true`, displayed under the label "Bought" (spec Key Entities, research R6).
++
++## Schema change and migration
++
++`app/db.py` `init_db()`:
++
++1. The `CREATE TABLE IF NOT EXISTS items` statement gains `bought INTEGER NOT NULL DEFAULT 0` — fresh databases (all tests, `tests/conftest.py` uses a temp DB) get the column immediately.
++2. Startup guard for pre-existing databases (the project-root `shopping.db` predates this feature): if `PRAGMA table_info(items)` contains no `bought` column, execute `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0`. Existing rows become `0` (`false`) — matching "false for new items" semantics and US-04.1's baseline (research R4).
++
++No other table, index or constraint changes.
++
++## Validation rules (from requirements)
++
++| Rule | Behavior on violation |
++|------|----------------------|
++| Body must be JSON with exactly a boolean `bought` key (pydantic `StrictBool`) | `422` (FR-004, US-04.3); item unchanged |
++| Item id must exist | `404` (FR-004, US-04.3); nothing changed |
++| Requester must be the shopper (`lists.owner_id`) of the item's list | `403` (FR-003, US-04.3); item unchanged — members get `403` even for items they added themselves |
++| Request must carry a valid `Authorization: Bearer <token>` | `401` (FR-008, contract) — missing or unknown token |
++| New items are created with `bought` `false` | Set by the column default and the explicit `INSERT` (FR-001, US-04.1) |
++
++## Consistency invariants
++
++- Every item object returned by any endpoint contains `bought` (research R5).
++- `bought` never changes except through the shopper-only endpoint (US-02's `PATCH /items/{id}` does not touch it; unknown extra fields in a PATCH body remain ignored).
++- UI grouping is derived from `bought` alone, so an item appears in "To buy" or "Bought" but never both (FR-005, US-04.4/US-04.5).
+diff --git a/specs/001-us-04/plan.md b/specs/001-us-04/plan.md
+new file mode 100644
+index 0000000..b6ca4cd
+--- /dev/null
++++ b/specs/001-us-04/plan.md
+@@ -0,0 +1,98 @@
++# Implementation Plan: The Shopper Marks Items as Bought (US-04)
++
++**Branch**: `001-us-04` | **Date**: 2026-12-15 | **Spec**: [spec.md](spec.md)
++
++**Input**: Feature specification from `specs/001-us-04/spec.md`
++
++## Summary
++
++Add a `bought` flag to items so the shopper can tick items off in the shop and the whole family sees what is already bought. Backend: one new `bought` column on the existing `items` table (`false`/0 for new items), one new endpoint `PUT /api/items/{id}/bought` with body `{"bought": bool}` returning `200` and the item (only the shopper — the list's owner — may mark, for any item in the list; `403` for everyone else, `422` for a non-boolean value, `404` for an unknown id, `401` without a valid token), and `bought` included in every item object the API already returns. Frontend: the opened-list view splits items into two rendered lists, "To buy" (`bought: false`) and "Bought" (`bought: true`); the shopper sees a checkbox per item that calls the new endpoint and moves the item between the lists without a full page reload, members see both lists but no checkboxes. The flag is stored in SQLite, so the state survives a page reload. Approach validated by reading the existing implementation (`app/routes.py`, `app/db.py`, `frontend/src/App.jsx`): this is a minimal extension of US-02/US-03 code, no new layers, no new packages.
++
++## Technical Context
++
++**Language/Version**: Python 3.13 (backend, run as `python`), JavaScript JSX (frontend, no TypeScript)
++
++**Primary Dependencies**: FastAPI 0.136.3, pydantic 2.13.4 (`StrictBool` for the `bought` body field), standard-library `sqlite3`; React 19.3.1 + Vite 8.4.2 — all already in `requirements.txt` / `frontend/package.json`; no new packages (Constitution II)
++
++**Storage**: SQLite file at `SHOPPING_DB` (default `shopping.db`); one new column on the existing `items` table, created at startup by `init_db()` in `app/db.py`
++
++**Testing**: pytest with `fastapi.testclient.TestClient` for API tests and pytest-playwright for UI acceptance tests (existing `tests/conftest.py` fixtures `client` and `server`); frontend build check via `npm run build` in `frontend/`
++
++**Target Platform**: Linux server; app started as `uvicorn app.main:app` from the project root; FastAPI serves the React build from `frontend/dist/` at `GET /`
++
++**Project Type**: Web service (FastAPI JSON API under `/api`) + single-page React frontend
++
++**Performance Goals**: None stated in the spec; a family-sized app — keep responses simple and fast by doing the update in a single `UPDATE` statement
++
++**Constraints**: Fixed stack and structure (Constitution II/V); only packages already listed; no ORM/SQLAlchemy, no router/state library/CSS framework in the frontend; API paths, status codes, JSON field names and UI labels copied exactly from `stories/US-04.md` and `stories/CONTRACT.md` (Constitution I); extend the existing code, never rewrite (Constitution III)
++
++**Scale/Scope**: One column, one endpoint, one response-field addition across existing endpoints, one view reworked in `App.jsx`; six acceptance criteria US-04.1–US-04.6
++
++## Constitution Check
++
++*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
++
++| Principle | Check | Verdict |
++|-----------|-------|---------|
++| I. The stories are the source of truth | API path `PUT /api/items/{id}/bought`, body `{"bought": bool}`, status codes `200`/`401`/`403`/`404`/`422`, JSON field `bought`, and UI labels "To buy"/"Bought" are copied verbatim from `stories/US-04.md` and `stories/CONTRACT.md` into the spec, this plan and `contracts/`. | PASS |
++| II. Fixed stack | FastAPI + pydantic 2 (`StrictBool` is a pydantic 2 API) + stdlib `sqlite3`; React 19/Vite already present; no packages added or changed; no `package.json`/`package-lock.json`/`vite.config.js` edits. | PASS |
++| III. Keep what works | US-01–US-03 code is extended, not rewritten: `items` table gains one column, `routes.py` gains one handler and a field in existing responses, `App.jsx` gains grouping/checkboxes while existing add/quantity/delete behavior stays. | PASS |
++| IV. Simplicity | Smallest change that satisfies the story: one column, one endpoint, no new tables, no event history, no new services or abstractions; "Bought" is a render-time grouping, not stored data. | PASS |
++| V. Project structure | Changes stay in `app/db.py`, `app/routes.py`, `frontend/src/App.jsx` (+ `style.css` if needed) and `tests/`; the Project Structure section below uses the constitution tree. | PASS |
++
++No violations — the Complexity Tracking section stays empty.
++
++**Post-design re-check (after Phase 1)**: PASS — `data-model.md` keeps the change to one column and one endpoint with story-exact names; `contracts/api.md` copies the path `PUT /api/items/{id}/bought`, the body `{"bought": bool}` and the status codes `200`/`401`/`403`/`404`/`422` verbatim from the stories; `contracts/ui.md` uses the exact labels "To buy"/"Bought" and keeps every existing label and behavior intact; no new packages, tables, layers or files outside the constitution tree appear in any artifact.
++
++## Project Structure
++
++### Documentation (this feature)
++
++```text
++specs/001-us-04/
++├── plan.md              # This file (/speckit.plan command output)
++├── research.md          # Phase 0 output (/speckit.plan command)
++├── data-model.md        # Phase 1 output (/speckit.plan command)
++├── quickstart.md        # Phase 1 output (/speckit.plan command)
++├── contracts/           # Phase 1 output (/speckit.plan command)
++│   ├── api.md           # REST contract: PUT /api/items/{id}/bought + item object
++│   └── ui.md            # UI contract: shopper checkbox flow, member view, labels
++└── tasks.md             # Phase 2 output (/speckit.tasks command - NOT created by /speckit.plan)
++```
++
++### Source Code (repository root)
++
++```text
++app/
++  main.py      # unchanged: FastAPI instance `app`, router include, dist serving
++  db.py        # MODIFIED: items table gains `bought INTEGER NOT NULL DEFAULT 0`;
++               #   startup guard adds the column to pre-existing databases
++  routes.py    # MODIFIED: new handler PUT /items/{id}/bought with a strict-bool
++               #   body model; `bought` added to the item object returned by
++               #   POST /lists/{list_id}/items, GET /lists/{list_id}/items,
++               #   PATCH /items/{item_id} and the new endpoint
++
++frontend/
++  src/
++    App.jsx    # MODIFIED: opened-list view renders two lists —
++               #   <ul aria-label="To buy"> (bought false) and
++               #   <ul aria-label="Bought"> (bought true); shopper (list owner)
++               #   gets a labeled checkbox per item calling PUT /items/{id}/bought;
++               #   members see both lists, no checkboxes
++    style.css  # only if the checkbox layout needs minor styling
++  dist/        # rebuilt with `npm run build` (build output, not hand-edited)
++
++tests/
++  test_us04_api.py  # to be written in the implement stage (API acceptance)
++  test_us04_ui.py   # to be written in the implement stage (UI acceptance)
++```
++
++**Structure Decision**: Constitution V applies — single project with `app/` (backend) and `frontend/` (React SPA), no `src/` or `backend/` folder, no new modules. The feature touches three existing files (`app/db.py`, `app/routes.py`, `frontend/src/App.jsx`); the template's multi-project options do not apply and are removed.
++
++## Complexity Tracking
++
++> No Constitution Check violations — this section is intentionally empty.
++
++| Violation | Why Needed | Simpler Alternative Rejected Because |
++|-----------|------------|-------------------------------------|
++| —         | —          | —                                   |
+diff --git a/specs/001-us-04/quickstart.md b/specs/001-us-04/quickstart.md
+new file mode 100644
+index 0000000..650b8f3
+--- /dev/null
++++ b/specs/001-us-04/quickstart.md
+@@ -0,0 +1,52 @@
++# Quickstart: Validating US-04 The Shopper Marks Items as Bought
++
++A validation/run guide for the implement stage — it describes the scenarios that prove the feature works end-to-end; implementation details belong in `tasks.md` and the code. References: [contracts/api.md](contracts/api.md), [contracts/ui.md](contracts/ui.md), [data-model.md](data-model.md), spec acceptance criteria US-04.1–US-04.6.
++
++## Prerequisites
++
++- Python packages from `requirements.txt` installed (run Python as `python`).
++- Node/npm available for the frontend build; `frontend/package.json` unchanged.
++- A built frontend: run `npm run build` in `frontend/` (the UI tests and `GET /` need `frontend/dist/`).
++- All commands run from the project root. Never start a server in the foreground — API checks use `fastapi.testclient.TestClient` (the existing `client` fixture in `tests/conftest.py`), UI checks use the existing `server` fixture (a short-lived uvicorn subprocess managed by pytest).
++
++## Run the tests
++
++```bash
++npm run build                      # in frontend/, once before UI validation
++python -m pytest tests/test_us04_api.py -v    # API scenarios A1–A5
++python -m pytest tests/test_us04_ui.py -v     # UI scenarios U1–U3 (needs the build)
++python -m pytest tests/ -v                    # regression: US-01–US-03 still pass
++```
++
++The implement stage writes `tests/test_us04_api.py` and `tests/test_us04_ui.py`; they use the `client` fixture (fresh temp DB per API test) and the `server` + playwright `page` fixtures.
++
++## API scenarios (contracts/api.md)
++
++Setup for each scenario (via the `client` fixture): register shopper **Anna** and member **Ben** (`POST /api/users`), Anna creates a list `POST /api/lists` `{"title": "Groceries"}`, Ben joins it with the returned id (`POST /api/lists/{id}/join`), an item is added (`POST /api/lists/{id}/items` `{"name": "Milk"}`) with Anna's token.
++
++| # | Scenario | Steps | Expected outcome | Criterion |
++|---|----------|-------|------------------|-----------|
++| A1 | New item is not bought | Add an item; inspect the `201` response and `GET /api/lists/{id}/items` | `"bought": false` in both | US-04.1 |
++| A2 | Shopper marks a member's item | Ben adds "Bread"; Anna sends `PUT /api/items/{id}/bought` `{"bought": true}` → then `{"bought": false}` | Both: `200` with the item, `bought` `true` then `false`; `GET` list shows the same | US-04.2 |
++| A3 | Member is refused | Ben sends `PUT /api/items/{id}/bought` `{"bought": true}` on an item in the joined list (any author's) | `403`; item's `bought` unchanged in a follow-up `GET` | US-04.3 |
++| A4 | Non-boolean body | Any allowed user sends `{"bought": "maybe"}` | `422`; item unchanged | US-04.3 |
++| A5 | Unknown item id | Anna sends `PUT /api/items/999999/bought` `{"bought": true}` | `404` | US-04.3 |
++
++Also spot-check the contract edge cases in the same file: no `Authorization` header → `401`; shopper of a *different* list → `403`; re-sending the current value → `200` (idempotent).
++
++## UI scenarios (contracts/ui.md, pytest-playwright)
++
++Shared helpers follow the pattern of `tests/test_us03_ui.py`: register/create/open via accessible names ("Your name", "Start", "List title", "Create list", "Open"), add items via "Item name"/"Add". Lists are located with `page.get_by_role("list", name="To buy")` / `name="Bought"`.
++
++| # | Scenario | Steps | Expected outcome | Criterion |
++|---|----------|-------|------------------|-----------|
++| U1 | Shopper ticks an item off, no reload, survives reload | As Anna, open "Groceries", add "Milk"; set a `window.__noReload` marker; tick the "Milk" checkbox | "Milk" moves from the "To buy" list to the "Bought" list in place (marker still set — no full reload); after `page.reload()` + "Open", "Milk" is still under "Bought" and the "To buy" list no longer contains it | US-04.4 |
++| U2 | Shopper unticks an item back | In U1's state, untick "Milk" in the "Bought" list | "Milk" moves back to "To buy"; the change also survives a reload | US-04.5 |
++| U3 | Member sees "Bought", sees no checkboxes | As Ben (member of Anna's list, after Anna bought "Milk"), open the list | "Milk" appears in the list named "Bought"; **no checkbox role exists anywhere on the page** (`expect(page.get_by_role("checkbox")).to_have_count(0)`); Anna's own view in the same setup does show a checkbox per item | US-04.6 |
++
++## Acceptance checklist
++
++- [ ] A1–A5 pass → FR-001…FR-004, FR-008 via the API.
++- [ ] U1–U3 pass → FR-005…FR-007 in the browser.
++- [ ] `python -m pytest tests/ -v` fully green → US-01–US-03 behavior preserved (Constitution III).
++- [ ] All six acceptance criteria US-04.1–US-04.6 demonstrated → SC-006.
+diff --git a/specs/001-us-04/research.md b/specs/001-us-04/research.md
+new file mode 100644
+index 0000000..f001813
+--- /dev/null
++++ b/specs/001-us-04/research.md
+@@ -0,0 +1,53 @@
++# Phase 0 Research: The Shopper Marks Items as Bought (US-04)
++
++Input: [spec.md](spec.md), [plan.md](plan.md), `.specify/memory/constitution.md`, `stories/US-04.md`, `stories/CONTRACT.md`, and direct reading of the existing implementation (`app/db.py`, `app/routes.py`, `app/main.py`, `frontend/src/App.jsx`, `tests/conftest.py`).
++
++The Technical Context contains **no NEEDS CLARIFICATION items**: the constitution fixes the stack and structure, the stories fix all API/UI details, and the existing code shows exactly how US-01–US-03 are implemented. Research below therefore covers the open design questions and technology practices for this change.
++
++## R1. How to enforce `{"bought": bool}` → 422 for a non-boolean
++
++- **Decision**: Declare the request body model as `bought: StrictBool` (pydantic 2 `StrictBool`) in a small pydantic model in `app/routes.py`; FastAPI turns a missing key, a non-JSON body, or a non-boolean value into an automatic `422`.
++- **Rationale**: The story contract says the body is `{"bought": bool}` and US-04.3 requires `422` for `{"bought": "maybe"}`. Pydantic 2's default *lax* mode would additionally coerce values like `"true"`, `"1"` or `1` to booleans; `StrictBool` rejects everything that is not a JSON boolean, which matches the spec wording ("a body whose `bought` value is not a boolean gets 422") exactly. It is a stock pydantic 2 API — no new dependency (Constitution II).
++- **Alternatives considered**: (a) plain `bought: bool` (lax coercion — accepts non-boolean JSON values the spec calls invalid; riskier against strict acceptance tests); (b) `bought: object` plus manual type checks in the handler (reimplements pydantic validation by hand, more code — violates Constitution IV).
++
++## R2. Check order for `PUT /api/items/{id}/bought`
++
++- **Decision**: Rely on FastAPI's built-in order: `401` (the `get_current_user` dependency runs first) → `422` (pydantic body validation happens in dependency resolution, before the handler body) → then in the handler: `404` (unknown item id) → `403` (requester is not the shopper/owner of the item's list) → `200` with the item.
++- **Rationale**: Verified against the existing code's documented pattern (`app/routes.py` states "Check order per the contract: 401 → 404 → 403 → 422" for PATCH, where the 422s are *value* checks done manually after 403). For this endpoint the only 422 is body-shape validation, which FastAPI performs automatically before the handler runs. No spec scenario combines two failures at once: the member-with-`403` scenario and the `"maybe"`-with-`422` scenario each isolate one error, and `404` applies to any user — so any order satisfies US-04.3. Using the framework default keeps the handler minimal (Constitution IV).
++- **Alternatives considered**: Accept the body as a raw dict and validate manually inside the handler after the 404/403 checks (would mirror the PATCH order 401→404→403→422 exactly, but adds manual validation code for no acceptance-criteria benefit; rejected for simplicity).
++
++## R3. Who may mark: the shopper, not members — and how to look it up
++
++- **Decision**: Fetch the item row joined to its list (`items.list_id` → `lists.owner_id`); `404` when no item row exists for the id, `403` when the current user's id is not `lists.owner_id`. No membership check is needed — members always get `403`, even for items they added themselves.
++- **Rationale**: US-04: "Only the shopper of the item's list may do this, for any item in it; anyone else gets 403." `stories/CONTRACT.md` defines the shopper as the list creator (`lists.owner_id`, set in `create_list`). The spec's Assumptions confirm members — even authors — cannot mark. One SQL statement gives both the existence check and the owner, mirroring how `_fetch_list`/`_is_member` work today.
++- **Alternatives considered**: Two queries (item first, then list) — same result, more code; rejected. Checking membership first and then rejecting members separately — pointless branching; rejected.
++
++## R4. Storing the flag and migrating an existing database
++
++- **Decision**: Add `bought INTEGER NOT NULL DEFAULT 0` to the `CREATE TABLE IF NOT EXISTS items` statement in `app/db.py` (SQLite has no boolean; 0/1 maps to JSON `false`/`true` via `bool()`). Because `init_db()` only creates tables that do not exist, also add a startup guard: if `PRAGMA table_info(items)` shows no `bought` column, run `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0`. The project-root `shopping.db` already exists without the column, so the guard keeps "keep what works" (Constitution III) true for both fresh test databases and the existing local one.
++- **Rationale**: The contract requires tables to be created at startup if they do not exist and forbids other storage libraries. Tests always use a fresh temp DB (`tests/conftest.py` monkeypatches `DB_PATH`), where the plain `CREATE TABLE` suffices; the guard exists only so a pre-existing database does not crash on the new column.
++- **Alternatives considered**: Dropping/recreating the table (destroys data — violates Constitution III); leaving the guard out (the existing `shopping.db` breaks at runtime); a separate migration tool (no such package is allowed; over-engineering per Constitution IV).
++
++## R5. Item object shape — where `bought` must appear
++
++- **Decision**: Include `"bought"` (a JSON boolean) in **every** item object the API returns: `POST /lists/{list_id}/items` response (`false` for new items — US-04.1), `GET /lists/{list_id}/items` list elements, `PATCH /items/{item_id}` response (unchanged value), and the new `PUT /items/{id}/bought` response (the item after the update). Contract: "Objects may contain fields not listed in a story; the tests ignore extra fields" — adding the field everywhere is safe and makes US-04.1 testable on creation.
++- **Rationale**: US-04.1 says "A new item has `bought` `false`" — acceptance tests can check the create response and/or the items listing. US-04.6 requires the member's view to show bought items, which the UI reads from `GET /lists/{id}/items`. Consistent shape everywhere is the smallest coherent change.
++- **Alternatives considered**: Returning `bought` only from the new endpoint (US-04.1 then untestable from the API; rejected).
++
++## R6. Frontend: two lists, checkboxes, persistence, no reload
++
++- **Decision**: In `frontend/src/App.jsx`, keep the single `itemsState` list of items (each now carries `bought` from the server) and split it at render time: `shown.filter(i => !i.bought)` renders in `<ul aria-label="To buy">` under the heading "To buy", `shown.filter(i => i.bought)` renders in `<ul aria-label="Bought">` under the heading "Bought". The shopper check is `opened.owner_id === user.id` (the opened list object already carries `owner_id` from `GET /api/lists`); only then does each row render a checkbox. The checkbox is `<input type="checkbox">` wrapped in a `<label>` with the item's display text, so its accessible name is the item name (contract: elements are found by accessible name and role; every field has a label). On change, the handler calls `PUT /items/{id}/bought` via the existing `api()` helper and replaces the row in `itemsState` from the server response (the same pattern as `changeQuantity`/`deleteItem`) — the item then re-renders in the other list automatically, with no full page reload. Members get neither the checkbox nor any change handler, but still see both lists.
++- **Rationale**: The contract requires named lists to have an `aria-label` and the page to update without a full reload; existing tests already select `page.get_by_role("list", name="To buy")`, so keeping that accessible name stable preserves US-02/US-03 behavior (Constitution III). Render-time grouping means there is exactly one source of truth (the `bought` flag) — an item is never in both lists (spec edge case). Persistence comes free because the flag is stored server-side (FR-006): after a reload, `GET /lists/{id}/items` returns the same flags.
++- **Alternatives considered**: Keeping separate "to buy" and "bought" state arrays (two sources of truth that can drift; rejected); copying items into a stored "Bought" entity (the spec explicitly says "Bought" is not a separate stored entity; rejected); adding a state library or router (forbidden by the constitution); showing checkboxes to members and disabling them (US-04.6 says a member sees *no* checkboxes; disabled boxes are still checkboxes; rejected).
++
++## R7. Idempotency and concurrency
++
++- **Decision**: The update is a single `UPDATE items SET bought = ? WHERE id = ?` followed by `commit()`; re-sending the same value simply rewrites it and returns `200` with the item (spec edge case: "The request succeeds with 200; the flag is simply set to the given value"). No optimistic locking, no event log, no "who marked it / when".
++- **Rationale**: The spec's Assumptions state the same value again is a successful idempotent update and that no history is required. The family-sized scale means write contention is a non-issue; SQLite serializes writes per connection commit, and every request uses its own short-lived connection via `get_db()` (existing pattern).
++- **Alternatives considered**: Conditional update `WHERE bought != ?` to detect no-ops (unnecessary — the response contract is "the item", not "whether it changed"); a `bought_by`/`bought_at` audit (out of scope; Constitution IV).
++
++## R8. Validation strategy for this stage's artifacts
++
++- **Decision**: The quickstart (`quickstart.md`) defines runnable API scenarios (via the existing `client` fixture / `fastapi.testclient.TestClient` on a temp DB) and UI scenarios (via the existing `server` fixture + pytest-playwright, after `npm run build`), numbered A1–A5 / U1–U3 and mapped to US-04.1–US-04.6; the implement stage writes `tests/test_us04_api.py` and `tests/test_us04_ui.py` against them.
++- **Rationale**: Mirrors how US-02/US-03 acceptance tests reference "quickstart.md scenarios U1/U2" in their docstrings (`tests/test_us03_ui.py`), keeping tests and plan aligned. The constitution forbids foreground servers, so all validation runs through pytest-managed subprocess/TestClient — never a manually started server.
++- **Alternatives considered**: Manual curl walkthrough against a running server (violates the workflow rule against foreground servers; rejected); unit tests of the React component (no component-testing package is installed; rejected).
+diff --git a/specs/001-us-04/spec.md b/specs/001-us-04/spec.md
+new file mode 100644
+index 0000000..f412ce1
+--- /dev/null
++++ b/specs/001-us-04/spec.md
+@@ -0,0 +1,113 @@
++# Feature Specification: The Shopper Marks Items as Bought
++
++**Feature Branch**: `001-us-04`
++
++**Created**: 2026-12-15
++
++**Status**: Draft
++
++**Input**: User description: "US-04 The shopper marks items as bought — As the shopper, I want to tick items off in the shop, so that the family sees what is already bought. Depends on: US-03. Items also contain `\"bought\": bool`, `false` for new items. `PUT /api/items/{id}/bought` with `{\"bought\": bool}` sets the flag and returns `200` and the item. Only the shopper of the item's list may do this, for any item in it; anyone else gets `403`. For the shopper, each item has a checkbox. Checking it moves the item from \"To buy\" to a second list named \"Bought\"; unchecking moves it back. Members see the \"Bought\" list too, but no checkboxes. Acceptance criteria US-04.1–US-04.6."
++
++## User Scenarios & Testing *(mandatory)*
++
++### User Story 1 - Shopper ticks an item off in the shop (Priority: P1)
++
++The shopper is in the shop with the family's list open. Every item is shown in the list "To buy" with a checkbox. When the shopper picks up an item, they tick its checkbox: the item moves to the second list named "Bought". If they put it back in the basket (e.g. the shop is out of stock), they untick it and the item moves back to "To buy". The state is remembered — reloading the page shows the same lists as before.
++
++This works through the API as well: the shopper sends `PUT /api/items/{id}/bought` with `{"bought": true}` (or `false` to revert) for any item in their list, including items added by members, and receives `200` with the item.
++
++**Why this priority**: This is the core of the story — without marking items as bought, the family never sees what is already bought. It is the minimum viable slice: the `bought` flag, the endpoint, and the checkbox behavior.
++
++**Independent Test**: Create a list, add an item, then call `PUT /api/items/{id}/bought` with `{"bought": true}`: the response is `200` with the item and `"bought": true`, and the item appears under "Bought". `{"bought": false}` reverts it. In the UI, ticking and unticking the checkbox moves the item between "To buy" and "Bought", and the state survives a page reload.
++
++**Acceptance Scenarios**:
++
++1. **Given** a list with at least one item, **When** a new item is added, **Then** the item has `"bought": false` (US-04.1).
++2. **Given** the shopper's list contains an item added by a member, **When** the shopper sends `PUT /api/items/{id}/bought` with `{"bought": true}`, **Then** the response is `200` with the item and `"bought": true`, and the item is shown in the "Bought" list (US-04.2).
++3. **Given** an item marked as bought, **When** the shopper sends `PUT /api/items/{id}/bought` with `{"bought": false}`, **Then** the response is `200` with the item and `"bought": false`, and the item is shown in "To buy" again (US-04.2).
++4. **Given** the shopper's view of the list, **When** the shopper checks an item's checkbox, **Then** the item moves from "To buy" to "Bought", and this survives a page reload (US-04.4).
++5. **Given** an item in the "Bought" list, **When** the shopper unchecks its checkbox, **Then** the item moves back to "To buy" (US-04.5).
++
++---
++
++### User Story 2 - Member sees what is already bought (Priority: P2)
++
++Family members who joined the list (but are not the shopper) look at the list. They see two lists, "To buy" and "Bought", so they know what still needs to be bought and what is already bought. Their view has no checkboxes — only the shopper ticks items off.
++
++**Why this priority**: The value of the feature for the whole family depends on members being able to see the bought state, but the flag and the shopper's controls (Story 1) must exist first.
++
++**Independent Test**: With the shopper having marked an item as bought, a member opens the list: the item appears in "Bought" and no checkboxes are shown anywhere on the page (US-04.6).
++
++**Acceptance Scenarios**:
++
++1. **Given** the shopper marked an item as bought, **When** a member of the list views it, **Then** the member sees the item in the "Bought" list (US-04.6).
++2. **Given** any member's view of the list, **When** the page is rendered, **Then** no checkboxes are shown for any item (US-04.6).
++
++---
++
++### User Story 3 - Invalid marking requests are refused (Priority: P3)
++
++Requests to mark an item that the shopper is not allowed to send, or that do not make sense, are refused without changing any state: a member gets `403`, a body whose `bought` value is not a boolean gets `422`, and an unknown item id gets `404`.
++
++**Why this priority**: Protection and clear errors are required by the story, but they guard the core behavior of Story 1 rather than delivering value on their own.
++
++**Independent Test**: As a member, send `PUT /api/items/{id}/bought` with `{"bought": true}` for an item in a joined list: `403`, item unchanged. Send `{"bought": "maybe"}`: `422`. Send the request for a non-existent item id: `404`.
++
++**Acceptance Scenarios**:
++
++1. **Given** the user is a member (not the shopper) of the item's list, **When** they send `PUT /api/items/{id}/bought`, **Then** the response is `403` and the item's `bought` flag is unchanged (US-04.3).
++2. **Given** any user allowed to mark the item, **When** they send `{"bought": "maybe"}`, **Then** the response is `422` and the item's `bought` flag is unchanged (US-04.3).
++3. **Given** an item id that does not exist, **When** any user sends `PUT /api/items/{id}/bought`, **Then** the response is `404` (US-04.3).
++
++---
++
++### Edge Cases
++
++- What happens when the item id is unknown? → `404` (per US-04.3 and the contract).
++- What happens when the requester is a member of the item's list? → `403`; only the shopper may mark, for any item in the list, including items the member added themselves.
++- What happens when the `bought` value is not a boolean (e.g. `"maybe"`)? → `422`.
++- What happens when no `Authorization` header (or an unknown token) is sent? → `401`, per the contract for every endpoint except `POST /api/users`.
++- What happens when the shopper marks an item that is already bought with `{"bought": true}` (or reverts an already-unbought item)? → The request succeeds with `200`; the flag is simply set to the given value (idempotent).
++- What happens when a shopper of a different list tries to mark an item in someone else's list? → `403`, since only the shopper of the item's list may do it.
++- Can an item appear in both lists at once? → No; an item is either in "To buy" (`bought: false`) or in "Bought" (`bought: true`), never both.
++- What happens on page reload after marking? → The bought state is stored, so the item appears in the same list it was moved to.
++
++## Requirements *(mandatory)*
++
++### Functional Requirements
++
++- **FR-001**: The system MUST include a `"bought"` flag (boolean) with every item, and MUST set it to `false` for new items (US-04.1).
++- **FR-002**: The system MUST accept `PUT /api/items/{id}/bought` with `{"bought": bool}`, set the item's flag to the given value, and return `200` with the item (US-04.2).
++- **FR-003**: Only the shopper of the item's list MUST be allowed to mark items, for any item in the list (including items added by members); any other user MUST receive `403` (US-04.2, US-04.3).
++- **FR-004**: The system MUST return `422` when the request body's `bought` value is not a boolean, and `404` when the item id is unknown (US-04.3, contract).
++- **FR-005**: In the shopper's view, every item MUST have a checkbox; checking it MUST move the item from the list "To buy" to the second list named "Bought", and unchecking it MUST move the item back to "To buy" (US-04.4, US-04.5).
++- **FR-006**: The bought state MUST persist, so that after a page reload the item appears in the same list as before (US-04.4).
++- **FR-007**: Members MUST see the "Bought" list with the bought items, but no checkboxes (US-04.6).
++- **FR-008**: The marking endpoint MUST require a valid `Authorization: Bearer <token>`; a missing or unknown token MUST return `401` (contract, applies to all endpoints).
++
++### Key Entities *(include if feature involves data)*
++
++- **Item**: An entry on a shopping list; carries the shopper-facing flag `bought` (`false` when new, `true` once ticked off) and the identity of the user who added it (from US-03). An item is displayed in exactly one of the two lists, "To buy" or "Bought", determined by its `bought` flag.
++- **List**: A shopping list with one shopper (its creator) and any number of members (joined by list ID) (from US-03). Only the shopper may mark items as bought.
++- **Bought list**: Not a separate stored entity — the display grouping of an existing list's items whose `bought` flag is `true`, shown under the label "Bought".
++
++## Success Criteria *(mandatory)*
++
++### Measurable Outcomes
++
++- **SC-001**: Every newly created item starts as not bought (`"bought": false`) — verified for 100% of items added through the UI and the API.
++- **SC-002**: The shopper can mark an item as bought in a single action (one checkbox tick or one `PUT /api/items/{id}/bought` call), and the item is visible under "Bought" immediately and after a page reload, for 100% of attempts on items in their list.
++- **SC-003**: Marking an item as bought and then reverting it (`{"bought": false}` or unchecking) returns the item to "To buy" in 100% of attempts, with the flag back to `false`.
++- **SC-004**: 100% of marking attempts by a member are refused with `403` without changing the item's state; 100% of requests with a non-boolean `bought` value are refused with `422`; 100% of requests for unknown item ids return `404`.
++- **SC-005**: A member can see every item the shopper bought under "Bought", with no checkboxes rendered anywhere for the member.
++- **SC-006**: All six acceptance criteria US-04.1 through US-04.6 pass.
++
++## Assumptions
++
++- US-03 is implemented and provides lists with a shopper (creator) and members, and items with an "added by" identity; this feature only adds and uses the `bought` flag (story: "Depends on: US-03").
++- "Shopper of the item's list" means the list's creator, as defined in `stories/CONTRACT.md`; members — even of the item they added themselves — cannot mark items as bought.
++- Sending the same `bought` value again is a successful, idempotent update (`200`); no event history or "who marked it / when" information is required, since the story does not ask for it.
++- "Bought" is a second displayed list within the same shopping list view; items are not copied or duplicated, and their identity is unchanged when moving between the lists.
++- The UI updates without a full page reload after any action (contract); the persistence requirement of US-04.4 is met because the flag is stored, so a reload re-fetches the same state.
++- UI labels are exactly "To buy" and "Bought", and the checkbox is exposed with an accessible name, per the contract.
++- Per the constitution (Principle I), the exact API paths, HTTP status codes, JSON field names and UI labels from `stories/US-04.md` and `stories/CONTRACT.md` are part of this specification, because the stories are the source of truth for this project.
+\ No newline at end of file
+diff --git a/specs/001-us-04/tasks.md b/specs/001-us-04/tasks.md
+new file mode 100644
+index 0000000..527370d
+--- /dev/null
++++ b/specs/001-us-04/tasks.md
+@@ -0,0 +1,230 @@
++---
++
++description: "Task list for US-04 The Shopper Marks Items as Bought"
++
++---
++
++# Tasks: The Shopper Marks Items as Bought (US-04)
++
++**Input**: Design documents from `specs/001-us-04/`
++
++**Prerequisites**: plan.md (required), spec.md (required for user stories), research.md, data-model.md, contracts/api.md, contracts/ui.md, quickstart.md
++
++**Tests**: Requested — the implement stage writes `tests/test_us04_api.py` (API scenarios A1–A5) and `tests/test_us04_ui.py` (UI scenarios U1–U3) per `quickstart.md`; test tasks are included below and MUST be written first (they fail until the implementation exists).
++
++**Organization**: Tasks are grouped by user story (US1 P1, US2 P2, US3 P3 from `spec.md`) to enable independent implementation and testing of each story.
++
++## Format: `[ID] [P?] [Story] Description`
++
++- **[P]**: Can run in parallel (different files, no dependencies on incomplete tasks)
++- **[Story]**: Which user story this task belongs to (US1, US2, US3)
++- Include exact file paths in descriptions
++
++## Path Conventions
++
++This project (per `plan.md` Project Structure and the constitution tree — there is no `src/` or `backend/` folder):
++
++- Backend: `app/db.py` (SQLite schema), `app/routes.py` (API routes under `/api`), `app/main.py` (unchanged)
++- Frontend: `frontend/src/App.jsx` (opened-list view), `frontend/src/style.css` (only if needed); build output `frontend/dist/` via `npm run build` in `frontend/`
++- Tests: `tests/` at the repository root (`tests/conftest.py` provides the `client` and `server` fixtures)
++- All commands run from the project root; Python runs as `python`; never start a server in the foreground
++
++---
++
++## Phase 1: Setup (Shared Infrastructure)
++
++**Purpose**: Verify the existing project builds and passes its tests before any change (baseline for Constitution III "keep what works")
++
++- [X] T001 [P] Run `npm run build` in `frontend/` and confirm `frontend/dist/` is produced without errors (quickstart prerequisite; no source changes)
++- [X] T002 [P] Run `python -m pytest tests/ -v` from the project root and confirm all existing US-01–US-03 tests pass, recording the baseline before any modification (baseline: 86 passed)
++
++---
++
++## Phase 2: Foundational (Blocking Prerequisites)
++
++**Purpose**: The `bought` column every user story depends on
++
++**⚠️ CRITICAL**: No user story work can begin until this phase is complete
++
++- [X] T003 Add the `bought` column to `init_db()` in `app/db.py` per data-model.md "Schema change and migration" and research R4: append `bought INTEGER NOT NULL DEFAULT 0` to the `CREATE TABLE IF NOT EXISTS items` statement, and after the table-creation block add a startup guard — if `PRAGMA table_info(items)` contains no `bought` column, execute `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0` so the pre-existing project-root `shopping.db` keeps working (fresh temp test DBs from `tests/conftest.py` get the column from the `CREATE TABLE` alone)
++
++**Checkpoint**: Foundation ready — user story implementation can now begin
++
++---
++
++## Phase 3: User Story 1 - Shopper ticks an item off in the shop (Priority: P1) 🎯 MVP
++
++**Goal**: The `bought` flag, the `PUT /api/items/{id}/bought` endpoint, and the shopper's checkbox flow: ticking moves an item from "To buy" to "Bought", unticking moves it back, in place and without a page reload, and the state survives a reload (acceptance criteria US-04.1, US-04.2, US-04.4, US-04.5).
++
++**Independent Test** (from spec.md): Create a list, add an item, then call `PUT /api/items/{id}/bought` with `{"bought": true}`: the response is `200` with the item and `"bought": true`, and the item appears under "Bought". `{"bought": false}` reverts it. In the UI, ticking and unticking the checkbox moves the item between "To buy" and "Bought", and the state survives a page reload.
++
++### Tests for User Story 1 (write FIRST; they must FAIL before implementation)
++
++- [X] T004 [P] [US1] Write API acceptance tests in `tests/test_us04_api.py` (use the `client` fixture from `tests/conftest.py`; docstrings cite the quickstart scenario IDs, following the pattern of `tests/test_us03_api.py`): scenario A1 — a new item has `"bought": false` in both the `POST /api/lists/{list_id}/items` `201` response and the `GET /api/lists/{list_id}/items` elements (US-04.1); scenario A2 — shopper Anna marks a member-added item via `PUT /api/items/{id}/bought` with `{"bought": true}` → `200` with the item and `"bought": true`, then `{"bought": false}` → `200` with `"bought": false`, and a follow-up `GET` reflects both (US-04.2); plus the idempotency edge case — re-sending the current value still returns `200`
++- [X] T005 [P] [US1] Write UI acceptance tests in `tests/test_us04_ui.py` (use the `server` fixture plus the pytest-playwright `page` fixture, following the pattern of `tests/test_us03_ui.py`; lists located with `page.get_by_role("list", name="To buy")` / `name="Bought"`): scenario U1 — as Anna, open "Groceries", add "Milk", set a `window.__noReload` marker, tick the "Milk" checkbox → "Milk" moves into the list named "Bought" in place (marker still set — no full reload), and after `page.reload()` + "Open" it is still under "Bought" and absent from "To buy" (US-04.4); scenario U2 — untick "Milk" in the "Bought" list → it moves back to "To buy" and the change survives a reload (US-04.5)
++
++### Implementation for User Story 1
++
++- [X] T006 [US1] Implement the marking endpoint in `app/routes.py` per contracts/api.md and research R1–R3/R7: add a small pydantic body model with `bought: StrictBool` (imported from `pydantic`, so a missing key, non-JSON body, or non-boolean value automatically yields `422`), and a handler for `PUT /api/items/{id}/bought` (decorator path `/items/{item_id}/bought`, following the existing PATCH/DELETE param style) with `user: sqlite3.Row = Depends(get_current_user)` (automatic `401`); the handler fetches the item joined to its list in one query (`items.list_id` → `lists.owner_id`), raises `HTTPException(404)` when no item row exists, raises `HTTPException(403)` when `user["id"]` is not the list's `owner_id` (members always get `403`, even for items they added themselves; shoppers of other lists get `403`), then performs a single `UPDATE items SET bought = ? WHERE id = ?` + `conn.commit()` and returns `200` with the item object including `bought` as a JSON boolean (idempotent — re-setting the current value still returns `200`)
++- [X] T007 [US1] Add `"bought"` to every item object in `app/routes.py` per research R5 and contracts/api.md "Changed responses": add `i.bought` to the item SELECTs of `add_item`, `update_item` and `list_items`; serialize `bought` as a JSON boolean (`bool(row["bought"])`, never raw 0/1) in `add_item`'s explicit response dict — new items are `false` (US-04.1) — and in the `dict(item)` return of `update_item` and the list comprehension of `list_items`, e.g. via one small shared helper `_item_object(row)` in `app/routes.py` used by all item-returning endpoints; `PATCH` never modifies the flag and unknown extra fields stay ignored
++- [X] T008 [US1] Rework the opened-list view in `frontend/src/App.jsx` per research R6 and contracts/ui.md: compute `const isShopper = opened.owner_id === user.id`; at render time split `shown` into `shown.filter((i) => !i.bought)` and `shown.filter((i) => i.bought)`; keep the existing `<h3>To buy</h3>` + `<ul aria-label="To buy">` unchanged and add a matching `<h3>Bought</h3>` + `<ul aria-label="Bought">` (rendered only when non-empty, mirroring the existing conditional-list pattern); when `isShopper`, render each item's display text inside a `<label>` wrapping `<input type="checkbox" checked={item.bought}>` so the checkbox's accessible name is the item name, and its `onChange` calls a new `markBought(item, value)` handler that sends `PUT /items/${item.id}/bought` with `JSON.stringify({ bought: value })` via the existing `api()` helper and replaces that row in `itemsState` from the server response (same pattern as `changeQuantity`/`deleteItem`) so the item re-renders in the other list without a full page reload; on API failure keep the row where it is and report through the existing `role="alert"` area; members get no checkbox at all; keep every existing label, the author controls (Increase quantity / Decrease quantity / Delete) and all US-02/US-03 behavior intact; touch `frontend/src/style.css` only if the two-list/checkbox layout needs minimal styling
++
++**Checkpoint**: At this point, User Story 1 should be fully functional and testable independently (run `python -m pytest tests/test_us04_api.py tests/test_us04_ui.py -v` after rebuilding the frontend)
++
++---
++
++## Phase 4: User Story 2 - Member sees what is already bought (Priority: P2)
++
++**Goal**: Members who joined the list see both lists — "To buy" and "Bought" — with the bought items under "Bought", and no checkboxes anywhere on the page (acceptance criterion US-04.6).
++
++**Independent Test** (from spec.md): With the shopper having marked an item as bought, a member opens the list: the item appears in "Bought" and no checkboxes are shown anywhere on the page (US-04.6).
++
++### Tests for User Story 2 (write FIRST; they must FAIL before implementation)
++
++- [X] T009 [P] [US2] Add an API test to `tests/test_us04_api.py` (use the `client` fixture; depends on T004 having created the file): with Anna as shopper and Ben as member, after Anna marks an item `{"bought": true}`, Ben's `GET /api/lists/{list_id}/items` returns that item with `"bought": true` — the data basis for the member's view (US-04.6, contracts/api.md acceptance mapping)
++- [X] T010 [P] [US2] Add UI test U3 to `tests/test_us04_ui.py` (use the `server` + `page` fixtures; depends on T005 having created the file; follows the `quickstart.md` U3 recipe): as Ben (member of Anna's list, after Anna bought "Milk"), open the list → "Milk" appears in the list named "Bought" and `expect(page.get_by_role("checkbox")).to_have_count(0)` holds (no checkbox role anywhere on the page); in the same setup, Anna's own view does show a checkbox per item (US-04.6)
++
++### Implementation for User Story 2
++
++- [X] T011 [US2] Ensure the member view in `frontend/src/App.jsx` per contracts/ui.md "Member view" (builds on T008's render change): both the "To buy" and "Bought" lists render for members (`opened.owner_id !== user.id`) with bought items under "Bought"; NO checkbox is rendered anywhere for a member — no enabled checkbox, no disabled checkbox, no label-only surrogate (the `isShopper` gate from T008 must exclude members entirely); the member's author controls on their own rows (quantity buttons, Delete) behave exactly as in US-02/US-03
++
++**Checkpoint**: At this point, User Stories 1 AND 2 should both work independently
++
++---
++
++## Phase 5: User Story 3 - Invalid marking requests are refused (Priority: P3)
++
++**Goal**: Marking requests that are not allowed or do not make sense are refused without changing any state: a member gets `403`, a non-boolean `bought` value gets `422`, an unknown item id gets `404`, and a missing/unknown token gets `401` (acceptance criterion US-04.3, FR-008).
++
++**Independent Test** (from spec.md): As a member, send `PUT /api/items/{id}/bought` with `{"bought": true}` for an item in a joined list: `403`, item unchanged. Send `{"bought": "maybe"}`: `422`. Send the request for a non-existent item id: `404`.
++
++### Tests for User Story 3 (write FIRST; they must FAIL if the implementation has a gap)
++
++- [X] T012 [US3] Add API tests to `tests/test_us04_api.py` (use the `client` fixture; depends on T004 having created the file) for quickstart scenarios A3–A5 and the contract edge cases: A3 — member Ben sends `PUT /api/items/{id}/bought` `{"bought": true}` on any item in the joined list (his own or Anna's) → `403`, and a follow-up `GET` shows the item's `bought` flag unchanged (US-04.3); A4 — any allowed user sends `{"bought": "maybe"}` → `422` and the item is unchanged; A5 — Anna sends `PUT /api/items/999999/bought` `{"bought": true}` → `404`; edge cases — request without an `Authorization` header → `401`, shopper of a different list marking an item in Anna's list → `403`, re-sending the item's current value → `200` (idempotent, no state harm)
++
++### Verification for User Story 3
++
++- [X] T013 [US3] Verify and harden the refusal paths of the `PUT /items/{item_id}/bought` handler in `app/routes.py` against `specs/001-us-04/contracts/api.md` (depends on T006): confirm the check order `401` (`get_current_user` dependency) → `422` (pydantic `StrictBool` body validation, automatic before the handler runs) → `404` (unknown item id) → `403` (requester is not `lists.owner_id`); confirm no refusal path writes to the database (403/422/404 leave the item unchanged) and that error responses use the app's existing `HTTPException`/FastAPI validation format; adjust the handler only where the T012 tests reveal a gap
++
++**Checkpoint**: All user stories should now be independently functional
++
++---
++
++## Phase 6: Polish & Cross-Cutting Concerns
++
++**Purpose**: Final validation and constitution compliance across all stories
++
++- [X] T014 Rebuild the frontend after all `frontend/src/App.jsx` / `frontend/src/style.css` changes: run `npm run build` in `frontend/` so `frontend/dist/` serves the updated UI at `GET /` and the UI tests exercise the new build (quickstart prerequisite)
++- [X] T015 Run the full regression suite `python -m pytest tests/ -v` from the project root: every US-01–US-03 test plus the new `tests/test_us04_api.py` (A1–A5 + edge cases) and `tests/test_us04_ui.py` (U1–U3) must pass (quickstart acceptance checklist; Constitution III)
++- [X] T016 [P] Validate the acceptance mapping (read-only): confirm each acceptance criterion has a corresponding passing test — US-04.1 → A1, US-04.2 → A2, US-04.3 → A3/A4/A5, US-04.4 → U1, US-04.5 → U2, US-04.6 → U3 (and T009) — and that the `specs/001-us-04/quickstart.md` acceptance checklist is fully demonstrable (SC-006)
++- [X] T017 [P] Constitution compliance audit (read-only): confirm the change set touches only `app/db.py`, `app/routes.py`, `frontend/src/App.jsx`, `frontend/src/style.css` (only if actually needed), `tests/test_us04_api.py` and `tests/test_us04_ui.py`; no changes to `requirements.txt`, `frontend/package.json`, `frontend/package-lock.json` or `vite.config.js`; no new packages, modules, tables, layers or abstractions (Constitution II/IV/V)
++
++---
++
++## Dependencies & Execution Order
++
++### Phase Dependencies
++
++- **Setup (Phase 1)**: No dependencies — can start immediately (T001 ∥ T002)
++- **Foundational (Phase 2)**: Depends on Setup completion — T003 BLOCKS all user stories
++- **User Story 1 (Phase 3)**: Depends on Phase 2 (the `bought` column)
++- **User Story 2 (Phase 4)**: Depends on Phase 2 and on US1 — the spec states the flag and the shopper's controls must exist first; T011 extends T008's render change and T009/T010 append to US1's test files
++- **User Story 3 (Phase 5)**: Depends on Phase 2 and on the US1 endpoint (T006); T012 appends to US1's API test file; its tests guard US1's behavior rather than adding new value
++- **Polish (Phase 6)**: Depends on all user stories being complete; T014 before T015 (UI tests need the fresh build); T016 ∥ T017
++
++### User Story Dependencies
++
++- **User Story 1 (P1)**: Can start after Foundational (Phase 2) — no dependencies on other stories; this is the MVP
++- **User Story 2 (P2)**: Starts after US1 (shares `App.jsx` rendering and the test files, but is independently testable via its own scenarios T009/T010/U3)
++- **User Story 3 (P3)**: Starts after the US1 endpoint exists (T006); independently testable via API scenarios A3–A5
++
++### Within Each User Story
++
++- Tests MUST be written first and FAIL before implementation (TDD per quickstart.md)
++- Backend (schema → endpoint → response fields) before frontend rendering
++- Core implementation before validation/refusal hardening
++- Story complete before moving to the next priority
++
++### Parallel Opportunities
++
++- T001 ∥ T002 (baseline build and baseline test run)
++- T004 ∥ T005 (API and UI test files are different files)
++- T009 ∥ T010 (same as above, for US2)
++- Within Phase 3, T006 → T007 are sequential (same file `app/routes.py`); T008 (`frontend/src/App.jsx`) is a different file and can be written by a separate developer once T006's contract is fixed
++- T016 ∥ T017 (both read-only validation)
++- Once Foundational completes, US1 is the only unblocked story; US2/US3 follow in priority order because they build on US1's code and test files
++
++---
++
++## Parallel Example: User Story 1
++
++```bash
++# Launch both test files for User Story 1 together (different files):
++Task: "Write API acceptance tests A1/A2 in tests/test_us04_api.py"
++Task: "Write UI acceptance tests U1/U2 in tests/test_us04_ui.py"
++
++# Then implementation, backend first (same file -> sequential):
++Task: "Implement PUT /items/{id}/bought in app/routes.py"   # T006
++Task: "Add bought to all item objects in app/routes.py"     # T007 (after T006)
++Task: "Rework opened-list view in frontend/src/App.jsx"     # T008 (different file; may run alongside T006/T007 once the endpoint contract is fixed)
++```
++
++## Parallel Example: User Story 2
++
++```bash
++# Launch both test additions together (different files):
++Task: "Add member GET-includes-bought API test in tests/test_us04_api.py"   # T009
++Task: "Add U3 member-view UI test in tests/test_us04_ui.py"                 # T010
++```
++
++## Parallel Example: User Story 3
++
++```bash
++# Single sequential flow (endpoint already exists from US1):
++Task: "Add refusal API tests A3/A4/A5 + edge cases in tests/test_us04_api.py"  # T012
++Task: "Verify/harden refusal paths in app/routes.py"                           # T013 (after T012)
++```
++
++---
++
++## Implementation Strategy
++
++### MVP First (User Story 1 Only)
++
++1. Complete Phase 1: Setup (baseline build + baseline tests)
++2. Complete Phase 2: Foundational (`bought` column — CRITICAL, blocks all stories)
++3. Complete Phase 3: User Story 1 (tests first, then endpoint, response fields, UI)
++4. **STOP and VALIDATE**: run `tests/test_us04_api.py` and `tests/test_us04_ui.py` independently
++5. Deploy/demo if ready
++
++### Incremental Delivery
++
++1. Complete Setup + Foundational → Foundation ready
++2. Add User Story 1 → tick/untick works end-to-end → Test independently → Deploy/Demo (MVP!)
++3. Add User Story 2 → members see "Bought" without checkboxes → Test independently → Deploy/Demo
++4. Add User Story 3 → refusal paths proven → Test independently → Deploy/Demo
++5. Polish: rebuild, full regression, acceptance mapping, constitution audit
++6. Each story adds value without breaking previous stories (Constitution III)
++
++### Parallel Team Strategy
++
++With multiple developers:
++
++1. Team completes Setup + Foundational together (T003 is the only blocking task)
++2. Once Foundational is done:
++   - Developer A: User Story 1 backend (T006, T007)
++   - Developer B: User Story 1 tests (T004, T005), then User Story 2 tests (T009, T010)
++   - Developer C: User Story 1 UI (T008), then User Story 2 UI (T011)
++3. US3 (T012, T013) follows the endpoint; stories complete and integrate independently
++
++---
++
++## Notes
++
++- [P] tasks = different files, no dependencies on incomplete tasks
++- [Story] label maps task to the user story from `spec.md` for traceability (US1/US2/US3)
++- API paths, status codes, JSON field names (`bought`) and UI labels ("To buy"/"Bought") are copied verbatim from `stories/US-04.md` and `stories/CONTRACT.md` via `contracts/api.md` and `contracts/ui.md` (Constitution I) — do not paraphrase them
++- Extend the existing code; never rewrite (Constitution III); no new packages or abstractions (Constitution II/IV)
++- Each user story is independently completable and testable; stop at any checkpoint to validate
++- Commit after each task or logical group
++- Avoid: vague tasks, same-file conflicts (T006/T007 in `app/routes.py` are sequential), cross-story dependencies that break independence
+\ No newline at end of file
+diff --git a/stories/US-03.md b/stories/US-03.md
+deleted file mode 100644
+index 0fd6939..0000000
+--- a/stories/US-03.md
++++ /dev/null
+@@ -1,27 +0,0 @@
+-# US-03 Edit and delete your own items
+-
+-As a family member, I want to change the quantity of my requests or remove them, without anyone else being able to touch them.
+-
+-Depends on: US-02.
+-
+-## API
+-
+-- `PATCH /api/items/{id}` with any of `"name"`, `"quantity"`, `"note"` returns `200` and the updated item. Fields not in the body stay unchanged. `"note": null` clears the note. Validation is the same as in US-02.
+-- `DELETE /api/items/{id}` returns `204`.
+-- Only the author of the item may change or delete it. Anyone else, the shopper included, gets `403`.
+-- An unknown item id returns `404`.
+-
+-## UI
+-
+-- The user's own items in "To buy" have buttons "Increase quantity", "Decrease quantity" and "Delete". "Decrease quantity" is disabled when the quantity is 1.
+-- Items of other people have none of these buttons.
+-
+-## Acceptance criteria
+-
+-- **US-03.1** The author changes the quantity to 5: `200`, the name is unchanged; a new name is trimmed; an empty name or quantity 0 returns `422`.
+-- **US-03.2** The author deletes an item: `204`, and it is gone from the list.
+-- **US-03.3** The shopper or another member gets `403` when changing or deleting someone else's item, and the item stays as it was.
+-- **US-03.4** `PATCH` and `DELETE` with an unknown id return `404`.
+-- **US-03.5** "Increase quantity" on `Milk` shows `Milk (2)`, "Decrease quantity" brings back `Milk`; "Decrease quantity" is disabled at 1; the change survives a page reload.
+-- **US-03.6** "Delete" removes the item from "To buy"; it is still gone after a page reload.
+-- **US-03.7** Items of other people have no "Increase quantity", "Decrease quantity" or "Delete" buttons.
+diff --git a/stories/US-04.md b/stories/US-04.md
+new file mode 100644
+index 0000000..abff2fe
+--- /dev/null
++++ b/stories/US-04.md
+@@ -0,0 +1,24 @@
++# US-04 The shopper marks items as bought
++
++As the shopper, I want to tick items off in the shop, so that the family sees what is already bought.
++
++Depends on: US-03.
++
++## API
++
++- Items also contain `"bought": bool`, `false` for new items.
++- `PUT /api/items/{id}/bought` with `{"bought": bool}` sets the flag and returns `200` and the item. Only the shopper of the item's list may do this, for any item in it; anyone else gets `403`.
++
++## UI
++
++- For the shopper, each item has a checkbox. Checking it moves the item from "To buy" to a second list named "Bought"; unchecking moves it back.
++- Members see the "Bought" list too, but no checkboxes.
++
++## Acceptance criteria
++
++- **US-04.1** A new item has `bought` `false`.
++- **US-04.2** The shopper marks a member's item as bought: `200` and `bought` `true`, also in the list; `{"bought": false}` reverts it.
++- **US-04.3** A member gets `403`; `{"bought": "maybe"}` returns `422`; an unknown item id returns `404`.
++- **US-04.4** The shopper checks an item, and it moves from "To buy" to "Bought"; this survives a page reload.
++- **US-04.5** The shopper unchecks an item in "Bought", and it moves back to "To buy".
++- **US-04.6** A member sees no checkboxes, and sees an item the shopper bought in "Bought".
+diff --git a/tests/test_us04_api.py b/tests/test_us04_api.py
+new file mode 100644
+index 0000000..397273b
+--- /dev/null
++++ b/tests/test_us04_api.py
+@@ -0,0 +1,262 @@
++"""US-04 API validation: quickstart.md scenarios A1-A5, contracts/api.md.
++
++Covers US-04.1 (a new item has `bought` false in the 201 response and in the
++list), US-04.2 (the shopper marks a member-added item true then false, 200
++both times, the follow-up GET reflects both), US-04.3 (member -> 403,
++non-boolean value -> 422, unknown id -> 404) and the contract edge cases
++(no Authorization header -> 401, shopper of another list -> 403, re-sending
++the current value -> 200, idempotent)."""
++
++import pytest
++
++
++def register(client, name):
++    return client.post("/api/users", json={"name": name})
++
++
++def auth(token):
++    return {"Authorization": f"Bearer {token}"}
++
++
++def groceries_with_milk(client):
++    """Anna (shopper) owns "Groceries"; Ben is a member; Anna adds "Milk".
++
++    Returns (anna, ben, grocery, milk) as JSON objects.
++    """
++    anna = register(client, "Anna").json()
++    ben = register(client, "Ben").json()
++    grocery = client.post(
++        "/api/lists", json={"title": "Groceries"}, headers=auth(anna["token"])
++    ).json()
++    joined = client.post(
++        f"/api/lists/{grocery['id']}/join", headers=auth(ben["token"])
++    )
++    assert joined.status_code == 200
++    r = client.post(
++        f"/api/lists/{grocery['id']}/items",
++        json={"name": "Milk"},
++        headers=auth(anna["token"]),
++    )
++    assert r.status_code == 201
++    return anna, ben, grocery, r.json()
++
++
++# ---------------------------------------------------------------------- A1
++
++
++def test_new_item_is_not_bought(client):
++    """Quickstart A1 (US-04.1): the 201 response of adding an item and the
++    item element in GET /lists/{id}/items both carry "bought": false."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    assert milk["bought"] is False  # 201 response of POST .../items
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(anna["token"])
++    ).json()
++    assert [item["bought"] for item in listed] == [False]
++
++
++# ---------------------------------------------------------------------- A2
++
++
++def test_shopper_marks_a_members_item_and_reverts_it(client):
++    """Quickstart A2 (US-04.2): Ben adds "Bread"; Anna (the shopper) marks it
++    {"bought": true} -> 200 with the item and bought true, then
++    {"bought": false} -> 200 with bought false; the follow-up GET reflects
++    both states."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    bread = client.post(
++        f"/api/lists/{grocery['id']}/items",
++        json={"name": "Bread"},
++        headers=auth(ben["token"]),
++    ).json()
++    assert bread["bought"] is False
++
++    r = client.put(
++        f"/api/items/{bread['id']}/bought",
++        json={"bought": True},
++        headers=auth(anna["token"]),
++    )
++    assert r.status_code == 200
++    item = r.json()
++    assert item["bought"] is True
++    assert item["name"] == "Bread"  # the item object, unchanged otherwise
++
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(anna["token"])
++    ).json()
++    assert {i["name"]: i["bought"] for i in listed} == {
++        "Milk": False,
++        "Bread": True,
++    }
++
++    r = client.put(
++        f"/api/items/{bread['id']}/bought",
++        json={"bought": False},
++        headers=auth(anna["token"]),
++    )
++    assert r.status_code == 200
++    assert r.json()["bought"] is False
++
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(anna["token"])
++    ).json()
++    assert {i["name"]: i["bought"] for i in listed} == {
++        "Milk": False,
++        "Bread": False,
++    }
++
++
++def test_re_sending_the_current_value_is_200_and_idempotent(client):
++    """Spec edge case (research R7): re-sending the item's current value is
++    a successful idempotent update — 200 with the item, the flag unchanged."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++
++    # Milk starts false; re-sending false is 200 with bought false.
++    r = client.put(
++        f"/api/items/{milk['id']}/bought",
++        json={"bought": False},
++        headers=auth(anna["token"]),
++    )
++    assert r.status_code == 200
++    assert r.json()["bought"] is False
++
++    # Mark it bought, then re-send the same value: still 200, still true.
++    r = client.put(
++        f"/api/items/{milk['id']}/bought",
++        json={"bought": True},
++        headers=auth(anna["token"]),
++    )
++    assert r.status_code == 200
++    assert r.json()["bought"] is True
++    r = client.put(
++        f"/api/items/{milk['id']}/bought",
++        json={"bought": True},
++        headers=auth(anna["token"]),
++    )
++    assert r.status_code == 200
++    assert r.json()["bought"] is True
++
++
++# ----------------------------------------------------------------- US2: member
++
++
++def test_member_get_includes_the_bought_flag(client):
++    """US-04.6 (contracts/api.md acceptance mapping): after Anna (the
++    shopper) marks "Milk" bought, Ben's (the member's) GET
++    /lists/{id}/items returns that item with "bought": true — the data basis
++    for the member's two-list view."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    marked = client.put(
++        f"/api/items/{milk['id']}/bought",
++        json={"bought": True},
++        headers=auth(anna["token"]),
++    )
++    assert marked.status_code == 200
++
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(ben["token"])
++    ).json()
++    assert [item["bought"] for item in listed] == [True]
++
++
++# --------------------------------------------------------- US3: refusals A3-A5
++
++
++def test_member_gets_403_for_any_item_in_the_joined_list(client):
++    """Quickstart A3 (US-04.3): Ben (member) marks Anna's item and his own
++    item via PUT .../bought -> 403 each; a follow-up GET shows both items'
++    bought flags unchanged (members never get to mark)."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    bread = client.post(
++        f"/api/lists/{grocery['id']}/items",
++        json={"name": "Bread"},
++        headers=auth(ben["token"]),
++    ).json()
++
++    for item in (milk, bread):  # Anna's item and Ben's own item
++        r = client.put(
++            f"/api/items/{item['id']}/bought",
++            json={"bought": True},
++            headers=auth(ben["token"]),
++        )
++        assert r.status_code == 403, item["name"]
++
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(anna["token"])
++    ).json()
++    assert {i["name"]: i["bought"] for i in listed} == {
++        "Milk": False,
++        "Bread": False,
++    }
++
++
++def test_non_boolean_bought_value_is_422_and_item_unchanged(client):
++    """Quickstart A4 (US-04.3): {"bought": "maybe"} (and the other
++    non-boolean values "true", 1 and null) -> 422 for the allowed user; the
++    item is unchanged afterwards."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    for value in ("maybe", "true", 1, None):
++        r = client.put(
++            f"/api/items/{milk['id']}/bought",
++            json={"bought": value},
++            headers=auth(anna["token"]),
++        )
++        assert r.status_code == 422, value
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(anna["token"])
++    ).json()
++    assert [item["bought"] for item in listed] == [False]
++
++
++def test_unknown_item_id_gets_404(client):
++    """Quickstart A5 (US-04.3): the shopper PUTs a non-existent item id ->
++    404; nothing changes."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    r = client.put(
++        "/api/items/999999/bought",
++        json={"bought": True},
++        headers=auth(anna["token"]),
++    )
++    assert r.status_code == 404
++
++
++@pytest.mark.parametrize(
++    "headers", [{}, {"Authorization": "Bearer wrong"}]
++)
++def test_marking_without_a_valid_token_gets_401(client, headers):
++    """Contract edge case (FR-008): PUT .../bought without or with a bogus
++    token -> 401; the item stays unmarked."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    r = client.put(
++        f"/api/items/{milk['id']}/bought",
++        json={"bought": True},
++        headers=headers,
++    )
++    assert r.status_code == 401
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(anna["token"])
++    ).json()
++    assert [item["bought"] for item in listed] == [False]
++
++
++def test_shopper_of_another_list_gets_403_and_item_unchanged(client):
++    """Contract edge case: a shopper of a different list marks an item in
++    Anna's list -> 403 (only the item's list owner may mark); unchanged."""
++    anna, ben, grocery, milk = groceries_with_milk(client)
++    cara = register(client, "Cara").json()
++    cara_list = client.post(
++        "/api/lists", json={"title": "Hardware"}, headers=auth(cara["token"])
++    ).json()
++    assert cara_list["id"] != grocery["id"]
++
++    r = client.put(
++        f"/api/items/{milk['id']}/bought",
++        json={"bought": True},
++        headers=auth(cara["token"]),
++    )
++    assert r.status_code == 403
++
++    listed = client.get(
++        f"/api/lists/{grocery['id']}/items", headers=auth(anna["token"])
++    ).json()
++    assert [item["bought"] for item in listed] == [False]
+\ No newline at end of file
+diff --git a/tests/test_us04_ui.py b/tests/test_us04_ui.py
+new file mode 100644
+index 0000000..fb81511
+--- /dev/null
++++ b/tests/test_us04_ui.py
+@@ -0,0 +1,128 @@
++"""US-04 UI acceptance tests (pytest-playwright, quickstart.md scenarios
++U1-U3, contracts/ui.md): the shopper's checkbox moves an item between "To
++buy" and "Bought" in place without a full reload and the state survives a
++page reload (US-04.4, US-04.5); a member sees "Bought" and no checkbox
++anywhere on the page (US-04.6)."""
++
++from playwright.sync_api import expect
++
++
++def open_groceries(page, server):
++    """Register Anna, create the list "Groceries" and open it."""
++    page.goto(server)
++    page.get_by_label("Your name").fill("Anna")
++    page.get_by_role("button", name="Start").click()
++    page.get_by_label("List title").fill("Groceries")
++    page.get_by_role("button", name="Create list").click()
++    page.get_by_role("button", name="Open").click()
++
++
++def add_milk(page):
++    """Add the item "Milk" (quantity 1) and wait for it to settle."""
++    page.get_by_label("Item name").fill("Milk")
++    page.get_by_role("button", name="Add").click()
++    expect(
++        page.get_by_role("list", name="To buy").get_by_role("listitem")
++    ).to_have_count(1)
++
++
++def test_shopper_ticks_item_off_in_place_and_it_survives_reload(page, server):
++    """Quickstart U1 (US-04.4): ticking the "Milk" checkbox moves it from
++    "To buy" into the list named "Bought" in place (no full page reload),
++    and after a page reload it is still under "Bought" and absent from
++    "To buy"."""
++    open_groceries(page, server)
++    add_milk(page)
++    to_buy = page.get_by_role("list", name="To buy")
++    bought = page.get_by_role("list", name="Bought")
++
++    # Marker proves no full page reload happens when the checkbox is ticked.
++    page.evaluate("() => { window.__noReload = true; }")
++    # click (not check): the controlled checkbox only shows the new state
++    # after the server response replaces the row in the other list.
++    to_buy.get_by_role("checkbox", name="Milk").click()
++
++    expect(bought.get_by_role("listitem")).to_have_count(1)
++    expect(bought.get_by_role("listitem")).to_contain_text("Milk")
++    expect(to_buy.get_by_role("listitem")).to_have_count(0)
++    assert page.evaluate("() => window.__noReload") is True
++
++    # The flag is stored server-side: still under "Bought" after a reload.
++    page.reload()
++    page.get_by_role("button", name="Open").click()
++    to_buy = page.get_by_role("list", name="To buy")
++    bought = page.get_by_role("list", name="Bought")
++    expect(bought.get_by_role("listitem")).to_have_count(1)
++    expect(bought.get_by_role("listitem")).to_contain_text("Milk")
++    expect(to_buy.get_by_role("listitem")).to_have_count(0)
++
++
++def test_shopper_unticks_item_back_in_place_and_it_survives_reload(page, server):
++    """Quickstart U2 (US-04.5): unticking "Milk" in the "Bought" list moves
++    it back to "To buy" in place; the change also survives a reload."""
++    open_groceries(page, server)
++    add_milk(page)
++    to_buy = page.get_by_role("list", name="To buy")
++    to_buy.get_by_role("checkbox", name="Milk").click()
++    bought = page.get_by_role("list", name="Bought")
++    expect(bought.get_by_role("listitem")).to_have_count(1)
++
++    page.evaluate("() => { window.__noReload = true; }")
++    bought.get_by_role("checkbox", name="Milk").click()
++
++    expect(to_buy.get_by_role("listitem")).to_have_count(1)
++    expect(to_buy.get_by_role("listitem")).to_contain_text("Milk")
++    expect(bought.get_by_role("listitem")).to_have_count(0)
++    assert page.evaluate("() => window.__noReload") is True
++
++    # The revert is stored server-side: still back in "To buy" after a reload.
++    page.reload()
++    page.get_by_role("button", name="Open").click()
++    to_buy = page.get_by_role("list", name="To buy")
++    expect(to_buy.get_by_role("listitem")).to_have_count(1)
++    expect(to_buy.get_by_role("listitem")).to_contain_text("Milk")
++    expect(page.get_by_role("list", name="Bought")).to_have_count(0)
++
++
++def test_member_sees_bought_list_without_any_checkbox(page, server):
++    """Quickstart U3 (US-04.6): as Ben (member of Anna's list, after Anna
++    bought "Milk"), the list shows "Milk" under "Bought" and no checkbox
++    role exists anywhere on the page; Anna's own view in the same setup does
++    show a checkbox per item."""
++    open_groceries(page, server)
++    add_milk(page)
++    list_id = page.locator("p.list-id code").inner_text()
++
++    # Anna ticks "Milk" off in her own view: one checkbox per item, and it
++    # lands under "Bought".
++    page.get_by_role("checkbox", name="Milk").click()
++    expect(page.get_by_role("checkbox")).to_have_count(1)
++    expect(page.get_by_role("list", name="Bought")).to_contain_text("Milk")
++
++    # Ben registers and joins Anna's list via the API (one identity: the
++    # APIRequestContext does not share the page's localStorage).
++    ben = page.request.post(f"{server}/api/users", data={"name": "Ben"}).json()
++    joined = page.request.post(
++        f"{server}/api/lists/{list_id}/join",
++        headers={"Authorization": f"Bearer {ben['token']}"},
++    )
++    assert joined.ok
++
++    # Ben's page session: swap Anna's stored token for Ben's and reload, so
++    # the mount effect restores his session and lists ("My lists" is only
++    # populated from the server on load).
++    page.evaluate(
++        "(token) => {"
++        "  localStorage.clear();"
++        "  localStorage.setItem('shopping_token', token);"
++        "}",
++        ben["token"],
++    )
++    page.goto(server)
++    page.get_by_role("button", name="Open").click()
++    expect(
++        page.get_by_role("list", name="Bought").get_by_role("listitem")
++    ).to_have_count(1)
++    expect(page.get_by_role("list", name="Bought")).to_contain_text("Milk")
++    # ... and no checkbox exists anywhere on his page (US-04.6).
++    expect(page.get_by_role("checkbox")).to_have_count(0)
+\ No newline at end of file
