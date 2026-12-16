@@ -1,0 +1,3177 @@
+diff --git a/.gitignore b/.gitignore
+index 61739e1..8db155f 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,3 +3,12 @@ dist/
+ *.db
+ __pycache__/
+ .pytest_cache/
++.venv/
++venv/
++*.egg-info/
++.env*
++.DS_Store
++*.tmp
++*.swp
++.vscode/
++.idea/
+diff --git a/app/db.py b/app/db.py
+index 7efefeb..96f53e0 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -12,3 +12,61 @@ def get_db() -> sqlite3.Connection:
+     conn.row_factory = sqlite3.Row
+     conn.execute("PRAGMA foreign_keys = ON")
+     return conn
++
++
++def init_db() -> None:
++    """Create all tables if they do not exist yet (idempotent, run at startup)."""
++    conn = get_db()
++    try:
++        conn.executescript(
++            """
++            CREATE TABLE IF NOT EXISTS users (
++                id INTEGER PRIMARY KEY AUTOINCREMENT,
++                name TEXT NOT NULL,
++                token TEXT NOT NULL UNIQUE
++            );
++
++            CREATE TABLE IF NOT EXISTS lists (
++                id TEXT PRIMARY KEY,
++                title TEXT NOT NULL,
++                owner_id INTEGER NOT NULL REFERENCES users(id),
++                created_at TEXT NOT NULL
++            );
++
++            CREATE TABLE IF NOT EXISTS list_members (
++                list_id TEXT NOT NULL REFERENCES lists(id),
++                user_id INTEGER NOT NULL REFERENCES users(id),
++                PRIMARY KEY (list_id, user_id)
++            );
++
++            CREATE TABLE IF NOT EXISTS items (
++                id INTEGER PRIMARY KEY AUTOINCREMENT,
++                list_id TEXT NOT NULL REFERENCES lists(id),
++                author_id INTEGER NOT NULL REFERENCES users(id),
++                name TEXT NOT NULL,
++                name_key TEXT NOT NULL,
++                quantity INTEGER NOT NULL DEFAULT 1,
++                note TEXT NULL,
++                bought INTEGER NOT NULL DEFAULT 0,
++                created_at TEXT NOT NULL
++            );
++
++            CREATE TABLE IF NOT EXISTS trips (
++                id INTEGER PRIMARY KEY AUTOINCREMENT,
++                list_id TEXT NOT NULL REFERENCES lists(id),
++                finished_at TEXT NOT NULL
++            );
++
++            CREATE TABLE IF NOT EXISTS trip_items (
++                id INTEGER PRIMARY KEY AUTOINCREMENT,
++                trip_id INTEGER NOT NULL REFERENCES trips(id),
++                name TEXT NOT NULL,
++                quantity INTEGER NOT NULL,
++                note TEXT NULL,
++                author_name TEXT NOT NULL
++            );
++            """
++        )
++        conn.commit()
++    finally:
++        conn.close()
+diff --git a/app/main.py b/app/main.py
+index b5f0731..35cd518 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -9,6 +9,7 @@ from fastapi import FastAPI
+ from fastapi.responses import FileResponse
+ from fastapi.staticfiles import StaticFiles
+ 
++from app.db import init_db
+ from app.routes import router
+ 
+ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+@@ -16,6 +17,16 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+ app = FastAPI()
+ app.include_router(router)
+ 
++# Create tables once at import time as well: TestClient(app) without a context
++# manager does not trigger startup events, and the tables must exist either way.
++init_db()
++
++
++@app.on_event("startup")
++def on_startup() -> None:
++    # Tables are created at startup if they do not exist yet (idempotent).
++    init_db()
++
+ 
+ @app.get("/", include_in_schema=False)
+ def index():
+diff --git a/app/routes.py b/app/routes.py
+index 3f173cf..ab055fa 100644
+--- a/app/routes.py
++++ b/app/routes.py
+@@ -1,9 +1,524 @@
+ """API routes. Paths are relative to the /api prefix: @router.post("/users") serves POST /api/users."""
+ 
+-from fastapi import APIRouter
++import secrets
++import sqlite3
++from datetime import datetime, timezone
++from typing import Annotated
+ 
+-from app.db import get_db  # noqa: F401
++from fastapi import APIRouter, Depends, Header, HTTPException, Response
++from pydantic import BaseModel, Field, field_validator
++
++from app.db import get_db
+ 
+ router = APIRouter(prefix="/api")
+ 
++
++# ---------------------------------------------------------------------------
++# Input models (contracts/api.md, research R6)
++# ---------------------------------------------------------------------------
++
++
++def _strip_before(value):
++    return value.strip() if isinstance(value, str) else value
++
++
++class UserCreate(BaseModel):
++    name: str = Field(min_length=1, max_length=40)
++
++    @field_validator("name", mode="before")
++    @classmethod
++    def strip_name(cls, value):
++        return _strip_before(value)
++
++
++class ListCreate(BaseModel):
++    title: str = Field(min_length=1, max_length=60)
++
++    @field_validator("title", mode="before")
++    @classmethod
++    def strip_title(cls, value):
++        return _strip_before(value)
++
++
++class ItemCreate(BaseModel):
++    name: str = Field(min_length=1, max_length=100)
++    quantity: int = Field(1, ge=1, le=99)
++    note: str | None = Field(None, max_length=200)
++
++    @field_validator("name", mode="before")
++    @classmethod
++    def strip_name(cls, value):
++        return _strip_before(value)
++
++
++class ItemPatch(BaseModel):
++    name: str | None = Field(None, min_length=1, max_length=100)
++    quantity: int | None = Field(None, ge=1, le=99)
++    note: str | None = Field(None, max_length=200)
++
++    @field_validator("name", mode="before")
++    @classmethod
++    def strip_name(cls, value):
++        return _strip_before(value)
++
++
++class BoughtUpdate(BaseModel):
++    bought: bool
++
++
++# ---------------------------------------------------------------------------
++# Helpers (research R3-R7)
++# ---------------------------------------------------------------------------
++
++
++def now_iso() -> str:
++    """ISO 8601 in UTC, e.g. 2026-12-16T18:30:00.123456+00:00 (research R4)."""
++    return datetime.now(timezone.utc).isoformat()
++
++
++def get_current_user(authorization: Annotated[str | None, Header()] = None) -> dict:
++    """Bearer-token auth: missing/unknown token -> 401 (research R7)."""
++    if not authorization or not authorization.startswith("Bearer "):
++        raise HTTPException(status_code=401, detail="Требуется заголовок Authorization: Bearer <token>")
++    token = authorization[len("Bearer "):].strip()
++    conn = get_db()
++    try:
++        row = conn.execute("SELECT id, name, token FROM users WHERE token = ?", (token,)).fetchone()
++    finally:
++        conn.close()
++    if row is None:
++        raise HTTPException(status_code=401, detail="Неизвестный токен")
++    return dict(row)
++
++
++def get_list_row(conn: sqlite3.Connection, list_id: str) -> sqlite3.Row | None:
++    return conn.execute("SELECT * FROM lists WHERE id = ?", (list_id,)).fetchone()
++
++
++def check_list_member(conn: sqlite3.Connection, list_row: sqlite3.Row | None, user: dict) -> None:
++    """404 if the list does not exist, 403 if the user is neither shopper nor member."""
++    if list_row is None:
++        raise HTTPException(status_code=404, detail="Список не найден")
++    if list_row["owner_id"] != user["id"]:
++        member = conn.execute(
++            "SELECT 1 FROM list_members WHERE list_id = ? AND user_id = ?",
++            (list_row["id"], user["id"]),
++        ).fetchone()
++        if member is None:
++            raise HTTPException(status_code=403, detail="Нет доступа к списку")
++
++
++def check_shopper(list_row: sqlite3.Row | None, user: dict) -> None:
++    """Only the shopper (list owner) may perform the action."""
++    if list_row is None:
++        raise HTTPException(status_code=404, detail="Список не найден")
++    if list_row["owner_id"] != user["id"]:
++        raise HTTPException(status_code=403, detail="Действие доступно только шопперу списка")
++
++
++def serialize_list(list_row: sqlite3.Row) -> dict:
++    return {
++        "id": list_row["id"],
++        "title": list_row["title"],
++        "owner_id": list_row["owner_id"],
++        "owner_name": list_row["owner_name"],
++    }
++
++
++def list_row_with_owner(conn: sqlite3.Connection, list_row: sqlite3.Row) -> sqlite3.Row:
++    owner = conn.execute("SELECT name FROM users WHERE id = ?", (list_row["owner_id"],)).fetchone()
++    row = dict(list_row)
++    row["owner_name"] = owner["name"] if owner else None
++    return row
++
++
++def serialize_item(item_row: sqlite3.Row) -> dict:
++    """Item as in contracts/api.md; `bought` as bool, `name_key` is not exposed."""
++    return {
++        "id": item_row["id"],
++        "name": item_row["name"],
++        "quantity": item_row["quantity"],
++        "note": item_row["note"],
++        "author_id": item_row["author_id"],
++        "author_name": item_row["author_name"],
++        "created_at": item_row["created_at"],
++        "bought": bool(item_row["bought"]),
++    }
++
++
++def fetch_items(conn: sqlite3.Connection, list_id: str) -> list[dict]:
++    rows = conn.execute(
++        """
++        SELECT i.*, u.name AS author_name
++        FROM items i JOIN users u ON u.id = i.author_id
++        WHERE i.list_id = ?
++        ORDER BY i.rowid
++        """,
++        (list_id,),
++    ).fetchall()
++    return [serialize_item(row) for row in rows]
++
++
++def get_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | None:
++    return conn.execute(
++        """
++        SELECT i.*, u.name AS author_name
++        FROM items i JOIN users u ON u.id = i.author_id
++        WHERE i.id = ?
++        """,
++        (item_id,),
++    ).fetchone()
++
++
++Current = Annotated[dict, Depends(get_current_user)]
++
+ # API routes go here, or in more modules in app/ included from app/main.py.
++
++
++# ---------------------------------------------------------------------------
++# US-01: пользователи и общие списки (эндпоинты 1–6 contracts/api.md)
++# ---------------------------------------------------------------------------
++
++
++@router.post("/users", status_code=201)
++def create_user(body: UserCreate) -> dict:
++    """1. Регистрация по имени: 201 {id, name, token}; токен случайный ≥ 16 символов (R1)."""
++    token = secrets.token_urlsafe(16)
++    conn = get_db()
++    try:
++        cur = conn.execute("INSERT INTO users (name, token) VALUES (?, ?)", (body.name, token))
++        conn.commit()
++        return {"id": cur.lastrowid, "name": body.name, "token": token}
++    finally:
++        conn.close()
++
++
++@router.get("/me")
++def me(user: Current) -> dict:
++    """2. Текущий пользователь: 200 {id, name}."""
++    return {"id": user["id"], "name": user["name"]}
++
++
++@router.post("/lists", status_code=201)
++def create_list(body: ListCreate, user: Current) -> dict:
++    """3. Создать список: ID ≥ 8 символов с повтором при коллизии (R2); шоппер — текущий пользователь."""
++    conn = get_db()
++    try:
++        while True:
++            list_id = secrets.token_urlsafe(8)
++            try:
++                conn.execute(
++                    "INSERT INTO lists (id, title, owner_id, created_at) VALUES (?, ?, ?, ?)",
++                    (list_id, body.title, user["id"], now_iso()),
++                )
++                break
++            except sqlite3.IntegrityError:
++                continue  # теоретическая коллизия — повторная генерация
++        conn.commit()
++        row = get_list_row(conn, list_id)
++        return serialize_list(list_row_with_owner(conn, row))
++    finally:
++        conn.close()
++
++
++@router.get("/lists")
++def my_lists(user: Current) -> list[dict]:
++    """4. Мои списки: созданные или присоединённые, в порядке создания (R5)."""
++    conn = get_db()
++    try:
++        rows = conn.execute(
++            """
++            SELECT l.*, u.name AS owner_name
++            FROM lists l JOIN users u ON u.id = l.owner_id
++            WHERE l.owner_id = ?
++               OR l.id IN (SELECT list_id FROM list_members WHERE user_id = ?)
++            ORDER BY l.rowid
++            """,
++            (user["id"], user["id"]),
++        ).fetchall()
++        return [serialize_list(row) for row in rows]
++    finally:
++        conn.close()
++
++
++@router.post("/lists/{list_id}/join")
++def join_list(list_id: str, user: Current) -> dict:
++    """5. Присоединиться: идемпотентно (INSERT OR IGNORE); свой список и повтор — 200."""
++    conn = get_db()
++    try:
++        row = get_list_row(conn, list_id)
++        if row is None:
++            raise HTTPException(status_code=404, detail="Список не найден")
++        conn.execute(
++            "INSERT OR IGNORE INTO list_members (list_id, user_id) VALUES (?, ?)",
++            (list_id, user["id"]),
++        )
++        conn.commit()
++        return serialize_list(list_row_with_owner(conn, row))
++    finally:
++        conn.close()
++
++
++@router.get("/lists/{list_id}")
++def list_detail(list_id: str, user: Current) -> dict:
++    """6. Список с участниками: сначала шоппер, затем участники в порядке присоединения."""
++    conn = get_db()
++    try:
++        row = get_list_row(conn, list_id)
++        check_list_member(conn, row, user)
++        detail = serialize_list(list_row_with_owner(conn, row))
++        members = [{"id": row["owner_id"], "name": detail["owner_name"]}]
++        rows = conn.execute(
++            """
++            SELECT u.id, u.name
++            FROM list_members m JOIN users u ON u.id = m.user_id
++            WHERE m.list_id = ? AND m.user_id != ?
++            ORDER BY m.rowid
++            """,
++            (list_id, row["owner_id"]),
++        ).fetchall()
++        members.extend({"id": r["id"], "name": r["name"]} for r in rows)
++        detail["members"] = members
++        return detail
++    finally:
++        conn.close()
++
++
++# ---------------------------------------------------------------------------
++# US-02: товары в списке (эндпоинты 7–8 contracts/api.md)
++# ---------------------------------------------------------------------------
++
++
++@router.get("/lists/{list_id}/items")
++def list_items(list_id: str, user: Current) -> list[dict]:
++    """7. Товары списка от всех авторов в порядке создания (R5)."""
++    conn = get_db()
++    try:
++        row = get_list_row(conn, list_id)
++        check_list_member(conn, row, user)
++        return fetch_items(conn, list_id)
++    finally:
++        conn.close()
++
++
++@router.post("/lists/{list_id}/items")
++def add_item(list_id: str, body: ItemCreate, user: Current, response: Response) -> dict:
++    """8. Добавить товар от текущего пользователя; дубликаты сливаются (FR-021/022, R3).
++
++    201 — создан новый товар; 200 — слит с некупленным товаром того же автора.
++    """
++    conn = get_db()
++    try:
++        row = get_list_row(conn, list_id)
++        check_list_member(conn, row, user)
++        name_key = body.name.strip().lower()  # вычисляется в Python (R3)
++        # слияние только с некупленным товаром того же автора; купленные и чужие — никогда
++        existing = conn.execute(
++            "SELECT * FROM items WHERE list_id = ? AND author_id = ? AND bought = 0 AND name_key = ?",
++            (list_id, user["id"], name_key),
++        ).fetchone()
++        if existing is not None:
++            quantity = min(existing["quantity"] + body.quantity, 99)  # не больше 99
++            conn.execute("UPDATE items SET quantity = ? WHERE id = ?", (quantity, existing["id"]))  # note не меняется
++            conn.commit()
++            response.status_code = 200
++            return serialize_item(get_item_row(conn, existing["id"]))
++        cur = conn.execute(
++            """
++            INSERT INTO items (list_id, author_id, name, name_key, quantity, note, bought, created_at)
++            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
++            """,
++            (list_id, user["id"], body.name, name_key, body.quantity, body.note, now_iso()),
++        )
++        conn.commit()
++        response.status_code = 201
++        return serialize_item(get_item_row(conn, cur.lastrowid))
++    finally:
++        conn.close()
++
++
++# ---------------------------------------------------------------------------
++# US-03: изменение и удаление своих товаров (эндпоинты 9–10 contracts/api.md)
++# ---------------------------------------------------------------------------
++
++
++def _get_own_item(conn: sqlite3.Connection, item_id: int, user: dict) -> sqlite3.Row:
++    """404 if the item does not exist, 403 if the user is not its author."""
++    item_row = get_item_row(conn, item_id)
++    if item_row is None:
++        raise HTTPException(status_code=404, detail="Товар не найден")
++    if item_row["author_id"] != user["id"]:
++        raise HTTPException(status_code=403, detail="Менять и удалять может только автор товара")
++    return item_row
++
++
++@router.patch("/items/{item_id}")
++def patch_item(item_id: int, body: ItemPatch, user: Current) -> dict:
++    """9. Частичное изменение своего товара; отсутствующие поля не меняются (R6)."""
++    conn = get_db()
++    try:
++        _get_own_item(conn, item_id, user)
++        updates = body.model_dump(exclude_unset=True)  # "note": null отличается от отсутствующего
++        if updates:
++            set_clause = ", ".join(f"{field} = ?" for field in updates)
++            values = list(updates.values())
++            if "name" in updates:
++                # name_key пересчитываем, но в PATCH-слиянии он не участвует
++                conn.execute(f"UPDATE items SET name_key = ? WHERE id = ?", (updates["name"].strip().lower(), item_id))
++            conn.execute(f"UPDATE items SET {set_clause} WHERE id = ?", (*values, item_id))
++            conn.commit()
++        return serialize_item(get_item_row(conn, item_id))
++    finally:
++        conn.close()
++
++
++@router.delete("/items/{item_id}", status_code=204)
++def delete_item(item_id: int, user: Current) -> None:
++    """10. Удалить свой товар: 204, пустое тело."""
++    conn = get_db()
++    try:
++        _get_own_item(conn, item_id, user)
++        conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
++        conn.commit()
++        return None
++    finally:
++        conn.close()
++
++
++# ---------------------------------------------------------------------------
++# US-04: шоппер отмечает купленное (эндпоинт 11 contracts/api.md)
++# ---------------------------------------------------------------------------
++
++
++@router.put("/items/{item_id}/bought")
++def set_bought(item_id: int, body: BoughtUpdate, user: Current) -> dict:
++    """11. Отметка купленного: только шоппер списка товара, для любого товара в нём."""
++    conn = get_db()
++    try:
++        item_row = get_item_row(conn, item_id)
++        if item_row is None:
++            raise HTTPException(status_code=404, detail="Товар не найден")
++        list_row = get_list_row(conn, item_row["list_id"])
++        check_shopper(list_row, user)
++        conn.execute("UPDATE items SET bought = ? WHERE id = ?", (int(body.bought), item_id))
++        conn.commit()
++        return serialize_item(get_item_row(conn, item_id))
++    finally:
++        conn.close()
++
++
++# ---------------------------------------------------------------------------
++# US-05: завершение похода (эндпоинты 12–13 contracts/api.md, атомарность — R8)
++# ---------------------------------------------------------------------------
++
++
++def serialize_trip(conn: sqlite3.Connection, trip_row: sqlite3.Row) -> dict:
++    items = conn.execute(
++        "SELECT name, quantity, note, author_name FROM trip_items WHERE trip_id = ? ORDER BY rowid",
++        (trip_row["id"],),
++    ).fetchall()
++    return {
++        "id": trip_row["id"],
++        "finished_at": trip_row["finished_at"],
++        "items": [dict(item) for item in items],
++    }
++
++
++@router.post("/lists/{list_id}/trips", status_code=201)
++def finish_trip(list_id: str, user: Current) -> dict:
++    """12. Завершить поход: купленные товары фиксируются в походе и уходят из списка."""
++    conn = get_db()
++    try:
++        list_row = get_list_row(conn, list_id)
++        check_shopper(list_row, user)
++        bought = conn.execute(
++            """
++            SELECT i.id, i.name, i.quantity, i.note, u.name AS author_name
++            FROM items i JOIN users u ON u.id = i.author_id
++            WHERE i.list_id = ? AND i.bought = 1
++            ORDER BY i.rowid
++            """,
++            (list_id,),
++        ).fetchall()
++        if not bought:
++            conn.rollback()
++            raise HTTPException(status_code=409, detail="Нет купленных товаров")
++        cur = conn.execute(
++            "INSERT INTO trips (list_id, finished_at) VALUES (?, ?)", (list_id, now_iso())
++        )
++        trip_id = cur.lastrowid
++        for item in bought:
++            conn.execute(
++                "INSERT INTO trip_items (trip_id, name, quantity, note, author_name) VALUES (?, ?, ?, ?, ?)",
++                (trip_id, item["name"], item["quantity"], item["note"], item["author_name"]),
++            )
++            conn.execute("DELETE FROM items WHERE id = ?", (item["id"],))
++        conn.commit()
++        trip_row = conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone()
++        return serialize_trip(conn, trip_row)
++    except Exception:
++        conn.rollback()
++        raise
++    finally:
++        conn.close()
++
++
++@router.get("/lists/{list_id}/trips")
++def list_trips(list_id: str, user: Current) -> list[dict]:
++    """13. История походов: новые первыми (ORDER BY id DESC)."""
++    conn = get_db()
++    try:
++        list_row = get_list_row(conn, list_id)
++        check_list_member(conn, list_row, user)
++        rows = conn.execute(
++            "SELECT * FROM trips WHERE list_id = ? ORDER BY id DESC", (list_id,)
++        ).fetchall()
++        return [serialize_trip(conn, row) for row in rows]
++    finally:
++        conn.close()
++
++
++# ---------------------------------------------------------------------------
++# US-06: повтор товаров из похода (эндпоинт 14 contracts/api.md)
++# ---------------------------------------------------------------------------
++
++
++@router.post("/trips/{trip_id}/readd")
++def readd_trip(trip_id: int, user: Current) -> list[dict]:
++    """14. Добавить все товары похода в его список от имени текущего пользователя (FR-023)."""
++    conn = get_db()
++    try:
++        trip_row = conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone()
++        if trip_row is None:
++            raise HTTPException(status_code=404, detail="Поход не найден")
++        list_row = get_list_row(conn, trip_row["list_id"])
++        check_list_member(conn, list_row, user)
++        trip_items = conn.execute(
++            "SELECT name, quantity, note FROM trip_items WHERE trip_id = ? ORDER BY rowid",
++            (trip_id,),
++        ).fetchall()
++        for item in trip_items:
++            name = item["name"]
++            name_key = name.strip().lower()
++            quantity = item["quantity"]
++            note = item["note"]
++            existing = conn.execute(
++                "SELECT * FROM items WHERE list_id = ? AND author_id = ? AND bought = 0 AND name_key = ?",
++                (trip_row["list_id"], user["id"], name_key),
++            ).fetchone()
++            if existing is not None:
++                # правило слияния: количество растёт (не больше 99), заметка не меняется
++                merged = min(existing["quantity"] + quantity, 99)
++                conn.execute("UPDATE items SET quantity = ? WHERE id = ?", (merged, existing["id"]))
++            else:
++                conn.execute(
++                    """
++                    INSERT INTO items (list_id, author_id, name, name_key, quantity, note, bought, created_at)
++                    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
++                    """,
++                    (trip_row["list_id"], user["id"], name, name_key, quantity, note, now_iso()),
++                )
++        conn.commit()
++        return fetch_items(conn, trip_row["list_id"])
++    finally:
++        conn.close()
+\ No newline at end of file
+diff --git a/specs/001-us-00/checklists/requirements.md b/specs/001-us-00/checklists/requirements.md
+new file mode 100644
+index 0000000..6b07de8
+--- /dev/null
++++ b/specs/001-us-00/checklists/requirements.md
+@@ -0,0 +1,37 @@
++# Specification Quality Checklist: Семейный список покупок (US-01..US-06)
++
++**Purpose**: Validate specification completeness and quality before proceeding to planning
++**Created**: 2026-12-16
++**Feature**: [spec.md](../spec.md)
++
++## Content Quality
++
++- [x] No implementation details (languages, frameworks, APIs)
++- [x] Focused on user value and business needs
++- [x] Written for non-technical stakeholders
++- [x] All mandatory sections completed
++
++## Requirement Completeness
++
++- [x] No [NEEDS CLARIFICATION] markers remain
++- [x] Requirements are testable and unambiguous
++- [x] Success criteria are measurable
++- [x] Success criteria are technology-agnostic (no implementation details)
++- [x] All acceptance scenarios are defined
++- [x] Edge cases are identified
++- [x] Scope is clearly bounded
++- [x] Dependencies and assumptions identified
++
++## Feature Readiness
++
++- [x] All functional requirements have clear acceptance criteria
++- [x] User scenarios cover primary flows
++- [x] Feature meets measurable outcomes defined in Success Criteria
++- [x] No implementation details leak into specification
++
++## Notes
++
++- Пункт «No implementation details (languages, frameworks, APIs)» отмечен по constitution, статья I: `stories/CONTRACT.md` и stories — источник истины и задают требуемые пути API, HTTP-коды, имена полей JSON и подписи интерфейса, которые переносит в спеку команда `/speckit.specify`. Языковые детали (FastAPI, pydantic, sqlite3 и т.п.) в спеку намеренно не включены; в спеке зафиксированы только контракты поведения из stories.
++- Все 42 критерия приёмки US-01.1–US-06.6 покрыты acceptance scenarios или functional requirements; расхождений между stories и спекой нет.
++- Ни один аспект не оставлен без ответа: маркеров [NEEDS CLARIFICATION] нет, допущения записаны в разделе Assumptions.
++- Прогон неинтерактивный, вопросов к пользователю нет.
+\ No newline at end of file
+diff --git a/specs/001-us-00/contracts/api.md b/specs/001-us-00/contracts/api.md
+new file mode 100644
+index 0000000..341f50b
+--- /dev/null
++++ b/specs/001-us-00/contracts/api.md
+@@ -0,0 +1,155 @@
++# Contract: REST API «Семейный список покупок»
++
++**Branch**: `001-us-00` | **Date**: 2026-12-16
++
++Все эндпоинты — под префиксом `/api`, обмен JSON (по `stories/CONTRACT.md`). Пути, коды, имена полей и подписи перенесены из `stories/US-00.md` и `specs/001-us-00/spec.md` один в один.
++
++## Общие правила
++
++- **Аутентификация**: все эндпоинты, кроме `POST /api/users`, требуют заголовок `Authorization: Bearer <token>`. Без токена или с неизвестным токеном — `401`.
++- **Порядок кодов ошибок**: ресурс не найден — `404`; существует, но пользователь не шоппер и не участник его списка — `403` (для действий автора/шоппера — «не автор»/«не шоппер» — `403`); некорректный ввод — `422`.
++- **Формат ошибок**: тело FastAPI `{"detail": ...}` (дополнительно к коду); тесты рассчитывают на коды.
++- **Время**: строки ISO 8601 в UTC (например `2026-12-16T18:30:00.123456+00:00`).
++- **Дополнительные поля** в ответах допустимы — тесты лишние поля игнорируют.
++- **Обрезка**: `name`, `title` обрезаются по краям до валидации.
++- **Статика**: `GET /` отдаёт `static/index.html` (уже реализовано в `app/main.py`); `/static/*` — статические файлы.
++
++## Схемы ответов
++
++```jsonc
++// UserRegistration — ответ POST /api/users
++{ "id": 1, "name": "Анна", "token": "s3cret-t0ken-string-22ch" }
++
++// Me — ответ GET /api/me
++{ "id": 1, "name": "Анна" }
++
++// List — список покупок
++{ "id": "abC12XY-_9",        // строка ≥ 8 символов, URL-safe, случайная
++  "title": "Продукты",
++  "owner_id": 1,             // шоппер
++  "owner_name": "Анна" }
++
++// ListDetail — GET /api/lists/{id}: List плюс members
++{ ...List,
++  "members": [ { "id": 1, "name": "Анна" },   // сначала шоппер
++               { "id": 2, "name": "Боб" } ] } // затем участники в порядке присоединения
++
++// Item — товар
++{ "id": 10,
++  "name": "Молоко",          // 1–100 символов, обрезано
++  "quantity": 3,             // 1–99
++  "note": "на завтра",       // ≤ 200 символов или null
++  "author_id": 2,
++  "author_name": "Боб",
++  "created_at": "2026-12-16T18:00:00.000000+00:00",
++  "bought": false }          // bool; у нового товара false
++
++// Trip — поход
++{ "id": 3,
++  "finished_at": "2026-12-16T19:00:00.000000+00:00",
++  "items": [ { "name": "Молоко", "quantity": 2, "note": null, "author_name": "Боб" } ] }
++```
++
++## Эндпоинты
++
++### 1. `POST /api/users` — регистрация (без токена)
++
++- Тело: `{ "name": string }`. Имя после обрезки 1–40 символов, иначе `422` (в том числе при отсутствии/пустом имени).
++- `201` → `UserRegistration`: токен случайный, ≥ 16 символов.
++- Коды: `201`, `422`.
++
++### 2. `GET /api/me` — текущий пользователь
++
++- `200` → `Me`. Коды: `200`, `401`.
++
++### 3. `POST /api/lists` — создать список
++
++- Тело: `{ "title": string }`. Название после обрезки 1–60 символов, иначе `422`.
++- `201` → `List`; шоппер (`owner_id`) — текущий пользователь; `id` — строка ≥ 8 символов.
++- Коды: `201`, `401`, `422`.
++
++### 4. `GET /api/lists` — мои списки
++
++- `200` → массив `List`: списки, которые текущий пользователь создал или к которым присоединился, **в порядке создания**.
++- Коды: `200`, `401`.
++
++### 5. `POST /api/lists/{id}/join` — присоединиться
++
++- `200` → `List`. Повторное присоединение и присоединение к своему списку — `200`, ничего не меняется.
++- Коды: `200`, `401`, `404` (список не найден).
++
++### 6. `GET /api/lists/{id}` — список с участниками
++
++- `200` → `ListDetail` (`members`: сначала шоппер, затем участники в порядке присоединения, без дублей).
++- Коды: `200`, `401`, `403` (не шоппер и не участник), `404`.
++
++### 7. `GET /api/lists/{id}/items` — товары списка
++
++- `200` → массив `Item` от всех авторов **в порядке создания**. Читать могут шоппер и участники.
++- Коды: `200`, `401`, `403`, `404`.
++
++### 8. `POST /api/lists/{id}/items` — добавить товар (или слить)
++
++- Тело: `{ "name": string, "quantity": int?, "note": string? }` (`quantity` по умолчанию 1, `note` по умолчанию `null`).
++  - `name` после обрезки 1–100 символов, иначе `422`;
++  - `quantity` — целое 1–99; `0`, `100`, `1.5`, `"abc"` — `422`;
++  - `note` ≤ 200 символов, иначе `422`.
++- **Слияние (FR-021/022)**: если у текущего пользователя в этом списке есть **некупленный** товар с тем же `name` (без учёта регистра, после обрезки краёв) — новый товар не создаётся: количество увеличивается на запрошенное (не больше 99), заметка не меняется, ответ `200` и `Item`. Иначе создаётся товар (автор — текущий пользователь), ответ `201` и `Item`.
++- Коды: `200` (слияние), `201` (создан), `401`, `403`, `404`, `422`.
++
++### 9. `PATCH /api/items/{id}` — изменить свой товар
++
++- Тело: любые из полей `"name"`, `"quantity"`, `"note"`. Поля, отсутствующие в теле, не меняются; `"note": null` очищает заметку. Проверки как в эндпоинте 8 (`422`).
++- Менять может **только автор**; все остальные, включая шоппера, — `403`; товар не найден — `404`.
++- `200` → изменённый `Item`. Коды: `200`, `401`, `403`, `404`, `422`.
++
++### 10. `DELETE /api/items/{id}` — удалить свой товар
++
++- Удалять может **только автор**; остальные (включая шоппера) — `403`; товар не найден — `404`.
++- `204` (пустое тело). Коды: `204`, `401`, `403`, `404`.
++
++### 11. `PUT /api/items/{id}/bought` — отметка купленного
++
++- Тело: `{ "bought": bool }`; `"maybe"` — `422`. Устанавливает флаг, `200` → `Item`.
++- Может только **шоппер** списка товара — для любого товара в нём; остальные — `403`; товар не найден — `404`.
++- Коды: `200`, `401`, `403`, `404`, `422`.
++
++### 12. `POST /api/lists/{id}/trips` — завершить поход
++
++- Каждый **купленный** товар списка становится товаром нового похода (снимок: `name`, `quantity`, `note`, `author_name`, зафиксированный в момент похода) и удаляется из списка; некупленные остаются. Атомарно.
++- Только шоппер; участники — `403`; список не найден — `404`.
++- Если купленных товаров нет — `409`, ничего не меняется, поход не появляется.
++- `201` → `Trip`. Коды: `201`, `401`, `403`, `404`, `409`.
++
++### 13. `GET /api/lists/{id}/trips` — история походов
++
++- `200` → массив `Trip`, **новые первыми**. Читать могут шоппер и участники.
++- Коды: `200`, `401`, `403`, `404`.
++
++### 14. `POST /api/trips/{id}/readd` — добавить товары похода снова
++
++- Добавляет все товары похода в его список как товары **текущего пользователя**, с количеством и заметкой из похода, по правилу слияния (эндпоинт 8); товары похода при этом не меняются.
++- Могут шоппер и участники списка похода; остальные — `403`; поход не найден — `404`.
++- `200` → массив всех товаров списка, как `GET /api/lists/{id}/items`.
++- Коды: `200`, `401`, `403`, `404`.
++
++## Сводная таблица
++
++| # | Метод и путь | Токен | Успех | Ошибки |
++|---|--------------|-------|-------|--------|
++| 1 | POST /api/users | не нужен | 201 | 422 |
++| 2 | GET /api/me | да | 200 | 401 |
++| 3 | POST /api/lists | да | 201 | 401, 422 |
++| 4 | GET /api/lists | да | 200 | 401 |
++| 5 | POST /api/lists/{id}/join | да | 200 | 401, 404 |
++| 6 | GET /api/lists/{id} | да | 200 | 401, 403, 404 |
++| 7 | GET /api/lists/{id}/items | да | 200 | 401, 403, 404 |
++| 8 | POST /api/lists/{id}/items | да | 201 / 200 (слияние) | 401, 403, 404, 422 |
++| 9 | PATCH /api/items/{id} | да | 200 | 401, 403, 404, 422 |
++| 10 | DELETE /api/items/{id} | да | 204 | 401, 403, 404 |
++| 11 | PUT /api/items/{id}/bought | да | 200 | 401, 403, 404, 422 |
++| 12 | POST /api/lists/{id}/trips | да | 201 | 401, 403, 404, 409 |
++| 13 | GET /api/lists/{id}/trips | да | 200 | 401, 403, 404 |
++| 14 | POST /api/trips/{id}/readd | да | 200 | 401, 403, 404 |
++
++Соответствие stories: 1–6 — US-01; 7–8 — US-02 и US-06 (слияние); 9–10 — US-03; 11 — US-04; 12–13 — US-05; 8 (слияние) и 14 — US-06.
+\ No newline at end of file
+diff --git a/specs/001-us-00/contracts/ui.md b/specs/001-us-00/contracts/ui.md
+new file mode 100644
+index 0000000..6e49e6a
+--- /dev/null
++++ b/specs/001-us-00/contracts/ui.md
+@@ -0,0 +1,88 @@
++# Contract: интерфейс «Семейный список покупок»
++
++**Branch**: `001-us-00` | **Date**: 2026-12-16
++
++Одна страница `static/index.html` + `static/app.js` + `static/style.css`, отдаётся по `GET /`, рендерит в `<main id="app">`. Правила из `stories/CONTRACT.md` и FR-024..FR-034 спеки.
++
++## Общие правила
++
++- **Токен**: `localStorage` под ключом `shopping_token`. Есть токен — пользователь вошёл; нет — состояние регистрации.
++- **Точные подписи**: поля, кнопки и названия списков — дословно как в stories (ниже в кавычках).
++- **Доступные имена**: у каждого поля есть `<label>` (или `aria-label`); у каждого именованного списка — `aria-label` со значением из таблицы элементов. Тесты ищут элементы по доступному имени и роли.
++- **Без перезагрузки**: после любого действия страница обновляется перерисовкой DOM, без полной перезагрузки.
++- **Ошибки API** показываются пользователю текстом без поломки состояния (401 при действии — возврат к состоянию регистрации).
++
++## Состояния страницы
++
++### S1. Без токена (US-01, FR-024)
++
++| Элемент | Роль/тип | Доступное имя |
++|---------|----------|---------------|
++| поле ввода имени | `input` + `label` | «Ваше имя» |
++| кнопка | `button` | «Начать» |
++
++«Начать» → `POST /api/users {"name": ...}` → токен сохраняется в `localStorage` → переход в S2. При `422` — сообщение об ошибке, состояние сохраняется.
++
++### S2. Вошедший пользователь (US-01, FR-025)
++
++| Элемент | Доступное имя |
++|---------|---------------|
++| своё имя (текст) | — |
++| поле «Название списка» + кнопка «Создать список» | «Название списка», «Создать список» |
++| поле «ID списка» + кнопка «Присоединиться» | «ID списка», «Присоединиться» |
++| список «Мои списки» (`aria-label="Мои списки"`) | «Мои списки» |
++
++- «Мои списки» — элементы из `GET /api/lists` (в порядке создания); на каждый список: его название и кнопка «Открыть».
++- «Создать список» → `POST /api/lists` → новый список появляется в «Мои списки» (US-01.6).
++- «Присоединиться» → `POST /api/lists/{id}/join` → список появляется в «Мои списки» (US-01.7).
++
++### S3. Открытый список (US-01..US-06)
++
++«Открыть» в «Мои списки» → `GET /api/lists/{id}` → переход в S3.
++
++**Шапка списка** (FR-026): название — заголовок; ID списка — текстом (копируемый шоппером).
++
++**Форма добавления** (FR-027, US-02):
++
++| Элемент | Доступное имя |
++|---------|---------------|
++| текстовое поле | «Товар» |
++| числовое поле, по умолчанию 1 | «Количество» |
++| текстовое поле | «Заметка» |
++| кнопка | «Добавить» |
++
++«Добавить» → `POST /api/lists/{id}/items` → товар появляется в «Купить» без перезагрузки; «Товар» и «Заметка» очищены, «Количество» = 1.
++
++**Секция «Купить»** (FR-028..FR-030, `aria-label="Купить"`, постоянный заголовок «Купить» — не название списка):
++
++- Один элемент на товар: название, имя автора, заметка (если есть).
++- Количество > 1 — `Молоко (3)`; количество 1 — `Молоко` (без «(1)»).
++- Кнопки **только у своих товаров** (автор = текущий пользователь): «Увеличить количество» (`PATCH quantity+1`), «Уменьшить количество» (`PATCH quantity-1`; **неактивна при количестве 1**), «Удалить» (`DELETE`; убирает товар из «Купить»).
++- Чекбокс у каждого товара **только у шоппера**: отметка → `PUT /api/items/{id}/bought {"bought": true}` — товар переносится в «Куплено»; снятие — обратно (US-04, FR-030). Участники чекбоксов не видят.
++
++**Секция «Куплено»** (`aria-label="Куплено"`, видна всем членам списка): товары с `bought = true`; чекбоксы — только у шоппера (US-04.6).
++
++**Кнопка «Завершить покупки»** (FR-031, только шоппер): `POST /api/lists/{id}/trips`; **неактивна, пока «Куплено» пуст**; после нажатия «Куплено» пуст и новый поход первым в «История» — без перезагрузки. Участники кнопку не видят.
++
++**Секция «История»** (FR-032/FR-033, видна всем членам списка, `aria-label="История"`): `GET /api/lists/{id}/trips`, новые первыми; один элемент на поход:
++
++- дата `finished_at` по UTC в виде `YYYY-MM-DD`;
++- число товаров с правильным окончанием: «1 товар», «2 товара», «5 товаров» (21 товар, 22 товара, 11 товаров, 12 товаров — правило склонения, research R11);
++- кнопка «Добавить снова» → `POST /api/trips/{id}/readd` → товары похода попадают в «Купить» без перезагрузки (US-06.6).
++
++## Persist-поведение
++
++- Токен в `localStorage`: после перезагрузки страницы пользователь остаётся вошедшим (US-01.6).
++- Все данные (списки, товары, отметки, походы) приходят с сервера (SQLite) и сохраняются между перезагрузками и перезапусками сервера (FR-034, US-02.5, US-03.5/03.6, US-04.4, US-05.6).
++
++## Соответствие stories
++
++| Состояние/элемент | Stories |
++|-------------------|---------|
++| S1 «Ваше имя»/«Начать» | US-01 (FR-024) |
++| S2 создание/присоединение/«Мои списки»/«Открыть» | US-01 (FR-025, FR-026) |
++| S3 форма «Товар»/«Количество»/«Заметка»/«Добавить», «Купить» | US-02 (FR-027, FR-028), US-06 (FR-021: одна строка при дубле) |
++| кнопки «Увеличить/Уменьшить количество», «Удалить» у своих товаров | US-03 (FR-029) |
++| чекбоксы шоппера, «Куплено» | US-04 (FR-030) |
++| «Завершить покупки», «История» с датой и склонением | US-05 (FR-031, FR-032) |
++| «Добавить снова» | US-06 (FR-033) |
+\ No newline at end of file
+diff --git a/specs/001-us-00/data-model.md b/specs/001-us-00/data-model.md
+new file mode 100644
+index 0000000..47a0244
+--- /dev/null
++++ b/specs/001-us-00/data-model.md
+@@ -0,0 +1,129 @@
++# Data Model: Семейный список покупок (US-01..US-06)
++
++**Branch**: `001-us-00` | **Date**: 2026-12-16 | **Plan**: [plan.md](./plan.md)
++
++Хранилище: SQLite (модуль `sqlite3`), файл из `SHOPPING_DB` (по умолчанию `shopping.db`). Таблицы создаются при запуске (`CREATE TABLE IF NOT EXISTS`). Ключи вставки (`INTEGER PRIMARY KEY AUTOINCREMENT` или `rowid`) задают порядок выдачи (см. research R5). Внешние ключи включены (`PRAGMA foreign_keys = ON` в `get_db()`).
++
++## Сущности
++
++### User (пользователь)
++
++Пользователь семьи без пароля; вход по имени, доступ — по секретному токену.
++
++| Поле | Тип в БД | Ограничения | Правила из stories |
++|------|----------|-------------|--------------------|
++| `id` | INTEGER PK AUTOINCREMENT | > 0 | выдаётся при регистрации (FR-001) |
++| `name` | TEXT NOT NULL | 1–40 символов после обрезки краёв | FR-002: обрезается по краям, пустое/отсутствующее/длиннее 40 — `422` |
++| `token` | TEXT NOT NULL UNIQUE | ≥ 16 символов, URL-safe | FR-003: случайный (`secrets.token_urlsafe(16)`, 22 символа); передаётся в заголовке `Authorization: Bearer <token>` |
++
++Связи: 1 User → много List (как шоппер), много ListMember (участие), много Item (авторство), много Trip (через список).
++
++### List (список покупок)
++
++Общий список с неугадываемым строковым ID; шоппер — создатель.
++
++| Поле | Тип в БД | Ограничения | Правила из stories |
++|------|----------|-------------|--------------------|
++| `id` | TEXT PK | ≥ 8 символов, допустим в URL | FR-008: случайный (`secrets.token_urlsafe(8)`, 11 символов), у двух списков разные |
++| `title` | TEXT NOT NULL | 1–60 символов после обрезки краёв | FR-007: обрезается по краям, пустое/длиннее 60 — `422` |
++| `owner_id` | INTEGER NOT NULL → User.id | FK | FR-007: шоппер — текущий пользователь при создании |
++| `created_at` | TEXT NOT NULL | ISO 8601 UTC | порядок создания фиксируется `rowid` (research R5); поле — для полноты |
++
++Связи: 1 List → много ListMember, много Item, много Trip.
++
++### ListMember (участие в списке)
++
++Промежуточная сущность «пользователь присоединился к списку».
++
++| Поле | Тип в БД | Ограничения | Правила из stories |
++|------|----------|-------------|--------------------|
++| `list_id` | TEXT NOT NULL → List.id | PK (составной с `user_id`) | FR-010 |
++| `user_id` | INTEGER NOT NULL → User.id | PK (составной с `list_id`) | FR-010 |
++
++Правила: составной PK запрещает дубли (US-01.5: повторное присоединение — `200`, участник не дублируется); порядок участников — `rowid` (шоппер первым, затем участники в порядке присоединения, FR-011). Шоппер в `list_members` не записывается — он определяется по `lists.owner_id`.
++
++### Item (товар / заявка)
++
++Заявка члена списка на покупку.
++
++| Поле | Тип в БД | Ограничения | Правила из stories |
++|------|----------|-------------|--------------------|
++| `id` | INTEGER PK AUTOINCREMENT | > 0 | FR-013 |
++| `list_id` | TEXT NOT NULL → List.id | FK | товар принадлежит списку |
++| `author_id` | INTEGER NOT NULL → User.id | FK | FR-013: автор — текущий пользователь |
++| `name` | TEXT NOT NULL | 1–100 символов после обрезки краёв | FR-014: обрезается по краям; пустое/длиннее 100 — `422`; регистр сохраняется как введён |
++| `name_key` | TEXT NOT NULL | `name.strip().lower()`, вычисляется в Python | FR-021: ключ слияния (research R3); в ответах не показывается |
++| `quantity` | INTEGER NOT NULL DEFAULT 1 | 1–99 | FR-014: `0`, `100`, `1.5`, `"abc"` — `422`; по умолчанию 1 |
++| `note` | TEXT NULL | ≤ 200 символов | FR-014: по умолчанию `NULL`; `note: null` в PATCH очищает; длиннее 200 — `422` |
++| `bought` | INTEGER NOT NULL DEFAULT 0 | 0/1, в ответах — bool | FR-015: у нового товара `false` |
++| `created_at` | TEXT NOT NULL | ISO 8601 UTC | FR-013; порядок выдачи — по `rowid` |
++
++Правила слияния (FR-021/FR-022): при `POST /api/lists/{id}/items` совпадение ищется по `(list_id, author_id, bought = 0, name_key)`; при совпадении количество увеличивается на запрошенное (не больше 99), `note` не меняется, ответ `200`; иначе новый товар, ответ `201`. Купленные товары и товары других авторов никогда не сливаются.
++
++### Trip (поход)
++
++Завершённая покупка списка; снимок купленных товаров.
++
++| Поле | Тип в БД | Ограничения | Правила из stories |
++|------|----------|-------------|--------------------|
++| `id` | INTEGER PK AUTOINCREMENT | > 0 | FR-019 |
++| `list_id` | TEXT NOT NULL → List.id | FK | поход принадлежит списку |
++| `finished_at` | TEXT NOT NULL | ISO 8601 UTC | FR-019; интерфейс показывает дату как `YYYY-MM-DD` (первые 10 символов) |
++
++Правила: создаётся только шоппером (`POST /api/lists/{id}/trips`); если купленных товаров нет — `409`, ничего не меняется (FR-019); чтение — шоппер и участники, новые первыми (`ORDER BY id DESC`, FR-020).
++
++### TripItem (товар похода)
++
++Снимок товара на момент завершения похода; возвращается в список через «Добавить снова».
++
++| Поле | Тип в БД | Ограничения | Правила из stories |
++|------|----------|-------------|--------------------|
++| `id` | INTEGER PK AUTOINCREMENT | > 0 | — |
++| `trip_id` | INTEGER NOT NULL → Trip.id | FK | — |
++| `name` | TEXT NOT NULL | — | FR-019: копируется из товара |
++| `quantity` | INTEGER NOT NULL | — | FR-019: копируется из товара |
++| `note` | TEXT NULL | — | FR-019: копируется из товара |
++| `author_name` | TEXT NOT NULL | — | FR-019/Assumptions: имя автора фиксируется в момент создания похода |
++
++Правила readd (FR-023): `POST /api/trips/{id}/readd` добавляет все товары похода в список похода как товары текущего пользователя (своё `name_key` пересчитывается), по правилу слияния FR-021; ответ — все товары списка. Могут шоппер и участники; остальные — `403`; поход не найден — `404`.
++
++## Диаграмма связей
++
++```text
++User 1 ──< List (owner_id, шоппер)
++User 1 ──< ListMember >── 1 List     (участники; порядок = rowid)
++List 1 ──< Item                    (заявки; bought 0/1)
++User 1 ──< Item (author_id)
++List 1 ──< Trip                    (походы; новые первыми по id DESC)
++Trip 1 ──< TripItem                (снимок купленных товаров)
++```
++
++## Жизненный цикл товара
++
++```text
++(нет) ──POST items──> bought=false ──PATCH (автор)──> bought=false   [количество/название/заметка меняются]
++                            │                                │
++                            │ PUT bought=true (шоппер)      │ DELETE (автор) → 204
++                            ▼                                ▼
++                       bought=true                       (удалён)
++                            │ POST trips (шоппер)
++                            ▼
++                 TripItem (снимок) + удаление из списка
++                            │ POST trips/{id}/readd (член списка)
++                            ▼
++                 новый/слитый Item текущего пользователя (bought=false)
++```
++
++Отметка `bought` — единственное состояние товара, переключение в обе стороны (`PUT /api/items/{id}/bought`, только шоппер); переход в поход необратим для исходного товара (создаётся снимок, товар удаляется), но обратим для содержимого через «Добавить снова».
++
++## Валидация (сводно, FR-002/007/014/018)
++
++| Поле | Где | Правило | Ошибка |
++|------|-----|---------|--------|
++| `name` пользователя | POST /users | после strip 1–40, обязательно | 422 |
++| `title` списка | POST /lists | после strip 1–60, обязательно | 422 |
++| `name` товара | POST/PATCH items | после strip 1–100, обязательно (PATCH — если передано) | 422 |
++| `quantity` | POST/PATCH items | целое 1–99, по умолчанию 1; `1.5`/`"abc"` — не целое | 422 |
++| `note` | POST/PATCH items | ≤ 200 или `null` | 422 |
++| `bought` | PUT /items/{id}/bought | строго bool | 422 |
++| заголовок `Authorization` | все, кроме POST /users | `Bearer <token>`, токен должен существовать | 401 |
+\ No newline at end of file
+diff --git a/specs/001-us-00/plan.md b/specs/001-us-00/plan.md
+new file mode 100644
+index 0000000..12ff37a
+--- /dev/null
++++ b/specs/001-us-00/plan.md
+@@ -0,0 +1,99 @@
++# Implementation Plan: Семейный список покупок (US-01..US-06)
++
++**Branch**: `001-us-00` | **Date**: 2026-12-16 | **Spec**: [spec.md](./spec.md)
++
++**Input**: Feature specification from `specs/001-us-00/spec.md` (источники поведения: `stories/US-00.md`, `stories/CONTRACT.md`)
++
++## Summary
++
++Семейный список покупок: JSON API на FastAPI и одностраничный интерфейс на обычном HTML/CSS/JS. Пользователь регистрируется по имени и получает секретный токен (`POST /api/users`, без пароля); дальше все запросы, кроме регистрации, идут с `Authorization: Bearer <token>`. Шоппер создаёт список с неугадываемым строковым ID и передаёт его семье; остальные присоединяются по ID и становятся участниками. Члены списка добавляют заявки (название, количество 1–99, заметка до 200 символов), автор меняет и удаляет только свои товары, шоппер отмечает купленное (`bought`), завершает поход (купленные товары фиксируются в походе и уходят из списка), любой член списка может повторить товары похода в список («Добавить снова»). Повторная заявка того же товара тем же автором не создаёт дубль, а увеличивает количество (не больше 99). Все данные хранятся в SQLite (файл из `SHOPPING_DB`, по умолчанию `shopping.db`, таблицы создаются при запуске).
++
++Технический подход (детали — в `research.md` и `contracts/`):
++
++- Бэкенд: существующий каркас `app/main.py` (экземпляр `app`, отдаёт `static/` и монтирует `/static`) и `app/db.py` (`get_db()`); маршруты — `APIRouter` с префиксом `/api` в `app/routes.py`; валидация — pydantic 2-модели; SQL — запросы `sqlite3` без ORM.
++- Регистрация: `secrets.token_urlsafe` для токена (≥ 16 символов) и ID списка (≥ 8 символов, URL-safe).
++- Слияние дубликатов: служебный ключ `name_key = name.strip().lower()`, вычисленный в Python (SQLite `LOWER()` не сворачивает регистр кириллицы).
++- Порядок выдачи — по порядку вставки (`rowid`/`id`), а не по меткам времени.
++- Фронтенд: один `static/app.js` с тремя состояниями страницы (без токена / вошедший / открытый список), токен в `localStorage` под ключом `shopping_token`, обновление без полной перезагрузки, доступные имена элементов — точно как в stories.
++
++## Technical Context
++
++**Language/Version**: Python 3.13 (в окружении 3.13.18); фронтенд — обычный JavaScript (ES-совместимый браузерный код без сборки)
++
++**Primary Dependencies**: FastAPI 0.136.3, pydantic 2.13.4, uvicorn 0.49.0; `sqlite3` из стандартной библиотеки. Только пакеты из `requirements.txt` (тестовые: pytest 9.1.0, httpx 0.28.1, playwright 1.65.3, pytest-playwright 0.10.0). Никаких ORM, включая SQLAlchemy; API pydantic v1 не используется.
++
++**Storage**: SQLite через `sqlite3` из стандартной библиотеки. Путь к файлу — переменная окружения `SHOPPING_DB` (по умолчанию `shopping.db`), уже реализован в `app/db.py`. Таблицы создаются при запуске, если их нет (`CREATE TABLE IF NOT EXISTS`). Соединение открывается на каждый запрос через `get_db()`.
++
++**Testing**: pytest (в `requirements.txt`); для быстрой проверки API — `fastapi.testclient.TestClient` в коротком скрипте или тесте pytest (сервер на переднем плане не запускать, по конституции). Внешний приёмочный прогон запускает сервер командой `uvicorn app.main:app` из корня проекта (по `stories/CONTRACT.md`) и использует `playwright` для интерфейса. Собственные тесты пишет только `/speckit.implement`, не этот этап.
++
++**Target Platform**: Linux-сервер (uvicorn из корня проекта); интерфейс — современный браузер без сборки
++
++**Project Type**: web-service (JSON API под `/api`) + статический одностраничный интерфейс, который отдаёт сам FastAPI (`GET /`)
++
++**Performance Goals**: семейная нагрузка: 2–6 пользователей, несколько списков, сотни товаров; специальные требования к производительности в stories отсутствуют — достаточно стандартного uvicorn с SQLite
++
++**Constraints**: только пакеты из `requirements.txt`; без ORM и без установки новых пакетов; фронтенд без сборки; одна SQLite-база на весь проект; время — строки ISO 8601 в UTC; точные пути API, HTTP-коды, имена полей JSON и подписи интерфейса — как в stories (конституция I); существующий каркас не переписывать (конституция III)
++
++**Scale/Scope**: ≤ ~10 пользователей, 14 эндпоинтов API, одна страница интерфейса с тремя состояниями; 6 stories (US-01..US-06), 37 критериев приёмки
++
++Маркеров NEEDS CLARIFICATION нет: спека завершена (см. `checklists/requirements.md`), стек зафиксирован конституцией (статья II), допущения записаны в разделе Assumptions спеки.
++
++## Constitution Check
++
++*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
++
++| # | Принцип (конституция v1.2.0) | Проверка | Статус |
++|---|------------------------------|----------|--------|
++| I | Stories — источник истины | Все пути API, HTTP-коды (200/201/204/401/403/404/409/422), имена полей JSON (`id`, `name`, `token`, `title`, `owner_id`, `owner_name`, `members`, `quantity`, `note`, `author_id`, `author_name`, `created_at`, `bought`, `finished_at`, `items`) и подписи интерфейса («Ваше имя», «Начать», «Название списка», «Создать список», «ID списка», «Присоединиться», «Открыть», «Мои списки», «Товар», «Количество», «Заметка», «Добавить», «Купить», «Увеличить количество», «Уменьшить количество», «Удалить», «Куплено», «Завершить покупки», «История», «Добавить снова») переносятся в контракты `contracts/` один в один | PASS |
++| II | Фиксированный стек | Python 3.13 + FastAPI + pydantic 2 + `sqlite3`; `app/main.py` определяет `app`; фронтенд — `static/index.html`, `static/app.js`, `static/style.css` без сборки; только `requirements.txt`; без SQLAlchemy/ORM, без pydantic v1 | PASS |
++| III | Не ломать работающее | Каркас `app/main.py`, `app/db.py`, `app/routes.py`, файлы `static/` сохранены; план только дополняет их (маршруты — в `routes.py` или новых модулях `app/`, схема БД — дополнение `db.py`); работающее поведение не убирается | PASS |
++| IV | Простота | Минимальное решение: SQL-запросы прямо в маршрутах, pydantic-модели для входной валидации, никаких сервисных слоёв, репозиториев и лишних абстракций; один файл `app.js` | PASS |
++| V | Структура проекта | Используется дерево из конституции (`app/`, `static/`, `tests/`, `specs/`, `stories/`); папок `src/` и `backend/` нет; раздел Project Structure ниже повторяет это дерево | PASS |
++| — | Порядок работы | Этот этап пишет только документы в `specs/001-us-00/`; прогон неинтерактивный, вопросы не задаются; допущения — в Assumptions спеки и `research.md` | PASS |
++
++Нарушений нет — раздел Complexity Tracking остаётся пустым.
++
++**Post-Design Re-check (после Phase 1)**: PASS. Дизайн (`research.md`, `data-model.md`, `contracts/`, `quickstart.md`) не добавляет зависимостей вне `requirements.txt`, новых слоёв абстракции, папок вне дерева конституции и не изменяет поведение каркаса; контракты один в один переносят stories.
++
++## Project Structure
++
++### Documentation (this feature)
++
++```text
++specs/001-us-00/
++├── plan.md              # Этот файл (вывод команды /speckit.plan)
++├── research.md          # Phase 0 output (/speckit.plan)
++├── data-model.md        # Phase 1 output (/speckit.plan)
++├── quickstart.md        # Phase 1 output (/speckit.plan)
++├── contracts/           # Phase 1 output (/speckit.plan)
++│   ├── api.md           # Контракт REST API (14 эндпоинтов + GET /)
++│   └── ui.md            # Контракт интерфейса (состояния, доступные имена)
++├── checklists/
++│   └── requirements.md  # уже существует (качество спеки)
++└── tasks.md             # Phase 2 output (/speckit.tasks — НЕ создаётся этим этапом)
++```
++
++### Source Code (repository root)
++
++Дерево из конституции (статья V); шаблонные варианты `src/`, `backend/`, `frontend/`, `ios/` не используются:
++
++```text
++app/
++  main.py      # экземпляр FastAPI `app`; запускается как `uvicorn app.main:app` из корня проекта (существует, не переписывать)
++  db.py        # подключение к SQLite: get_db(); дополнить инициализацией таблиц (CREATE TABLE IF NOT EXISTS)
++  routes.py    # маршруты API: APIRouter с префиксом /api, подключён в main.py; сюда добавляются все эндпоинты
++               # (если файл разрастётся — дополнительные модули в app/, подключаемые из main.py)
++static/
++  index.html   # каркас страницы с <main id="app"> (существует)
++  app.js       # логика интерфейса: три состояния, fetch с Bearer-токеном, рендеринг (дополнить)
++  style.css    # стили (существует, дополнять по необходимости)
++tests/         # собственные тесты проекта, если есть (на этом этапе не пишутся)
++```
++
++**Structure Decision**: Выбран единственный вариант — дерево конституции. Код дополняет существующий каркас: весь API — в `app/routes.py` (единый `APIRouter` с префиксом `/api`) с pydantic-моделями рядом; схема БД — в `app/db.py`; серверная логика слияния, прав доступа и завершения похода — функции внутри `routes.py` без промежуточных слоёв. Интерфейс — существующие `static/index.html`, `static/app.js`, `static/style.css`.
++
++## Complexity Tracking
++
++> **Fill ONLY if Constitution Check has violations that must be justified**
++
++Нарушений нет.
+\ No newline at end of file
+diff --git a/specs/001-us-00/quickstart.md b/specs/001-us-00/quickstart.md
+new file mode 100644
+index 0000000..2bc9c02
+--- /dev/null
++++ b/specs/001-us-00/quickstart.md
+@@ -0,0 +1,128 @@
++# Quickstart: проверка «Семейного списка покупок» (US-01..US-06)
++
++**Branch**: `001-us-00` | **Date**: 2026-12-16
++
++Руководство по проверке фичи end-to-end. Применимо **после этапа реализации** (`/speckit.implement`); на этапе плана оно описывает то, что будет проверяться. Контракты: [contracts/api.md](./contracts/api.md), [contracts/ui.md](./contracts/ui.md); сущности и правила — [data-model.md](./data-model.md); критерии приёмки — [spec.md](./spec.md) и `stories/US-00.md`.
++
++## Предусловия
++
++- Python 3.13 в PATH, запускать как `python`; пакеты из `requirements.txt` установлены (проверить: `python -c "import fastapi, pydantic, httpx, pytest"`).
++- Работа из корня проекта; файл БД не мешает: для проверок использовать отдельную базу через `SHOPPING_DB`.
++- Сервер на переднем плане в сессии не запускать (конституция): API проверять через `fastapi.testclient.TestClient` или pytest.
++
++## Setup
++
++```bash
++# из корня проекта, отдельная тестовая база в корне проекта
++export SHOPPING_DB=quickstart.db
++rm -f quickstart.db   # свежая база для каждого прогона
++```
++
++Таблицы создадутся автоматически при старте приложения (контракт `stories/CONTRACT.md`).
++
++## Проверка API (TestClient)
++
++Короткий скрипт-сценарий вместо запуска сервера; каждый шаг сверяется с контрактом [contracts/api.md](./contracts/api.md):
++
++```bash
++python - <<'PY'
++import os
++os.environ["SHOPPING_DB"] = "quickstart.db"
++from fastapi.testclient import TestClient
++from app.main import app
++
++c = TestClient(app)
++
++# US-01: регистрация, списки, присоединение
++r = c.post("/api/users", json={"name": "  Анна  "})
++assert r.status_code == 201 and len(r.json()["token"]) >= 16 and r.json()["name"] == "Анна"
++anna = {"Authorization": "Bearer " + r.json()["token"]}
++r = c.post("/api/users", json={"name": "Боб"})
++bob = {"Authorization": "Bearer " + r.json()["token"]}
++assert c.post("/api/users", json={"name": "   "}).status_code == 422
++assert c.get("/api/me").status_code == 401  # без токена
++
++r = c.post("/api/lists", json={"title": "Продукты"}, headers=anna)
++assert r.status_code == 201 and len(r.json()["id"]) >= 8
++lid = r.json()["id"]
++assert c.post(f"/api/lists/{lid}/join", headers=bob).status_code == 200
++assert c.post(f"/api/lists/{lid}/join", headers=bob).status_code == 200  # повтор — 200
++members = c.get(f"/api/lists/{lid}", headers=bob).json()["members"]
++assert [m["name"] for m in members] == ["Анна", "Боб"]
++assert c.post("/api/lists/nope123/join", headers=bob).status_code == 404
++assert c.get("/api/lists", headers={"Authorization": "Bearer bogus"}).status_code == 401
++
++# US-02: товары и валидация
++r = c.post(f"/api/lists/{lid}/items", json={"name": "Молоко", "quantity": 3, "note": "на завтра"}, headers=bob)
++assert r.status_code == 201 and r.json()["bought"] is False
++assert c.post(f"/api/lists/{lid}/items", json={"name": ""}, headers=bob).status_code == 422
++for bad in (0, 100, 1.5, "abc"):
++    assert c.post(f"/api/lists/{lid}/items", json={"name": "Х", "quantity": bad}, headers=bob).status_code == 422
++
++# US-06: слияние дубликатов (200, не 201)
++r = c.post(f"/api/lists/{lid}/items", json={"name": "  молоко ", "quantity": 2}, headers=bob)
++assert r.status_code == 200 and r.json()["quantity"] == 5
++
++# US-03: чужой товар трогать нельзя
++item_id = c.get(f"/api/lists/{lid}/items", headers=bob).json()[0]["id"]
++assert c.patch(f"/api/items/{item_id}", json={"quantity": 9}, headers=anna).status_code == 403
++
++# US-04: шоппер отмечает купленное
++assert c.put(f"/api/items/{item_id}/bought", json={"bought": True}, headers=anna).status_code == 200
++assert c.put(f"/api/items/{item_id}/bought", json={"bought": "maybe"}, headers=anna).status_code == 422
++
++# US-05: завершение похода
++r = c.post(f"/api/lists/{lid}/trips", headers=anna)
++assert r.status_code == 201 and len(r.json()["items"]) == 1
++assert c.post(f"/api/lists/{lid}/trips", headers=anna).status_code == 409  # купленных больше нет
++assert c.get(f"/api/lists/{lid}/trips", headers=bob).json()[0]["items"][0]["author_name"] == "Боб"
++
++# US-06: «Добавить снова» — Молоко x5 возвращается в список
++trip_id = c.get(f"/api/lists/{lid}/trips", headers=bob).json()[0]["id"]
++items = c.post(f"/api/trips/{trip_id}/readd", headers=bob).json()
++assert any(i["name"] == "Молоко" and i["quantity"] == 5 for i in items)
++
++print("API smoke: OK")
++PY
++rm -f quickstart.db
++```
++
++Ожидаемый результат: `API smoke: OK` (все assert прошли).
++
++## Проверка интерфейса (браузер)
++
++1. Запустить сервер (вручную, не в сессии агента): из корня проекта `SHOPPING_DB=quickstart.db uvicorn app.main:app`, открыть `http://127.0.0.1:8000`.
++2. Пройти сценарии [contracts/ui.md](./contracts/ui.md) по состояниям S1→S2→S3 и критериям US-01.6/01.7, US-02.6/02.7, US-03.5/03.6/03.7, US-04.4/04.5/04.6, US-05.5/05.6, US-06.5/06.6:
++   - регистрация «Ваше имя» → «Начать»; создание списка; «Открыть» показывает название и ID;
++   - второй браузер/инкоognito: регистрация, «ID списка» → «Присоединиться»;
++   - добавление `Молоко (3)` с заметкой: отображение `Молоко (3)`, автор и заметка видны;
++   - у своих товаров кнопки «Увеличить/Уменьшить количество» («Уменьшить» неактивна при 1) и «Удалить»; у чужих их нет;
++   - шоппер отмечает товар — переход в «Куплено»; участник чекбоксов не видит;
++   - «Завершить покупки» неактивна при пустом «Куплено»; после нажатия поход первым в «История» с датой `YYYY-MM-DD` и «1 товар»/«2 товара»;
++   - «Добавить снова» возвращает товары в «Купить» без перезагрузки;
++   - перезагрузка страницы: пользователь вошёл (`localStorage.shopping_token`), данные на месте.
++3. Остановить сервер, убрать `quickstart.db`.
++
++## Автоматические тесты проекта
++
++Собственные тесты (пишутся только на этапе `/speckit.implement`) размещаются в `tests/` и запускаются:
++
++```bash
++python -m pytest tests/ -q
++```
++
++Внешний приёмочный прогон (по `stories/CONTRACT.md`) поднимает сервер командой `uvicorn app.main:app` из корня проекта и проверяет критерии US-01.1–US-06.6; для UI доступны `playwright`/`pytest-playwright` из `requirements.txt`.
++
++## Соответствие сценариев критериям приёмки
++
++| Сценарий quickstart | Критерии |
++|---------------------|----------|
++| регистрация/токен/422/401 | US-01.1, US-01.2 |
++| создание списков, join, members, 404 | US-01.3–US-01.5, US-01.7 |
++| товары, валидация, bought=false | US-02.1, US-02.2, US-04.1 |
++| слияние дубликатов (200, сумма) | US-06.1, US-06.2 |
++| 403 на чужой PATCH | US-03.3 |
++| отметки шоппера, 422 на "maybe" | US-04.2, US-04.3 |
++| завершение похода, 409, история | US-05.1, US-05.2, US-05.4 |
++| «Добавить снова» | US-06.4 |
++| браузерные шаги | US-01.6, US-02.6/02.7, US-03.5–03.7, US-04.4–04.6, US-05.5/05.6, US-06.5/06.6, FR-034 (перезапуск сервера — повторный прогон с сохранённым `SHOPPING_DB`) |
+\ No newline at end of file
+diff --git a/specs/001-us-00/research.md b/specs/001-us-00/research.md
+new file mode 100644
+index 0000000..5e52e25
+--- /dev/null
++++ b/specs/001-us-00/research.md
+@@ -0,0 +1,88 @@
++# Research: Семейный список покупок (US-01..US-06)
++
++**Branch**: `001-us-00` | **Date**: 2026-12-16 | **Plan**: [plan.md](./plan.md)
++
++В спеке (`specs/001-us-00/spec.md`) нет маркеров NEEDS CLARIFICATION, стек зафиксирован конституцией (статья II), поэтому фаза 0 закрывает проектные решения по зависимостям и интеграциям: генерация токенов/ID, регистронезависимое сравнение в SQLite, формат времени, порядок выдачи, валидация pydantic 2, транзакционность завершения похода, устройство фронтенда и способ проверки. Формат каждой записи: Decision / Rationale / Alternatives considered.
++
++## R1. Генерация токена пользователя (FR-003)
++
++- **Decision**: `secrets.token_urlsafe(16)` — строка из 22 URL-safe символов алфавита A-Z, a-z, 0-9, `-`, `_`.
++- **Rationale**: криптостойкий генератор из стандартной библиотеки; длина 22 ≥ 16; символы допустимы в заголовке `Authorization` без экранирования; коллизии практически исключены, плюс `UNIQUE`-ограничение на колонке.
++- **Alternatives considered**: `uuid.uuid4().hex` (32 hex-символа — подходит, но длиннее и не «секретный» API); `os.urandom(16).hex()` (тоже подходит, эквивалент по стойкости); короткий числовой PIN — отклонён: легко угадывается.
++
++## R2. Генерация ID списка (FR-008)
++
++- **Decision**: `secrets.token_urlsafe(8)` — 11 URL-safe символов; колонка `id TEXT PRIMARY KEY`; при теоретической коллизии — повторная генерация (цикл `INSERT`).
++- **Rationale**: 11 ≥ 8 символов; строковый ID допустим в URL (символы `-`/`_` безопасны в пути); неугадываемость обеспечена криптостойким источником; `TEXT PRIMARY KEY` не создаёт INTEGER-автоинкремента, который раскрывал бы количество списков.
++- **Alternatives considered**: `uuid.uuid4().hex` (32 символа — тоже валидно, но избыточно длинно для «ID семьи»); `token_urlsafe(6)` (8 символов — на грани требования, меньше запас стойкости); автоинкрементный INTEGER — отклонён: нарушает FR-008 (строковый, неугадываемый).
++
++## R3. Регистронезависимое сравнение названий при слиянии (FR-021, US-06)
++
++- **Decision**: при записи товара (POST items и readd) вычисляется служебная колонка `name_key = name.strip().lower()` средствами Python; поиск слияния — `SELECT ... WHERE list_id = ? AND author_id = ? AND bought = 0 AND name_key = ?`.
++- **Rationale**: stories требуют сравнения «без учёта регистра, после обрезки краёв» на кириллице («Молоко» и «  молоко »). `str.lower()` в Python корректно сворачивает регистр кириллицы; ключ вычисляется один раз при записи и хранится рядом с товаром. Колонка служебная, в ответы не включается (доп. поля тесты игнорируют, но лишнего не показываем).
++- **Alternatives considered**: `LOWER(name) = LOWER(?)` в SQL — отклонено: SQLite `LOWER()` работает только с ASCII, кириллица не сворачивается; `COLLATE NOCASE` — то же ограничение ASCII; выбор всех некупленных товаров автора и сравнение в Python — работает, но сканирует лишние строки; создание своей SQL-функции — лишняя сложность (конституция IV).
++
++## R4. Формат времени (CONTRACT.md: «строки ISO 8601 в UTC»)
++
++- **Decision**: хранить и отдавать `datetime.now(timezone.utc).isoformat()` — например `2026-12-16T18:30:00.123456+00:00` (TEXT в SQLite). Для отображения даты похода (`YYYY-MM-DD`, FR-032) фронтенд берёт первые 10 символов строки.
++- **Rationale**: `isoformat()` с UTC-таймзоной — валидный ISO 8601; микросекунды исключают совпадение меток; интерфейс использует только дату, отбрасывая время срезом строки.
++- **Alternatives considered**: суффикс `Z` (`...Z`) — тоже валидный ISO 8601 UTC, но требует ручной сборки строки; epoch-числа — не ISO 8601; `date.today()` без времени — теряет порядок походов внутри суток.
++
++## R5. Порядок выдачи списков, участников, товаров и походов (FR-009, FR-011, FR-012, FR-020)
++
++- **Decision**: порядок вставки — по `rowid`/`id` (монотонно убывающий при вставке ключ вставки): списки пользователя — `ORDER BY rowid`; участники — шоппер первым, затем `list_members ORDER BY rowid`; товары — `ORDER BY rowid`; походы — новые первыми через `ORDER BY id DESC`.
++- **Rationale**: ключ вставки строго растёт и не зависит от разрешения меток времени (два товара в одну секунду не перепутаются); «новые первыми» для походов — точно обратный порядок вставки.
++- **Alternatives considered**: сортировка по `created_at` — при равных метках порядок не гарантирован; композитная сортировка `(created_at, id)` — избыточна, если id уже монотонен.
++
++## R6. Валидация pydantic 2 под правила stories (FR-002, FR-007, FR-014, FR-018)
++
++- **Decision**: входные модели `BaseModel` с:
++  - обрезкой краёв через `field_validator(mode="before")` для `name`/`title` (`value.strip()`); после обрезки — `min_length`/`max_length` (1–40, 1–60, 1–100);
++  - `quantity: int = Field(1, ge=1, le=99)` — pydantic 2 сам отвергает `1.5` (дробная часть), `"abc"` и строки, а границы `ge`/`le` ловят 0 и 100; поле необязательное со значением по умолчанию 1;
++  - `note: str | None = Field(None, max_length=200)`;
++  - `bought: bool` — pydantic отвергает `"maybe"` (422), принимает `true`/`false`;
++  - частичный PATCH (`PATCH /api/items/{id}`) — `model_dump(exclude_unset=True)` и обновление только переданных полей: отсутствующие поля не меняются, а `"note": null` в теле (поле присутствует) очищает заметку — это различает `model_fields_set`.
++- **Rationale**: весь набор правил US-02.2/US-03.1/US-04.3 выражается штатными средствами pydantic 2 без ручных проверок; `422` — стандартный код FastAPI для ошибок валидации.
++- **Alternatives considered**: ручная валидация в маршрутах — больше кода, меньше гарантий (конституция IV); строгий режим `StrictInt` — отклонён как не обязательный: stories не требуют отвергать `2.0`, а `1.5` и `"abc"` отвергаются и в lax-режиме.
++
++## R7. Коды доступа: 401 → 404 → 403 (CONTRACT.md, FR-006)
++
++- **Decision**: порядок проверок в каждом маршруте: (1) токен отсутствует/неверен — `401`; (2) ресурс не найден — `404`; (3) ресурс найден, но пользователь не шоппер и не участник — `403`. Для товаров `PATCH`/`DELETE` (2) → (3′) «не автор — 403». Для `PUT /bought` и `POST .../trips` — «не шоппер — 403».
++- **Rationale**: CONTRACT.md задаёт: нет/неизвестный токен — 401; ресурса нет — 404; ресурс есть, но доступа нет — 403. Проверка существования раньше доступа возможна всегда: членство подразумевает существование списка, авторство — существование товара.
++- **Alternatives considered**: отдавать 403 вместо 404 для постороннего к несуществующему id — отклонено: stories прямо требуют 404 для несуществующих id (`US-01.5`, `US-02.4`, `US-03.4`, `US-04.3`, `US-06.4`) и 403 для существующих.
++
++## R8. Атомарность завершения похода (FR-019)
++
++- **Decision**: один транзакционный блок SQLite: `BEGIN` → `SELECT` купленных товаров → если пусто, откат и `409` → `INSERT INTO trips` → `INSERT INTO trip_items` (снимок: `name`, `quantity`, `note`, `author_name`, фиксируемый в момент похода) → `DELETE` купленных товаров → `COMMIT`. Ошибка — откат, изменения не применяются.
++- **Rationale**: «ничего не меняется» при 409 и «купленные уходят в поход и удаляются из списка» при 201 должны выполняться как одно целое; `sqlite3` по умолчанию в отложенных транзакциях, явный `commit()`/откат управляются в маршруте.
++- **Alternatives considered**: два отдельных `UPDATE bought=0` + выборка — нарушило бы атомарность и семантику «товар удаляется»; триггеры в SQLite — лишняя магия (конституция IV).
++
++## R9. Инициализация схемы при запуске (CONTRACT.md: «Таблицы создаются при запуске, если их нет»)
++
++- **Decision**: в `app/db.py` добавляется функция инициализации (`CREATE TABLE IF NOT EXISTS` для всех шести таблиц), вызываемая при старте приложения из `app/main.py` (startup-хук). Файл БД берётся из `SHOPPING_DB` (уже в `db.py`).
++- **Rationale**: требование CONTRACT.md выполняется один раз при каждом старте; идемпотентный DDL безопасен при повторных запусках; существующий `get_db()` не изменяется (конституция III).
++- **Alternatives considered**: миграционный фреймворк — запрещён духом статьи II (только `sqlite3` и `requirements.txt`); создание таблиц в первом запросе — гонки и загромождение маршрутов.
++
++## R10. Фронтенд: одностраничное приложение без сборки
++
++- **Decision**: `static/app.js` — один файл с рендер-функциями трёх состояний («без токена», «вошедший пользователь», «открытый список»); единая обёртка `fetch`, добавляющая `Authorization: Bearer <token>` из `localStorage` (`shopping_token`) и обрабатывающая 401 (выход в состояние «без токена»); после каждого действия — перерисовка DOM без перезагрузки страницы.
++- **Rationale**: требования FR-024..FR-034 и CONTRACT.md (подписи кнопок/полей дословно; `<label>` или `aria-label` у каждого поля; `aria-label` у каждого именованного списка — «Мои списки», «Купить», «Куплено», «История»); без токена страница показывает только «Ваше имя» + «Начать».
++- **Alternatives considered**: React (`frontend/src/`) — вариант из CONTRACT.md существует, но конституция (статья II) фиксирует vanilla-вариант; шаблонизация на сервере (Jinja2) — Jinja2 нет в `requirements.txt`, отклонено.
++
++## R11. Склонение числительных «товар/товара/товаров» (FR-032)
++
++- **Decision**: функция склонения в `app.js`: для `n`: если `n % 10 == 1` и `n % 100 != 11` → «товар»; если `n % 10` в 2..4 и `n % 100` не в 12..14 → «товара»; иначе → «товаров». Проверка на кейсах stories: 1 → товар, 2 → товара, 5 → товаров, 21 → товар, 22 → товара, 11 → товаров, 12 → товаров.
++- **Rationale**: стандартное русское правило для числительных «10-е» исключает 11–14; все семь кейсов acceptance-критериев покрываются.
++- **Alternatives considered**: библиотека склонений — отсутствует в `requirements.txt` и не нужна для одного слова; таблица исключений — переусложнение.
++
++## R12. Способ проверки без сервера на переднем плане (конституция, «Порядок работы»)
++
++- **Decision**: быстрая проверка API — `fastapi.testclient.TestClient` в коротком скрипте pytest-стиля с отдельным файлом БД (`SHOPPING_DB`); ручная проверка UI — запуск `uvicorn app.main:app` человеком и браузер; автоматизация UI (при необходимости) — `playwright`/`pytest-playwright` из `requirements.txt`. Сценарии проверки задокументированы в `quickstart.md`.
++- **Rationale**: конституция запрещает запускать сервер на переднем плане в сессии агента; TestClient не требует сети и процесса; внешний приёмочный прогон по CONTRACT.md сам поднимает `uvicorn app.main:app`.
++- **Alternatives considered**: фоновый uvicorn + curl — возможный запасной путь, но TestClient ближе к тестам и не оставляет фоновых процессов; запуск реального браузера для API-проверки — избыточно.
++
++## R13. Структура серверного кода (конституции III, IV, V)
++
++- **Decision**: все маршруты и их логика (валидация, права, слияние, поход) — в существующем `app/routes.py` с pydantic-моделями в том же файле; при разрастании — дополнительные модули внутри `app/`, подключаемые из `main.py` (допускается конституцией). Хелперы: аутентификация (`get_current_user` как зависимость), проверка членства/шоппера, сериализация строки БД в ответ.
++- **Rationale 14 эндпоинтов и шесть таблиц укладываются в один модуль без слоёв сервисов; каркас `routes.py` уже создан под этот сценарий («API routes go here...»)**.
++- **Alternatives considered**: разнести маршруты по модулям на каждую story сразу — преждевременное дробление (конституция IV); сервисный/репозиторный слой — запрещён духом статьи IV.
+\ No newline at end of file
+diff --git a/specs/001-us-00/spec.md b/specs/001-us-00/spec.md
+new file mode 100644
+index 0000000..684ec34
+--- /dev/null
++++ b/specs/001-us-00/spec.md
+@@ -0,0 +1,224 @@
++# Feature Specification: Семейный список покупок (US-01..US-06)
++
++**Feature Branch**: `001-us-00`
++
++**Created**: 2026-12-16
++
++**Status**: Draft
++
++**Input**: User description: "US-00 — все части US-01..US-06 одной story: пользователи и общие списки, товары, изменение/удаление своих товаров, отметки купленного, завершение похода, слияние дубликатов и повтор из истории. Исходные файлы: `stories/US-00.md` и `stories/CONTRACT.md`."
++
++## User Scenarios & Testing *(mandatory)*
++
++### User Story 1 - Пользователи и общие списки (Priority: P1)
++
++Шоппер регистрируется по имени, получает секретный токен, создаёт список покупок и сообщает его ID семье. Остальные пользователи присоединяются к списку по ID и становятся его участниками. Так список остаётся закрытым: видеть и заполнять его могут только шоппер и те, кому передан ID.
++
++**Why this priority**: Это фундамент всей фичи — без пользователей, токенов и списков остальные stories не имеет смысла.
++
++**Independent Test**: Создаётся пользователь с обрезанным именем и токеном ≥ 16 символов; создаются два списка с разными ID ≥ 8 символов; второй пользователь присоединяется по ID. Проверяются `GET /api/me`, `GET /api/lists`, `GET /api/lists/{id}` с `members` и разграничение доступа — без товаров и походов.
++
++**Acceptance Scenarios**:
++
++1. **Given** нет учётной записи, **When** отправлен `POST /api/users` с `{"name": string}`, **Then** `201` и `{"id": int, "name": string, "token": string}`; имя обрезано по краям и от 1 до 40 символов; токен случайный длиной не меньше 16 символов.
++2. **Given** имя отсутствует, пустое или длиннее 40 символов, **When** отправлен `POST /api/users`, **Then** `422`.
++3. **Given** любой пользователь, **When** отправлен `GET /api/me` или `GET /api/lists` без токена или с неверным токеном, **Then** `401`; с верным токеном `GET /api/me` возвращает `200` и `{"id": int, "name": string}`.
++4. **Given** вошедший пользователь, **When** отправлен `POST /api/lists` с `{"title": string}`, **Then** `201` и список `{"id": string, "title": string, "owner_id": int, "owner_name": string}`, где шоппер — текущий пользователь; название обрезано по краям, от 1 до 60 символов; ID строковый, случайный, допустимый в URL, длиной не меньше 8 символов; у двух списков ID разные; пустое название или длиннее 60 — `422`.
++5. **Given** у пользователя есть списки, **When** отправлен `GET /api/lists`, **Then** `200` и только списки, которые он создал или к которым присоединился, в порядке создания.
++6. **Given** Боб присоединился к списку Анны через `POST /api/lists/{id}/join` (в том числе повторно или к своему списку), **When** выполняется следующий запрос, **Then** `200` и список без изменений при повторе; список Анны есть в `GET /api/lists` Боба; `members` — Анна, затем Боб (`[{"id": int, "name": string}]`); несуществующий ID — `404`; пользователь вне списка получает `403` на `GET /api/lists/{id}`.
++7. **Given** новый посетитель на странице, **When** вводит имя и нажимает «Начать» (токен сохраняется), создаёт список через «Название списка» → «Создать список», **Then** видит его в «Мои списки»; «Открыть» показывает название заголовком и ID текстом; после перезагрузки страницы пользователь по-прежнему вошёл, а список на месте.
++8. **Given** вошедший пользователь и ID чужого списка, **When** вводит ID и нажимает «Присоединиться», **Then** список появляется в «Мои списки».
++
++---
++
++### User Story 2 - Товары в списке (Priority: P2)
++
++Член семьи открывает список и добавляет свою заявку: название, количество и заметку, чтобы шоппер знал, что купить и для кого. Все участники видят общие товары списка.
++
++**Why this priority**: Ядро полезности — без заявок список пустой.
++
++**Independent Test**: шоппер и участники добавляют товары через `POST /api/lists/{id}/items`, читают через `GET /api/lists/{id}/items`; проверяются валидация, порядок, имена авторов и изоляция списков — без отметок купленного и походов.
++
++**Acceptance Scenarios**:
++
++1. **Given** шоппер или участник списка, **When** отправлен `POST /api/lists/{id}/items` с `{"name": string, "quantity": int, "note": string}` (`quantity` и `note` необязательны), **Then** `201` и товар `{"id": int, "name": string, "quantity": int, "note": string | null, "author_id": int, "author_name": string, "created_at": string}`; автор — текущий пользователь; по умолчанию `quantity` = 1, `note` = `null`.
++2. **Given** название с пробелами по краям, **When** товар добавлен, **Then** название сохранено обрезанным, от 1 до 100 символов.
++3. **Given** название отсутствует, пустое или длиннее 100 символов, `quantity` = 0, 100, 1.5 или "abc", `note` длиннее 200 символов, **When** отправлен `POST`, **Then** `422`.
++4. **Given** товары добавлены шоппером и участниками, **When** отправлен `GET /api/lists/{id}/items`, **Then** `200` и все товары от всех авторов в порядке создания, с именами авторов.
++5. **Given** пользователь не присоединён к списку, **When** читает или добавляет товары, **Then** `403`; товары другого списка не показываются; несуществующий список — `404`.
++6. **Given** добавлены товары, **When** сервер перезапущен, **Then** товары на месте.
++7. **Given** открытый список, **When** просмотрена секция под постоянным заголовком «Купить» (элемент-список с доступным именем «Купить»), **Then** на каждый товар один элемент: название с автором и заметка (если есть); количество > 1 показано как `Молоко (3)`, количество 1 — как `Молоко` без «(1)».
++8. **Given** открыт список, **When** заполнены поля «Товар», «Количество» (по умолчанию 1), «Заметка» и нажата «Добавить», **Then** товар появляется без перезагрузки страницы, поля «Товар» и «Заметка» очищены, «Количество» сброшено к 1.
++
++---
++
++### User Story 3 - Изменение и удаление своих товаров (Priority: P3)
++
++Член семьи меняет количество или удаляет только свои заявки. Чужие товары, в том числе шоппера, тронуть нельзя — так заявки других не портятся.
++
++**Why this priority**: Важное удобство поверх базового списка, но список работает и без него.
++
++**Independent Test**: автор изменяет (`PATCH /api/items/{id}`) и удаляет (`DELETE /api/items/{id}`) свой товар; шоппер и другой участник получают `403`; проверяются валидация, `404` и кнопки в интерфейсе.
++
++**Acceptance Scenarios**:
++
++1. **Given** товар автора, **When** отправлен `PATCH /api/items/{id}` с любыми из полей `"name"`, `"quantity"`, `"note"`, **Then** `200` и изменённый товар; отсутствующие в теле поля не меняются; `"note": null` очищает заметку; проверки как в US-02; новое название обрезано по краям.
++2. **Given** пустое название или `quantity` = 0 в `PATCH`, **When** отправлен запрос, **Then** `422`.
++3. **Given** товар автора, **When** отправлен `DELETE /api/items/{id}`, **Then** `204` и товара больше нет в списке.
++4. **Given** товар другого автора (включая шоппера), **When** отправлены `PATCH` или `DELETE`, **Then** `403` и товар остаётся прежним; несуществующий ID товара — `404` для обоих запросов.
++5. **Given** свой товар «Молоко» в «Купить», **When** нажата «Увеличить количество», **Then** отображается `Молоко (2)`; «Уменьшить количество» возвращает `Молоко`; при количестве 1 кнопка «Уменьшить количество» неактивна; изменения сохраняются после перезагрузки страницы.
++6. **Given** свой товар, **When** нажата «Удалить», **Then** товар исчезает из «Купить» и не появляется после перезагрузки страницы.
++7. **Given** чужой товар, **When** отображается элемент «Купить», **Then** у него нет кнопок «Увеличить количество», «Уменьшить количество», «Удалить».
++
++---
++
++### User Story 4 - Шоппер отмечает купленное (Priority: P4)
++
++Шоппер в магазине отмечает товары купленными; отмеченные переходят из «Купить» в «Куплено». Семья в реальном времени видит прогресс.
++
++**Why this priority**: Нужен для покупки по списку, но требует уже заполненного списка.
++
++**Independent Test**: шоппер отправляет `PUT /api/items/{id}/bought` для товара участника; проверяются `bought`, переход между «Купить» и «Куплено», права и валидация.
++
++**Acceptance Scenarios**:
++
++1. **Given** новый товар, **When** он прочитан, **Then** `"bought": bool` равно `false`.
++2. **Given** шоппер списка, **When** отправлен `PUT /api/items/{id}/bought` с `{"bought": true}` для любого товара списка (в том числе участника), **Then** `200` и товар с `bought: true`, в списке тоже; `{"bought": false}` возвращает как было.
++3. **Given** участник (не шоппер), **When** отправлен `PUT /api/items/{id}/bought`, **Then** `403`; `{"bought": "maybe"}` — `422`; несуществующий ID товара — `404`.
++4. **Given** шоппер, **When** отметил товар, **Then** он перешёл из «Купить» в «Куплено» (чекбокс у каждого товара шоппера), и это сохраняется после перезагрузки страницы; снятие отметки возвращает товар в «Купить».
++5. **Given** участник, **When** открыт список, **Then** он видит «Куплено», но не видит чекбоксы; товар, купленный шоппером, виден в «Куплено».
++
++---
++
++### User Story 5 - Завершение похода в магазин (Priority: P5)
++
++Шоппер по выходе из магазина завершает поход: купленные товары уходят в историю, некупленные остаются в списке. Семья видит, что было куплено.
++
++**Why this priority**: Завершает цикл покупки; требует отметок купленного (US-04).
++
++**Independent Test**: шоппер отмечает часть товаров и отправляет `POST /api/lists/{id}/trips`; проверяются перенос купленных товаров в поход, `409` без купленных, чтение походов и кнопка в интерфейсе.
++
++**Acceptance Scenarios**:
++
++1. **Given** два купленных и один некупленный товар, **When** шоппер отправил `POST /api/lists/{id}/trips`, **Then** `201` и поход `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}` с двумя товарами; в списке остаётся только некупленный.
++2. **Given** нет купленных товаров, **When** отправлен `POST /api/lists/{id}/trips`, **Then** `409` и ничего не меняется, поход не появляется.
++3. **Given** участник, **When** отправил `POST` завершение — `403`, но `GET /api/lists/{id}/trips` доступен (`200`, все походы новые первыми); пользователь, который не присоединился, получает `403` на оба запроса.
++4. **Given** несколько походов, **When** выполнен `GET /api/lists/{id}/trips`, **Then** походы новыми первыми; товары походов сохраняют количество, заметку и имя автора.
++5. **Given** шоппер, **When** открыт список, **Then** видна кнопка «Завершить покупки», неактивная, пока «Куплено» пуст, и активная после отметки товара; участники кнопку не видят.
++6. **Given** шоппер, **When** нажата «Завершить покупки», **Then** без перезагрузки страницы «Куплено» пуст, а новый поход первым в «История» с датой `finished_at` по UTC в виде `YYYY-MM-DD` и числом товаров с правильным окончанием: «1 товар», «2 товара», «5 товаров», «21 товар», «22 товара», «11 товаров», «12 товаров»; после перезагрузки страницы картина сохраняется.
++
++---
++
++### User Story 6 - Слияние дубликатов и повтор из истории (Priority: P6)
++
++Повторная заявка того же товара тем же человеком не создаёт вторую строку, а увеличивает количество. Прошлый поход можно вернуть в список одним нажатием — «Добавить снова».
++
++**Why this priority**: Улучшение поверх готового списка и истории; самое последнее по значимости.
++
++**Independent Test**: добавление «Молоко» дважды одним пользователем, слияние до предела 99, отсутствие слияния между авторами и с купленными; `POST /api/trips/{id}/readd` и кнопка «Добавить снова».
++
++**Acceptance Scenarios**:
++
++1. **Given** у пользователя в списке есть некупленный товар, **When** он отправляет `POST /api/lists/{id}/items` с названием, совпадающим без учёта регистра и после обрезки краёв (например, «Молоко» ×2, затем «  молоко » ×3), **Then** `200` и тот же товар с суммой количеств (5), в списке одна строка; заметка не меняется.
++2. **Given** товар с количеством 98 и запрос слияния на 5, **When** слияние выполнено, **Then** количество 99 (не больше 99).
++3. **Given** одноимённый товар пользователя куплен или его добавил другой автор, **When** добавлен товар с тем же названием, **Then** `201` и новый товар.
++4. **Given** поход с Молоком ×2 и Яйцами ×1, участник имеет своё Молоко ×1, **When** отправлен `POST /api/trips/{id}/readd`, **Then** `200` и все товары списка (как `GET /api/lists/{id}/items`): у участника Молоко ×3 и Яйца ×1 — товары похода добавляются от имени текущего пользователя с количеством и заметкой из похода, по тому же правилу слияния; шоппер и участники могут readd, остальные `403`; несуществующий ID похода — `404`.
++5. **Given** в «Купить» есть «Молоко» пользователя, **When** через форму добавлено «молоко», **Then** остаётся одна строка `Молоко (2)` без перезагрузки страницы.
++6. **Given** открыт список с историей, **When** нажата «Добавить снова» у элемента «История», **Then** товары похода помещены в «Купить» без перезагрузки страницы.
++
++---
++
++### Edge Cases
++
++- Повторное присоединение к чужому списку и присоединение к своему списку — `200`, ничего не меняется, участник не дублируется в `members`.
++- Присоединение к несуществующему ID списка, чтение/изменение несуществующего товара или похода — `404`; доступ постороннего — `403`.
++- Слияние количеств упирается в максимум 99; слияние возможно только между некупленными товарами одного автора одного списка, сравнение названий без учёта регистра и после обрезки краёв.
++- Завершение похода при пустом «Куплено» — `409`, ничего не меняется.
++- Кнопка «Уменьшить количество» неактивна при количестве 1; «Завершить покупки» неактивна при пустом «Куплено».
++- Количество товара: 0, 100, 1.5, "abc" — `422`; название по краям пробелов обрезается; пустые названия — `422`.
++- `"note": null` в `PATCH` очищает заметку; поля, отсутствующие в теле `PATCH`, не меняются.
++- Все данные сохраняются между перезагрузками страницы и перезапуском сервера.
++
++## Requirements *(mandatory)*
++
++### Functional Requirements
++
++**Пользователи и доступ** (контекст `stories/CONTRACT.md`):
++
++- **FR-001**: Система MUST предоставлять `POST /api/users` без токена, принимающий `{"name": string}` и возвращающий `201` и `{"id": int, "name": string, "token": string}`.
++- **FR-002**: Имя пользователя MUST обрезаться по краям и быть от 1 до 40 символов; иначе `422` (в том числе при отсутствии или пустом имени).
++- **FR-003**: Токен MUST быть случайным, длиной не меньше 16 символов; паролей нет.
++- **FR-004**: Все эндпоинты, кроме `POST /api/users`, MUST требовать заголовок `Authorization: Bearer <token>`; без токена или с неизвестным токеном — `401` (включая `GET /api/me`, `GET /api/lists`).
++- **FR-005**: `GET /api/me` MUST возвращать `200` и `{"id": int, "name": string}` текущего пользователя.
++- **FR-006**: Если список, товар или поход не существует — `404`; если существует, но пользователь не шоппер и не участник его списка — `403`. Некорректный ввод — `422`. Все эндпоинты под `/api`, обмен JSON, время — строки ISO 8601 в UTC.
++
++**Списки**:
++
++- **FR-007**: `POST /api/lists` MUST создавать список с шоппером — текущим пользователем, возвращать `201` и список `{"id": string, "title": string, "owner_id": int, "owner_name": string}`; название обрезается по краям, от 1 до 60 символов, иначе `422`.
++- **FR-008**: ID списка MUST быть случайным, строковым, допустимым в URL и не короче 8 символов, чтобы его нельзя было угадать; у двух списков ID разные.
++- **FR-009**: `GET /api/lists` MUST возвращать `200` и списки, созданные текущим пользователем или к которым он присоединился, в порядке создания.
++- **FR-010**: `POST /api/lists/{id}/join` MUST делать текущего пользователя участником и возвращать `200` и список; повторное присоединение и присоединение к своему списку — `200` без изменений.
++- **FR-011**: `GET /api/lists/{id}` MUST возвращать `200` и список с полем `"members": [{"id": int, "name": string}]` — сначала шоппер, затем участники в порядке присоединения, без дублей.
++
++**Товары**:
++
++- **FR-012**: `GET /api/lists/{id}/items` MUST возвращать `200` и все товары списка от всех авторов в порядке создания; читать могут шоппер и участники.
++- **FR-013**: `POST /api/lists/{id}/items` MUST добавлять товар от имени текущего пользователя и возвращать `201` и товар `{"id": int, "name": string, "quantity": int, "note": string | null, "author_id": int, "author_name": string, "created_at": string}`; `quantity` и `note` необязательны.
++- **FR-014**: Название товара MUST обрезаться по краям и быть от 1 до 100 символов; `quantity` — целое от 1 до 99 по умолчанию 1; `note` — до 200 символов по умолчанию `null`; нарушение любого условия — `422`.
++- **FR-015**: У каждого товара MUST быть флаг `"bought": bool`, у нового — `false`.
++- **FR-016**: `PATCH /api/items/{id}` MUST принимать любые из полей `"name"`, `"quantity"`, `"note"`, возвращать `200` и изменённый товар; отсутствующие поля не меняются; `"note": null` очищает заметку; проверки как в FR-014; менять может только автор, остальные (включая шоппера) — `403`; несуществующий ID — `404`.
++- **FR-017**: `DELETE /api/items/{id}` MUST возвращать `204`; удалять может только автор; остальные — `403`; несуществующий ID — `404`.
++- **FR-018**: `PUT /api/items/{id}/bought` MUST принимать `{"bought": bool}` и возвращать `200` и товар; выполнять может только шоппер списка товара — для любого товара в нём; остальные — `403`; `{"bought": "maybe"}` — `422`; несуществующий ID товара — `404`.
++
++**Походы и слияние**:
++
++- **FR-019**: `POST /api/lists/{id}/trips` MUST завершать поход: каждый купленный товар становится товаром нового похода и удаляется из списка, некупленные остаются; возвращать `201` и поход `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`; только шоппер, участники — `403`; при отсутствии купленных товаров — `409` без изменений.
++- **FR-020**: `GET /api/lists/{id}/trips` MUST возвращать `200` и все походы списка новыми первыми; читать могут шоппер и участники.
++- **FR-021**: При `POST /api/lists/{id}/items` с названием, совпадающим (без учёта регистра, после обрезки краёв) с некупленным товаром того же автора того же списка, система MUST не создавать новый товар, а прибавлять запрошенное количество к нему (не больше 99) и возвращать `200` и товар; заметка не меняется.
++- **FR-022**: Товары других авторов и купленные товары MUST никогда не сливаться: то же название создаёт новый товар с `201`.
++- **FR-023**: `POST /api/trips/{id}/readd` MUST добавлять все товары похода в его список как товары текущего пользователя с количеством и заметкой из похода по правилу слияния FR-021 и возвращать `200` и все товары списка как `GET /api/lists/{id}/items`; могут шоппер и участники, остальные — `403`; несуществующий ID похода — `404`.
++
++**Интерфейс** (токен хранится в `localStorage` под ключом `shopping_token`; подписи полей, тексты кнопок и названия списков — в точности как в stories; каждое поле имеет `<label>` или `aria-label`, каждый именованный список — `aria-label`; после любого действия страница обновляется без полной перезагрузки):
++
++- **FR-024**: Без токена страница MUST показывать текстовое поле «Ваше имя» и кнопку «Начать»; «Начать» регистрирует пользователя и сохраняет токен.
++- **FR-025**: Вошедший пользователь MUST видеть своё имя, текстовое поле «Название списка» с кнопкой «Создать список», текстовое поле «ID списка» с кнопкой «Присоединиться» и список «Мои списки» (элемент на каждый список: название и кнопка «Открыть»).
++- **FR-026**: «Открыть» MUST показывать список: название заголовком и его ID текстом (копируемый шоппером).
++- **FR-027**: Открытый список MUST показывать текстовое поле «Товар», числовое поле «Количество» (по умолчанию 1), текстовое поле «Заметка» и кнопку «Добавить»; после «Добавить» новый товар появляется, «Товар» и «Заметка» очищены, «Количество» = 1.
++- **FR-028**: Товары MUST отображаться под постоянным заголовком «Купить» (элемент-список с доступным именем «Купить», не название списка пользователя): по одному элементу на товар — название, имя автора, заметка (если есть); количество > 1 — `Молоко (3)`, количество 1 — `Молоко`.
++- **FR-029**: У своих товаров в «Купить» MUST быть кнопки «Увеличить количество», «Уменьшить количество», «Удалить»; «Уменьшить количество» неактивна при количестве 1; у чужих товаров этих кнопок нет.
++- **FR-030**: Шоппер MUST видеть чекбокс у каждого товара; отметка переносит товар из «Купить» в «Куплено», снятие — обратно. Участники видят «Куплено» без чекбоксов.
++- **FR-031**: Шоппер MUST видеть кнопку «Завершить покупки», неактивную пока «Куплено» пуст; участники её не видят. После нажатия «Куплено» пуст и новый поход первым в «История» — без перезагрузки страницы.
++- **FR-032**: Все члены списка MUST видеть список «История» (элемент на каждый поход, новые первыми) с датой `finished_at` по UTC в виде `YYYY-MM-DD` и числом товаров с правильным окончанием: «1 товар», «2 товара», «5 товаров» (21 товар, 22 товара, 11 товаров, 12 товаров).
++- **FR-033**: У каждого элемента «История» MUST быть кнопка «Добавить снова», помещающая товары похода в «Купить» без перезагрузки страницы.
++- **FR-034**: Все данные (пользователи, списки, товары, отметки, походы) MUST сохраняться после перезагрузки страницы и перезапуска сервера.
++
++### Key Entities
++
++- **Пользователь**: участник семьи без пароля; идентификатор, имя (1–40 символов), секретный токен для доступа.
++- **Список покупок**: общий список с названием (1–60 символов) и неугадываемым строковым ID; имеет шоппера (создателя) и участников, присоединившихся по ID; виден шопперу и участникам.
++- **Товар (заявка)**: название (1–100 символов), количество (1–99), заметка (до 200 символов или пусто), автор, время создания, флаг «куплено»; принадлежит списку; изменяем и удаляем только автором.
++- **Поход**: завершённая покупка списка; дата и время завершения (UTC), набор зафиксированных купленных товаров (название, количество, заметка, имя автора); товар похода можно вернуть в список («Добавить снова»).
++
++## Success Criteria *(mandatory)*
++
++### Measurable Outcomes
++
++- **SC-001**: Новый посетитель проходит весь путь «регистрация → создание списка → передача ID семье» менее чем за 2 минут без инструкций и помощи.
++- **SC-002**: 100% критериев приёмки US-01.1–US-01.7, US-02.1–US-02.7, US-03.1–US-03.7, US-04.1–US-04.6, US-05.1–US-05.6, US-06.1–US-06.6 выполняются по итогам проверки.
++- **SC-003**: Семья из 3–5 человек может одновременно вести один список: каждый видит все заявки других и свои изменения появляются без перезагрузки страницы.
++- **SC-004**: Повторная заявка того же товара тем же человеком не создаёт дублей в 100% случаев: строка обновляется, а не удваивается.
++- **SC-005**: После перезапуска сервера и перезагрузки страницы сохраняются 100% ранее созданных списков, товаров, отметок купленного и походов.
++- **SC-006**: Пользователь без доступа не может ни прочитать, ни изменить чужой список: все попытки дают `401`/`403`/`404` по правилам stories.
++- **SC-007**: Шоппер, завершивший поход, видит «Куплено» пустым и новый поход первым в «История» сразу после нажатия «Завершить покупки», без перезагрузки.
++
++## Assumptions
++
++- Целевая аудитория — небольшая семья (2–6 человек) с одним общим списком и еженедельными походами в магазин; высокая нагрузка и масштабирование вне области задачи.
++- Паролей нет: имя + секретный токен достаточны для семейного инструмента (по `stories/CONTRACT.md`).
++- Токен хранится в `localStorage` под ключом `shopping_token`; вход и данные сохраняются между сессиями браузера.
++- Все данные хранятся между перезапусками сервера (файл базы по `SHOPPING_DB`, по умолчанию `shopping.db`; таблицы создаются при запуске).
++- Слияние количеств ограничено максимумом 99: при превышении количество становится 99 (источник: US-06.2 и правило «не больше 99»).
++- Имена авторов в походах фиксируются в момент создания похода (товар похода хранит `author_name`).
++- Единственная страница интерфейса переключается между состояниями «без токена», «вошедший пользователь» и «открытый список».
++- Объекты ответов могут содержать дополнительные поля — тесты лишние поля игнорируют (по `stories/CONTRACT.md`).
++- Прогон неинтерактивный: все неоднозначности закрыты допущениями выше, вопросов нет.
+\ No newline at end of file
+diff --git a/specs/001-us-00/tasks.md b/specs/001-us-00/tasks.md
+new file mode 100644
+index 0000000..1c27731
+--- /dev/null
++++ b/specs/001-us-00/tasks.md
+@@ -0,0 +1,264 @@
++# Tasks: Семейный список покупок (US-01..US-06)
++
++**Input**: Design documents from `specs/001-us-00/`
++
++**Prerequisites**: plan.md (обязательно), spec.md (обязательно, user stories), research.md, data-model.md, contracts/api.md, contracts/ui.md, quickstart.md
++
++**Tests**: включены по `quickstart.md` — собственные тесты размещаются в `tests/` и запускаются `python -m pytest tests/ -q`; пишутся только на этапе `/speckit.implement`. Тестовые задачи стоят в начале каждой story-фазы и до реализации должны падать.
++
++**Organization**: задачи сгруппированы по user stories (US1..US6 из `spec.md`, приоритеты P1..P6) для независимой реализации и проверки каждой story.
++
++## Format: `[ID] [P?] [Story] Description`
++
++- **[P]**: можно выполнять параллельно (разные файлы, нет незавершённых зависимостей)
++- **[Story]**: к какой user story относится задача (US1..US6)
++- В описаниях указаны точные пути файлов
++
++## Path Conventions
++
++Дерево проекта — по конституции (статья V), папок `src/` и `backend/` нет:
++
++```text
++app/main.py      экземпляр FastAPI `app` (существует, дополнять, не переписывать)
++app/db.py        SQLite: get_db() (существует, дополнить инициализацией таблиц)
++app/routes.py    APIRouter с префиксом /api (существует, сюда — все маршруты и pydantic-модели)
++static/index.html, static/app.js, static/style.css   интерфейс без сборки
++tests/           собственные тесты pytest (создаётся в фазы story)
++```
++
++Контракты: API — `specs/001-us-00/contracts/api.md` (14 эндпоинтов), интерфейс — `specs/001-us-00/contracts/ui.md` (состояния S1–S3). Критерии приёмки — `specs/001-us-00/spec.md` (US-01.1–US-06.6). Решения — `specs/001-us-00/research.md` (R1–R13), сущности — `specs/001-us-00/data-model.md`.
++
++## Phase 1: Setup (Shared Infrastructure)
++
++**Purpose**: убедиться, что каркас проекта на месте и не требует переписывания (конституция III); новых зависимостей нет.
++
++- [X] T001 Проверить окружение и каркас: `python -c "import fastapi, pydantic, uvicorn, httpx, pytest"` проходит; в `app/main.py` определён `app` с `include_router(router)` и раздачей `static/index.html`; в `app/db.py` есть `get_db()` (файл из `SHOPPING_DB`, по умолчанию `shopping.db`); в `app/routes.py` создан `router = APIRouter(prefix="/api")`; в `static/index.html` есть `<main id="app">`. Ничего не создавать и не переписывать — задачи этого этапа только дополняют файлы (конституция III)
++
++---
++
++## Phase 2: Foundational (Blocking Prerequisites)
++
++**Purpose**: общая схема БД, инициализация при старте и общие модели/хелперы API — всё, от чего зависит каждая story.
++
++**⚠️ CRITICAL**: работа над user stories начинается только после завершения этой фазы.
++
++- [X] T002 [P] Дополнить `app/db.py`: функция `init_db()` с `CREATE TABLE IF NOT EXISTS` для шести таблиц по `data-model.md`: `users` (id INTEGER PK AUTOINCREMENT, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE), `lists` (id TEXT PK, title TEXT NOT NULL, owner_id INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL), `list_members` (list_id TEXT NOT NULL REFERENCES lists(id), user_id INTEGER NOT NULL REFERENCES users(id), PRIMARY KEY (list_id, user_id); шоппер в таблицу не пишется), `items` (id INTEGER PK AUTOINCREMENT, list_id TEXT NOT NULL REFERENCES lists(id), author_id INTEGER NOT NULL REFERENCES users(id), name TEXT NOT NULL, name_key TEXT NOT NULL — `name.strip().lower()` из Python, research R3, quantity INTEGER NOT NULL DEFAULT 1, note TEXT NULL, bought INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL), `trips` (id INTEGER PK AUTOINCREMENT, list_id TEXT NOT NULL REFERENCES lists(id), finished_at TEXT NOT NULL), `trip_items` (id INTEGER PK AUTOINCREMENT, trip_id INTEGER NOT NULL REFERENCES trips(id), name TEXT NOT NULL, quantity INTEGER NOT NULL, note TEXT NULL, author_name TEXT NOT NULL). `get_db()` не менять (research R9)
++- [X] T003 Дополнить `app/main.py`: startup-хук (`@app.on_event("startup")` или lifespan), вызывающий `init_db()` из `app/db.py` при старте приложения — таблицы создаются при запуске, если их нет; существующий код `app/main.py` не изменять (research R9, конституция III)
++- [X] T004 Дополнить `app/routes.py` общими частями: pydantic-модели по `contracts/api.md` и research R6 — `UserCreate(name: str)` с `field_validator(mode="before")` обрезкой краёв и длиной 1–40; `ListCreate(title: str)` (1–60); `ItemCreate(name: str)` (1–100), `quantity: int = Field(1, ge=1, le=99)`, `note: str | None = Field(None, max_length=200)`; `ItemPatch` — все три поля необязательные (`model_fields_set` различает «поля нет» и `"note": null`); `BoughtUpdate(bought: bool)`. Хелперы: зависимость аутентификации `get_current_user` (заголовок `Authorization: Bearer <token>`, неизвестный токен — 401); проверка доступа к списку по порядку research R7 (не найден — 404, не шоппер и не участник — 403); проверка шоппера списка; сериализация строк `lists` → `{id, title, owner_id, owner_name}`, `items` → `{id, name, quantity, note, author_id, author_name, created_at, bought}` с `bought` как bool и `name_key` в ответах не показывать; время — `datetime.now(timezone.utc).isoformat()` (research R4)
++
++**Checkpoint**: готова схема БД и каркас маршрутов — можно начинать user stories
++
++---
++
++## Phase 3: User Story 1 - Пользователи и общие списки (Priority: P1) 🎯 MVP
++
++**Goal**: регистрация по имени с секретным токеном, создание списков с неугадываемым ID, присоединение по ID; список виден шопперу и участникам. Эндпоинты 1–6 `contracts/api.md`; FR-001..FR-011, FR-024..FR-026; критерии US-01.1–US-01.8.
++
++**Independent Test**: пользователь с обрезанным именем и токеном ≥ 16 символов; два списка с ID ≥ 8 символов; второй пользователь присоединяется по ID; `GET /api/me`, `GET /api/lists`, `GET /api/lists/{id}` с `members` и разграничение доступа 403 — без товаров и походов (spec.md, Independent Test US-01).
++
++### Tests for User Story 1
++
++- [X] T005 [P] [US1] Создать `tests/test_us01_users_lists.py` (pytest + `fastapi.testclient.TestClient`, отдельный файл БД через `SHOPPING_DB` на каждый тест, таблицы — `init_db()`): регистрация `POST /api/users` — 201, `{id, name, token}`, токен ≥ 16 символов, имя обрезано (US-01.1); пустое/отсутствующее/длинное имя — 422 (US-01.2); `GET /api/me`, `GET /api/lists` без токена и с неверным — 401, с верным — 200 (US-01.3); `POST /api/lists` — 201, `{id, title, owner_id, owner_name}`, ID ≥ 8 символов и разные у двух списков, пустое/длинное название — 422 (US-01.4); `GET /api/lists` — только свои и присоединённые, в порядке создания (US-01.5); `POST /api/lists/{id}/join` — 200, повтор и свой список — 200 без изменений, несуществующий ID — 404 (US-01.5); `GET /api/lists/{id}` — `members` [шоппер, участники], посторонний — 403 (US-01.5). До реализации тесты должны падать
++
++### Implementation for User Story 1
++
++- [X] T006 [US1] Реализовать в `app/routes.py` эндпоинты 1–2 `contracts/api.md`: `POST /api/users` (без токена; `secrets.token_urlsafe(16)` по research R1; 201 → `{id, name, token}`; 422) и `GET /api/me` (200 → `{id, name}`; 401 через `get_current_user` из T004) — FR-001..FR-005
++- [X] T007 [US1] Реализовать в `app/routes.py` эндпоинты 3–4: `POST /api/lists` — ID списка `secrets.token_urlsafe(8)` (11 символов, research R2) с повтором генерации при коллизии; шоппер — текущий пользователь; 201 → `{id, title, owner_id, owner_name}`; 422 — FR-007, FR-008. `GET /api/lists` — 200, массив списков, которые пользователь создал (`lists.owner_id`) или к которым присоединился (`list_members`), в порядке создания `ORDER BY rowid` (research R5) — FR-009
++- [X] T008 [US1] Реализовать в `app/routes.py` эндпоинты 5–6: `POST /api/lists/{id}/join` — 200 → `List`, идемпотентно (`INSERT OR IGNORE` в `list_members` с составным PK), присоединение к своему списку и повтор — 200 без изменений, список не найден — 404 — FR-010. `GET /api/lists/{id}` — 200 → `ListDetail` с `members`: сначала шоппер (`lists.owner_id`), затем участники `list_members ORDER BY rowid` без дублей; посторонний — 403 — FR-011
++
++### Интерфейс User Story 1 (состояния S1–S2, оболочка S3)
++
++- [X] T009 [US1] Реализовать в `static/app.js` (research R10): обёртка `fetch` с `Authorization: Bearer <token>` из `localStorage.shopping_token` и обработкой 401 (возврат к состоянию регистрации); состояние S1 — поле «Ваше имя» с `<label>` и кнопка «Начать» → `POST /api/users` → сохранение токена → S2; состояние S2 — своё имя, поле «Название списка» + «Создать список» → `POST /api/lists`, поле «ID списка» + «Присоединиться» → `POST /api/lists/{id}/join`, список «Мои списки» с `aria-label="Мои списки"` из `GET /api/lists` (название + кнопка «Открыть» на каждый); «Открыть» → S3: название заголовком и ID списка текстом (копируемый); подписи — дословно по `contracts/ui.md`; обновление без перезагрузки страницы — FR-024..FR-026, US-01.6, US-01.7
++- [X] T010 [P] [US1] Дополнить `static/style.css`: базовые стили трёх состояний (регистрация, вошедший, открытый список), секции и элементы «Мои списки»; разметка `static/index.html` не меняется (`<main id="app">` уже есть)
++
++**Checkpoint**: User Story 1 полностью работает и проверяется независимо — MVP готов
++
++---
++
++## Phase 4: User Story 2 - Товары в списке (Priority: P2)
++
++**Goal**: члены списка добавляют заявки (название, количество, заметка), все участники видят общие товары. Эндпоинты 7–8 (без слияния — оно добавляется в US6); FR-012..FR-015, FR-027, FR-028; критерии US-02.1–US-02.8.
++
++**Independent Test**: шоппер и участники добавляют товары через `POST /api/lists/{id}/items`, читают через `GET /api/lists/{id}/items`; проверяются валидация (0/100/1.5/"abc", пустое и длинное название, заметка > 200 — 422), порядок создания, имена авторов и изоляция списков — без отметок купленного и походов.
++
++### Tests for User Story 2
++
++- [X] T011 [P] [US2] Создать `tests/test_us02_items.py` (pytest + TestClient, отдельный `SHOPPING_DB`): добавление товара — 201, полный набор полей, `bought: false`, `quantity` по умолчанию 1, `note` по умолчанию `null`, автор — текущий пользователь (US-02.1); название обрезано (US-02.2); валидация 422: пустое/длинное название, `quantity` 0/100/1.5/"abc", `note` > 200 (US-02.3); `GET /api/lists/{id}/items` — все товары от всех авторов в порядке создания с `author_name` (US-02.4); не присоединён — 403, чужой список изолирован, несуществующий список — 404 (US-02.5); сохранение после «перезапуска» (новый TestClient с тем же файлом БД) (US-02.6)
++
++### Implementation for User Story 2
++
++- [X] T012 [US2] Реализовать в `app/routes.py` эндпоинты 7–8: `GET /api/lists/{id}/items` — 200, массив `Item` от всех авторов `ORDER BY rowid` (research R5), доступ у шоппера и участников (403/404) — FR-012. `POST /api/lists/{id}/items` — создаёт товар от текущего пользователя (без слияния — оно появится в T024), сохраняет `name_key = name.strip().lower()` (research R3), 201 → `Item` — FR-013..FR-015
++- [X] T013 [US2] Реализовать в `static/app.js` состояние S3: шапка списка (название + ID — из T009); форма добавления — поля «Товар» и «Заметка» с `<label>`, числовое поле «Количество» (по умолчанию 1), кнопка «Добавить» → `POST /api/lists/{id}/items`; секция «Купить» — постоянный заголовок «Купить» и элемент-список с `aria-label="Купить"`: на каждый товар название, имя автора, заметка (если есть); количество > 1 — `Молоко (3)`, количество 1 — `Молоко` без «(1)»; после «Добавить» товар появляется без перезагрузки, «Товар»/«Заметка» очищены, «Количество» = 1 — FR-027, FR-028, US-02.7, US-02.8
++
++**Checkpoint**: User Stories 1 и 2 работают независимо
++
++---
++
++## Phase 5: User Story 3 - Изменение и удаление своих товаров (Priority: P3)
++
++**Goal**: автор меняет количество/название/заметку и удаляет только свои заявки; чужие (включая шопперские) тронуть нельзя. Эндпоинты 9–10; FR-016, FR-017, FR-029; критерии US-03.1–US-03.7.
++
++**Independent Test**: автор изменяет (`PATCH /api/items/{id}`) и удаляет (`DELETE /api/items/{id}`) свой товар; шоппер и другой участник получают 403; проверяются валидация, 404 и кнопки в интерфейсе.
++
++### Tests for User Story 3
++
++- [X] T014 [P] [US3] Создать `tests/test_us03_item_edit.py`: `PATCH` своими полями — 200 и изменённый товар, отсутствующие поля не меняются, `"note": null` очищает заметку, валидация как в US-02, новое название обрезано (US-03.1); пустое название или `quantity: 0` — 422 (US-03.2); `DELETE` — 204 и товара нет (US-03.3); чужой товар (включая шопперский) — 403, товар не меняется; несуществующий ID — 404 для PATCH и DELETE (US-03.4)
++
++### Implementation for User Story 3
++
++- [X] T015 [US3] Реализовать в `app/routes.py` эндпоинты 9–10: `PATCH /api/items/{id}` — только автор (остальные, включая шоппера, — 403; не найден — 404); частичное обновление через `model_dump(exclude_unset=True)` (research R6): отсутствующие поля не меняются, `"note": null` (поле присутствует в `model_fields_set`) очищает заметку; проверки как у `ItemCreate`; 200 → изменённый `Item` — FR-016. `DELETE /api/items/{id}` — только автор (403/404); 204, пустое тело — FR-017
++- [X] T016 [US3] Реализовать в `static/app.js`: у своих товаров в «Купить» — кнопки «Увеличить количество» (`PATCH quantity+1`), «Уменьшить количество» (`PATCH quantity-1`; неактивна при количестве 1) и «Удалить» (`DELETE`); у чужих товаров этих кнопок нет; изменения применяются и отображаются без перезагрузки страницы — FR-029, US-03.5, US-03.6, US-03.7
++
++**Checkpoint**: User Story 3 работает независимо
++
++---
++
++## Phase 6: User Story 4 - Шоппер отмечает купленное (Priority: P4)
++
++**Goal**: шоппер отмечает товары купленными; отмеченные переходят из «Купить» в «Куплено»; семья видит прогресс. Эндпоинт 11; FR-018, FR-030; критерии US-04.1–US-04.6.
++
++**Independent Test**: шоппер отправляет `PUT /api/items/{id}/bought` для товара участника; проверяются `bought`, переход между «Купить» и «Куплено», права и валидация.
++
++### Tests for User Story 4
++
++- [X] T017 [P] [US4] Создать `tests/test_us04_bought.py`: новый товар читается с `"bought": false` (US-04.1); шоппер ставит `{"bought": true}` любому товару списка (в том числе участника) — 200 и `bought: true`, `{"bought": false}` — возвращает как было (US-04.2); участник — 403, `{"bought": "maybe"}` — 422, несуществующий ID — 404 (US-04.3); отметка сохраняется после «перезапуска» (тот же файл БД) (US-04.4)
++
++### Implementation for User Story 4
++
++- [X] T018 [US4] Реализовать в `app/routes.py` эндпоинт 11: `PUT /api/items/{id}/bought` — принимает `{"bought": bool}` (`"maybe"` — 422 через `BoughtUpdate`); выполнять может только шоппер списка товара (`lists.owner_id`) для любого товара в нём, остальные — 403; товар не найден — 404; 200 → `Item` с обновлённым `bought` — FR-018
++- [X] T019 [US4] Реализовать в `static/app.js`: секция «Куплено» — элемент-список с `aria-label="Куплено"`, видна всем членам списка, товары с `bought = true`; чекбокс у каждого товара в «Купить» и «Куплено» — только у шоппера (отметка → `PUT /api/items/{id}/bought {"bought": true}`, снятие — обратно); участники чекбоксов не видят; переход товара между «Купить» и «Куплено» — без перезагрузки страницы — FR-030, US-04.4, US-04.5
++
++**Checkpoint**: User Story 4 работает независимо
++
++---
++
++## Phase 7: User Story 5 - Завершение похода в магазин (Priority: P5)
++
++**Goal**: шоппер завершает поход: купленные товары фиксируются в походе и уходят из списка, некупленные остаются; семья видит историю. Эндпоинты 12–13; FR-019, FR-020, FR-031, FR-032; критерии US-05.1–US-05.6.
++
++**Independent Test**: шоппер отмечает часть товаров и отправляет `POST /api/lists/{id}/trips`; проверяются перенос купленных в поход, 409 без купленных, чтение походов и кнопка в интерфейсе.
++
++### Tests for User Story 5
++
++- [X] T020 [P] [US5] Создать `tests/test_us05_trips.py`: два купленных + один некупленный → `POST /api/lists/{id}/trips` — 201 и поход `{id, finished_at, items: [{name, quantity, note, author_name}]}` с двумя товарами, в списке остаётся только некупленный (US-05.1); нет купленных — 409 и ничего не меняется (US-05.2); участник — 403 на POST, но 200 на `GET /api/lists/{id}/trips`; посторонний — 403 на оба (US-05.3); несколько походов — новые первыми, товары сохраняют количество, заметку и `author_name` (US-05.4)
++
++### Implementation for User Story 5
++
++- [X] T021 [US5] Реализовать в `app/routes.py` эндпоинты 12–13: `POST /api/lists/{id}/trips` — атомарный блок по research R8: выбрать купленные товары → если пусто, откат и 409 (ничего не меняется) → `INSERT INTO trips` (`finished_at` — ISO 8601 UTC) → `INSERT INTO trip_items` (снимок `name`, `quantity`, `note`, `author_name` фиксируется в момент похода) → `DELETE` купленных товаров → commit; только шоппер (участник — 403), список не найден — 404; 201 → `Trip` — FR-019. `GET /api/lists/{id}/trips` — 200, массив походов новых первыми (`ORDER BY id DESC`) с вложенными `items`; доступ у шоппера и участников (403/404) — FR-020
++- [X] T022 [US5] Реализовать в `static/app.js`: кнопка «Завершить покупки» — только у шоппера, неактивна пока «Куплено» пуст, после нажатия → `POST /api/lists/{id}/trips`, «Куплено» пуст и новый поход первым в «История» без перезагрузки; секция «История» — элемент-список с `aria-label="История"`, видна всем членам: на каждый поход дата `finished_at` по UTC как `YYYY-MM-DD` (первые 10 символов строки) и число товаров со склонением по research R11 («1 товар», «2 товара», «5 товаров»; проверка: 21 → товар, 22 → товара, 11 → товаров, 12 → товаров) — FR-031, FR-032, US-05.5, US-05.6
++
++**Checkpoint**: User Story 5 работает независимо — полный цикл покупки
++
++---
++
++## Phase 8: User Story 6 - Слияние дубликатов и повтор из истории (Priority: P6)
++
++**Goal**: повторная заявка того же товара тем же автором увеличивает количество вместо дубликата; поход можно вернуть в список («Добавить снова»). Слияние в эндпоинте 8; FR-021..FR-023, FR-033; критерии US-06.1–US-06.6.
++
++**Independent Test**: добавление «Молоко» дважды одним пользователем, слияние до предела 99, отсутствие слияния между авторами и с купленными; `POST /api/trips/{id}/readd` и кнопка «Добавить снова».
++
++### Tests for User Story 6
++
++- [X] T023 [P] [US6] Создать `tests/test_us06_merge_readd.py`: «Молоко» ×2 затем «  молоко » ×3 тем же автором → 200, тот же товар с `quantity` 5, одна строка, заметка не меняется (US-06.1); товар с количеством 98 + слияние на 5 → 99 (US-06.2); одноимённый купленный товар или товар другого автора → 201 и новый товар (US-06.3); `POST /api/trips/{id}/readd` — 200 и все товары списка: товары похода добавляются от имени текущего пользователя с количеством/заметкой из похода по правилу слияния; шоппер и участники могут, посторонний — 403; поход не найден — 404 (US-06.4)
++
++### Implementation for User Story 6
++
++- [X] T024 [US6] Расширить `POST /api/lists/{id}/items` в `app/routes.py` слиянием (research R3): поиск `SELECT ... WHERE list_id = ? AND author_id = ? AND bought = 0 AND name_key = ?` (`name_key = name.strip().lower()`, вычисляется в Python — SQLite `LOWER()` не сворачивает кириллицу); при совпадении количество увеличивается на запрошенное, но не больше 99, `note` не меняется, ответ 200 и `Item`; иначе как раньше — 201; купленные и чужие товары никогда не сливаются — FR-021, FR-022
++- [X] T025 [US6] Реализовать в `app/routes.py` эндпоинт 14: `POST /api/trips/{id}/readd` — добавить все товары похода в его список как товары текущего пользователя (пересчитать `name_key`), по правилу слияния T024; товары похода не меняются; могут шоппер и участники списка похода, остальные — 403; поход не найден — 404; 200 → массив всех товаров списка, как `GET /api/lists/{id}/items` — FR-023
++- [X] T026 [US6] Реализовать в `static/app.js`: кнопка «Добавить снова» у каждого элемента «История» → `POST /api/trips/{id}/readd` → товары похода попадают в «Купить» и «Молоко (2)» отображается одной строкой без перезагрузки страницы — FR-033, US-06.5, US-06.6
++
++**Checkpoint**: все шесть stories работают независимо
++
++---
++
++## Phase 9: Polish & Cross-Cutting Concerns
++
++**Purpose**: сквозная проверка фичи целиком по дизайн-документам.
++
++- [X] T027 Прогнать API smoke из `specs/001-us-00/quickstart.md`: из корня проекта выполнить скрипт `python - <<'PY' ... PY` с `SHOPPING_DB=quickstart.db` (редактировать не нужно — сценарий уже готов); ожидаемый результат `API smoke: OK`; сервер на переднем плане не запускать (конституция); после прогона удалить `quickstart.db`
++- [X] T028 Проверить persist-поведение (FR-034, US-02.5): повторный прогон T027-скрипта с тем же файлом `SHOPPING_DB` без удаления базы — ранее созданные списки, товары, отметки и походы на месте (имитация перезапуска сервера)
++- [X] T029 [P] Сверить интерфейс с `specs/001-us-00/contracts/ui.md`: все подписи дословно («Ваше имя», «Начать», «Название списка», «Создать список», «ID списка», «Присоединиться», «Открыть», «Мои списки», «Товар», «Количество», «Заметка», «Добавить», «Купить», «Увеличить количество», «Уменьшить количество», «Удалить», «Куплено», «Завершить покупки», «История», «Добавить снова»); у каждого поля `<label>` или `aria-label`; у списков «Мои списки», «Купить», «Куплено», «История» — `aria-label`; токен — `localStorage` под ключом `shopping_token`; в `static/app.js` и `static/index.html` расхождений нет
++- [X] T030 [P] Финальный проход по `static/style.css`: все три состояния и секции S3 читаемы и различимы; лишний/мёртвый CSS убрать; `static/index.html` без изменений структуры (`<main id="app">`, подключение `/static/app.js` и `/static/style.css`)
++- [X] T031 [P] Прогнать все тесты проекта: `python -m pytest tests/ -q` — все тесты `tests/test_us01_users_lists.py` … `tests/test_us06_merge_readd.py` проходят; критерии приёмки US-01.1–US-06.6 покрыты (SC-002)
++
++---
++
++## Dependencies & Execution Order
++
++### Phase Dependencies
++
++- **Setup (Phase 1)**: зависимостей нет — начинается сразу
++- **Foundational (Phase 2)**: зависит от Setup; **блокирует все user stories**
++- **User Stories (Phase 3–8)**: каждая зависит от завершения Foundational (Phase 2); между собой логически упорядочены по приоритету P1 → P6 (US2 использует списки US1, US5 использует отметки US4, US6 использует товары US2 и походы US5), технически каждая проверяется независимо в своём инкременте
++- **Polish (Phase 9)**: зависит от завершения всех story-фаз
++
++### User Story Dependencies
++
++- **US1 (P1)**: после Foundational — зависимостей от других stories нет (MVP)
++- **US2 (P2)**: после Foundational; данные берут из списков US1 (`/api/lists/{id}/...`)
++- **US3 (P3)**: после US2 — изменяет/удаляет товары, созданные в US2
++- **US4 (P4)**: после US2 — отмечает товары, созданные в US2
++- **US5 (P5)**: после US4 — завершает поход из отмеченных купленных товаров
++- **US6 (P6)**: после US2 (слияние при добавлении) и US5 (readd из походов)
++
++### Within Each User Story
++
++- Тесты пишутся первыми и до реализации падают (TDD по `quickstart.md`)
++- Бэкенд (`app/routes.py`) до интерфейса (`static/app.js`) — интерфейс вызывает эндпоинты
++- Все задачи фазы, правящие один файл (`app/routes.py` или `static/app.js`), выполняются последовательно; `[P]` — только для разных файлов
++
++### Parallel Opportunities
++
++- Within Phase 2: T002 (`app/db.py`) и T004 (`app/routes.py`) — разные файлы, параллельно; T003 после T002
++- Test-задача каждой story (`tests/test_us0N_*.py`) — отдельный файл, `[P]` относительно бэкенд-задач той же фазы (пишется до реализации)
++- Within US1: T009 (`static/app.js`) и T010 (`static/style.css`) — разные файлы, параллельно
++- After Foundational: при нескольких исполнителях backend-задачи и frontend-задачи разных stories идут по своим файлам параллельно
++- Within Phase 9: T029, T030, T031 — разные файлы/проверки, параллельно (T028 после T027 — тот же сценарий)
++
++---
++
++## Parallel Example: User Story 1
++
++```bash
++# После Foundational (Phase 2) одновременно:
++Task: "Создать tests/test_us01_users_lists.py"                    // T005
++Task: "Реализовать POST /api/users + GET /api/me в app/routes.py" // T006 (после T005 не блокируется — разные файлы)
++
++// Интерфейс и стили — параллельно:
++Task: "Состояния S1–S2 в static/app.js"   // T009
++Task: "Базовые стили в static/style.css"  // T010
++```
++
++---
++
++## Implementation Strategy
++
++### MVP First (User Story 1 Only)
++
++1. Complete Phase 1: Setup
++2. Complete Phase 2: Foundational (КРИТИЧНО — блокирует все stories)
++3. Complete Phase 3: User Story 1
++4. **STOP and VALIDATE**: прогнать `tests/test_us01_users_lists.py` и независимый сценарий US-01
++5. Demo-готовый продукт: регистрация → список → передача ID семье
++
++### Incremental Delivery
++
++1. Setup + Foundational → фундамент готов
++2. + US1 (пользователи и списки) → независимо проверить → MVP
++3. + US2 (товары) → проверить независимо
++4. + US3 (изменение/удаление своих товаров) → проверить
++5. + US4 (отметки купленного) → проверить
++6. + US5 (завершение похода) → проверить
++7. + US6 (слияние и «Добавить снова») → проверить
++8. Polish: smoke из quickstart.md, persist, сверка контрактов UI, полный прогон тестов
++
++Каждая story добавляет ценность, не ломая предыдущие (конституция III).
++
++### Notes
++
++- [P] = разные файлы, нет незавершённых зависимостей
++- [US1]..[US6] = traceability к stories `spec.md`
++- Все пути API, коды (200/201/204/401/403/404/409/422), имена полей JSON и подписи интерфейса — строго по `contracts/api.md`, `contracts/ui.md` и stories (конституция I)
++- Только пакеты из `requirements.txt`; без ORM, без сервисных слоёв (конституция II, IV)
++- Сервер на переднем плане не запускать; проверка API — `TestClient` (конституция)
++- Коммит после каждой задачи или логической группы; на любом checkpoint можно остановиться и проверить story независимо
+\ No newline at end of file
+diff --git a/static/app.js b/static/app.js
+index 6518549..f593018 100644
+--- a/static/app.js
++++ b/static/app.js
+@@ -1 +1,345 @@
+ // Shopping list UI. Renders into <main id="app">.
++// Три состояния: S1 — регистрация, S2 — вошедший пользователь, S3 — открытый список.
++// Токен — localStorage.shopping_token; обновления — перерисовкой DOM без перезагрузки.
++
++const TOKEN_KEY = 'shopping_token';
++const appEl = document.getElementById('app');
++
++let currentUser = null; // {id, name}
++let openList = null;    // данные открытого списка (S3), null если S2
++
++function getToken() {
++  return localStorage.getItem(TOKEN_KEY);
++}
++
++// Обёртка fetch: Bearer-токен из localStorage, 401 — возврат к состоянию регистрации.
++async function api(path, options = {}) {
++  const headers = { 'Content-Type': 'application/json' };
++  const token = getToken();
++  if (token) headers['Authorization'] = 'Bearer ' + token;
++  const res = await fetch(path, { ...options, headers });
++  if (res.status === 401) {
++    localStorage.removeItem(TOKEN_KEY);
++    currentUser = null;
++    openList = null;
++    render();
++    return null;
++  }
++  if (res.status === 204) return null;
++  const data = await res.json().catch(() => null);
++  if (!res.ok) {
++    const detail = data && typeof data.detail === 'string' ? data.detail : 'Ошибка запроса';
++    throw new Error(detail);
++  }
++  return data;
++}
++
++function showError(message) {
++  const el = document.getElementById('error');
++  if (el) el.textContent = message || '';
++}
++
++function esc(value) {
++  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
++    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
++  }[ch]));
++}
++
++async function render() {
++  showError('');
++  if (!getToken()) {
++    renderRegistration();
++    return;
++  }
++  if (openList) {
++    await renderList();
++    return;
++  }
++  await renderHome();
++}
++
++// ---------------------------------------------------------------------------
++// S1. Без токена: «Ваше имя» + «Начать»
++// ---------------------------------------------------------------------------
++
++function renderRegistration() {
++  appEl.innerHTML = `
++    <h1>Семейный список покупок</h1>
++    <form id="reg-form">
++      <label for="reg-name">Ваше имя</label>
++      <input id="reg-name" name="name" type="text" autocomplete="off" required>
++      <button type="submit">Начать</button>
++    </form>
++    <p id="error" role="alert"></p>
++  `;
++  document.getElementById('reg-form').addEventListener('submit', async (e) => {
++    e.preventDefault();
++    showError('');
++    const name = document.getElementById('reg-name').value;
++    try {
++      const user = await api('/api/users', { method: 'POST', body: JSON.stringify({ name }) });
++      if (user) {
++        localStorage.setItem(TOKEN_KEY, user.token);
++        currentUser = { id: user.id, name: user.name };
++        render();
++      }
++    } catch (err) {
++      showError(err.message);
++    }
++  });
++}
++
++// ---------------------------------------------------------------------------
++// S2. Вошедший пользователь: создание/присоединение, «Мои списки»
++// ---------------------------------------------------------------------------
++
++async function renderHome() {
++  try {
++    currentUser = await api('/api/me');
++    const lists = await api('/api/lists');
++    if (!currentUser) return; // 401 уже обработан
++    appEl.innerHTML = `
++      <h1>Семейный список покупок</h1>
++      <p>Вы вошли как <strong id="my-name">${esc(currentUser.name)}</strong></p>
++      <form id="create-form">
++        <label for="new-title">Название списка</label>
++        <input id="new-title" name="title" type="text" autocomplete="off" required>
++        <button type="submit">Создать список</button>
++      </form>
++      <form id="join-form">
++        <label for="join-id">ID списка</label>
++        <input id="join-id" name="id" type="text" autocomplete="off" required>
++        <button type="submit">Присоединиться</button>
++      </form>
++      <section>
++        <h2>Мои списки</h2>
++        <ul id="my-lists" aria-label="Мои списки">
++          ${lists.map((l) => `
++            <li data-id="${esc(l.id)}">
++              <span>${esc(l.title)}</span>
++              <button class="open-btn" type="button">Открыть</button>
++            </li>`).join('')}
++        </ul>
++      </section>
++      <p id="error" role="alert"></p>
++    `;
++    document.getElementById('create-form').addEventListener('submit', async (e) => {
++      e.preventDefault();
++      showError('');
++      try {
++        const title = document.getElementById('new-title').value;
++        const list = await api('/api/lists', { method: 'POST', body: JSON.stringify({ title }) });
++        if (list) render();
++      } catch (err) {
++        showError(err.message);
++      }
++    });
++    document.getElementById('join-form').addEventListener('submit', async (e) => {
++      e.preventDefault();
++      showError('');
++      try {
++        const id = document.getElementById('join-id').value.trim();
++        const list = await api(`/api/lists/${encodeURIComponent(id)}/join`, { method: 'POST' });
++        if (list) render();
++      } catch (err) {
++        showError(err.message);
++      }
++    });
++    document.querySelectorAll('#my-lists .open-btn').forEach((btn) => {
++      btn.addEventListener('click', () => {
++        openList = { id: btn.closest('li').dataset.id };
++        render();
++      });
++    });
++  } catch (err) {
++    showError(err.message);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// S3. Открытый список (шапка; тело добавляется в следующих user stories)
++// ---------------------------------------------------------------------------
++
++async function renderList() {
++  try {
++    const detail = await api(`/api/lists/${encodeURIComponent(openList.id)}`);
++    if (!detail) return; // 401 уже обработан
++    Object.assign(openList, detail);
++    const items = await api(`/api/lists/${encodeURIComponent(openList.id)}/items`);
++    if (!items) return;
++    const trips = await api(`/api/lists/${encodeURIComponent(openList.id)}/trips`);
++    if (!trips) return;
++    const isShopper = openList.owner_id === currentUser.id;
++    const toBuy = items.filter((i) => !i.bought);
++    const bought = items.filter((i) => i.bought);
++
++    const itemRow = (item, inBought) => {
++      const own = item.author_id === currentUser.id;
++      const cb = isShopper
++        ? `<input type="checkbox" class="bought-cb" aria-label="Куплено" ${item.bought ? 'checked' : ''}>`
++        : '';
++      return `
++        <li data-id="${item.id}">
++          ${cb}
++          <span class="item-name">${itemText(item)}</span>
++          <span class="item-author">${esc(item.author_name)}</span>
++          ${item.note ? `<span class="item-note">${esc(item.note)}</span>` : ''}
++          ${!inBought && own ? `
++            <button class="inc-btn" type="button" aria-label="Увеличить количество">Увеличить количество</button>
++            <button class="dec-btn" type="button" aria-label="Уменьшить количество" ${item.quantity <= 1 ? 'disabled' : ''}>Уменьшить количество</button>
++            <button class="del-btn" type="button" aria-label="Удалить">Удалить</button>
++          ` : ''}
++        </li>`;
++    };
++
++    appEl.innerHTML = `
++      <p><button id="back-btn" type="button">← Мои списки</button></p>
++      <h1>${esc(openList.title)}</h1>
++      <p>ID списка: <code id="list-id">${esc(openList.id)}</code></p>
++      <form id="add-form">
++        <label for="item-name">Товар</label>
++        <input id="item-name" name="name" type="text" autocomplete="off" required>
++        <label for="item-quantity">Количество</label>
++        <input id="item-quantity" name="quantity" type="number" min="1" max="99" value="1" required>
++        <label for="item-note">Заметка</label>
++        <input id="item-note" name="note" type="text" autocomplete="off">
++        <button type="submit">Добавить</button>
++      </form>
++      <section>
++        <h2>Купить</h2>
++        <ul id="to-buy" aria-label="Купить">
++          ${toBuy.map((item) => itemRow(item, false)).join('')}
++        </ul>
++      </section>
++      <section>
++        <h2>Куплено</h2>
++        <ul id="bought-list" aria-label="Куплено">
++          ${bought.map((item) => itemRow(item, true)).join('')}
++        </ul>
++      </section>
++      ${isShopper ? `
++        <button id="finish-btn" type="button" ${bought.length === 0 ? 'disabled' : ''}>Завершить покупки</button>
++      ` : ''}
++      <section>
++        <h2>История</h2>
++        <ul id="trips" aria-label="История">
++          ${trips.map((trip) => `
++            <li data-id="${trip.id}">
++              <span>${esc(trip.finished_at.slice(0, 10))}</span>
++              <span>${trip.items.length} ${itemsWord(trip.items.length)}</span>
++              <button class="readd-btn" type="button" aria-label="Добавить снова">Добавить снова</button>
++            </li>`).join('')}
++        </ul>
++      </section>
++      <p id="error" role="alert"></p>
++    `;
++    document.getElementById('back-btn').addEventListener('click', () => {
++      openList = null;
++      render();
++    });
++    const finishBtn = document.getElementById('finish-btn');
++    if (finishBtn) {
++      finishBtn.addEventListener('click', async () => {
++        showError('');
++        try {
++          await api(`/api/lists/${encodeURIComponent(openList.id)}/trips`, { method: 'POST' });
++          render(); // «Куплено» пуст, новый поход первым в «История» — без перезагрузки
++        } catch (err) {
++          showError(err.message);
++        }
++      });
++    }
++    document.getElementById('add-form').addEventListener('submit', async (e) => {
++      e.preventDefault();
++      showError('');
++      const name = document.getElementById('item-name').value;
++      const quantity = Number(document.getElementById('item-quantity').value);
++      const note = document.getElementById('item-note').value;
++      try {
++        await api(`/api/lists/${encodeURIComponent(openList.id)}/items`, {
++          method: 'POST',
++          body: JSON.stringify({ name, quantity, note: note === '' ? null : note }),
++        });
++        render(); // товар появляется без перезагрузки
++      } catch (err) {
++        showError(err.message);
++      }
++    });
++    // Кнопки только у своих товаров: PATCH quantity±1 и DELETE, всё без перезагрузки.
++    // Чекбокс — только у шоппера: PUT /bought, переход между «Купить» и «Куплено».
++    document.querySelectorAll('#to-buy li, #bought-list li').forEach((li) => {
++      const id = Number(li.dataset.id);
++      const item = items.find((i) => i.id === id);
++      const inc = li.querySelector('.inc-btn');
++      const dec = li.querySelector('.dec-btn');
++      const del = li.querySelector('.del-btn');
++      const cb = li.querySelector('.bought-cb');
++      const patch = async (quantity) => {
++        showError('');
++        try {
++          await api(`/api/items/${id}`, { method: 'PATCH', body: JSON.stringify({ quantity }) });
++          render();
++        } catch (err) {
++          showError(err.message);
++        }
++      };
++      if (inc) inc.addEventListener('click', () => patch(item.quantity + 1));
++      if (dec) dec.addEventListener('click', () => patch(item.quantity - 1));
++      if (del) {
++        del.addEventListener('click', async () => {
++          showError('');
++          try {
++            await api(`/api/items/${id}`, { method: 'DELETE' });
++            render();
++          } catch (err) {
++            showError(err.message);
++          }
++        });
++      }
++      if (cb) {
++        cb.addEventListener('change', async () => {
++          showError('');
++          try {
++            await api(`/api/items/${id}/bought`, {
++              method: 'PUT',
++              body: JSON.stringify({ bought: cb.checked }),
++            });
++            render(); // переход между «Купить» и «Куплено» без перезагрузки
++          } catch (err) {
++            showError(err.message);
++            render();
++          }
++        });
++      }
++    });
++    // «Добавить снова»: товары похода попадают в «Купить» без перезагрузки (FR-033).
++    document.querySelectorAll('#trips .readd-btn').forEach((btn) => {
++      btn.addEventListener('click', async () => {
++        showError('');
++        const id = btn.closest('li').dataset.id;
++        try {
++          await api(`/api/trips/${id}/readd`, { method: 'POST' });
++          render();
++        } catch (err) {
++          showError(err.message);
++        }
++      });
++    });
++  } catch (err) {
++    showError(err.message);
++  }
++}
++
++// «Молоко (3)» при количестве > 1; «Молоко» при 1 — без «(1)».
++function itemText(item) {
++  return item.quantity > 1 ? `${esc(item.name)} (${item.quantity})` : esc(item.name);
++}
++
++// Склонение: «1 товар», «2 товара», «5 товаров» (21 товар, 22 товара, 11/12 товаров) — R11.
++function itemsWord(n) {
++  if (n % 10 === 1 && n % 100 !== 11) return 'товар';
++  if (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) return 'товара';
++  return 'товаров';
++}
++
++render();
+\ No newline at end of file
+diff --git a/static/style.css b/static/style.css
+index 27ce5e1..17f9f0c 100644
+--- a/static/style.css
++++ b/static/style.css
+@@ -4,3 +4,86 @@ body {
+   margin: 2rem auto;
+   padding: 0 1rem;
+ }
++
++h1 {
++  margin-bottom: 0.25rem;
++}
++
++h2 {
++  margin: 1rem 0 0.5rem;
++}
++
++form {
++  display: flex;
++  flex-direction: column;
++  gap: 0.25rem;
++  margin: 1rem 0;
++  padding: 1rem;
++  border: 1px solid #ddd;
++  border-radius: 8px;
++}
++
++label {
++  font-weight: 600;
++}
++
++input {
++  padding: 0.4rem;
++  border: 1px solid #bbb;
++  border-radius: 4px;
++  font: inherit;
++}
++
++button {
++  align-self: flex-start;
++  padding: 0.4rem 0.8rem;
++  border: 1px solid #888;
++  border-radius: 4px;
++  background: #f5f5f5;
++  font: inherit;
++  cursor: pointer;
++}
++
++button:hover:not(:disabled) {
++  background: #e8e8e8;
++}
++
++button:disabled {
++  opacity: 0.5;
++  cursor: default;
++}
++
++#error {
++  color: #b00020;
++  min-height: 1em;
++}
++
++ul[aria-label] {
++  list-style: none;
++  padding: 0;
++}
++
++ul[aria-label] li {
++  display: flex;
++  align-items: baseline;
++  gap: 0.5rem;
++  padding: 0.5rem;
++  border-bottom: 1px solid #eee;
++}
++
++#my-lists li span {
++  flex: 1;
++}
++
++.item-author,
++.item-note {
++  color: #666;
++  font-size: 0.9em;
++}
++
++#list-id {
++  user-select: all;
++  background: #f0f0f0;
++  padding: 0.1rem 0.3rem;
++  border-radius: 4px;
++}
+\ No newline at end of file
+diff --git a/stories/CONTRACT.md b/stories/CONTRACT.md
+new file mode 100644
+index 0000000..0c0b8ed
+--- /dev/null
++++ b/stories/CONTRACT.md
+@@ -0,0 +1,39 @@
++# Контракт для всех stories
++
++Каждая story опирается на этот контракт. Приёмочные тесты рассчитывают на него.
++
++## Структура проекта
++
++Пути указаны от корня имплементации (например, `local/gpt-oss/vanilla/`).
++
++- `app/main.py` определяет экземпляр FastAPI `app`. Тесты запускают его командой `uvicorn app.main:app` из корня имплементации.
++- Путь к файлу базы SQLite берётся из переменной окружения `SHOPPING_DB` (по умолчанию `shopping.db`). Таблицы создаются при запуске, если их нет. Используется только модуль `sqlite3` из стандартной библиотеки.
++- Интерфейс отдаётся по `GET /`.
++  - Вариант `vanilla`: статические файлы в `static/` (`index.html`, `app.js`, `style.css`), без сборки.
++  - Вариант `react`: исходники в `frontend/src/`, результат сборки в `frontend/dist/`, его отдаёт FastAPI. Тесты запускаются после `npm run build`.
++
++## Пользователи и доступ
++
++- Паролей нет. Пользователь регистрируется по имени и получает секретный токен.
++- Каждый запрос, кроме `POST /api/users`, передаёт заголовок `Authorization: Bearer <token>`. Без токена или с неизвестным токеном ответ — `401`.
++- Пользователь, создавший список, — его шоппер. Другие пользователи присоединяются к списку по его ID и становятся участниками.
++- Если список, товар или поход не существует, ответ — `404`. Если существует, но пользователь не шоппер и не участник его списка, ответ — `403`.
++- Участники и шоппер могут менять и удалять только товары, которые добавили сами.
++
++## API
++
++- Все эндпоинты находятся под `/api` и обмениваются JSON.
++- Некорректный ввод — ответ `422`.
++- Время — строки ISO 8601 в UTC.
++- Объекты могут содержать поля, не названные в story; тесты лишние поля игнорируют.
++
++## Интерфейс
++
++- Интерфейс хранит токен в `localStorage` под ключом `shopping_token`.
++- Подписи полей, тексты кнопок и названия списков — в точности как в story.
++- Тесты ищут элементы по доступному имени и роли: у каждого поля должен быть `<label>` (или `aria-label`), у каждого именованного списка — `aria-label`.
++- После любого действия страница обновляется без полной перезагрузки.
++
++## Пакеты
++
++Используются только Python-пакеты из `requirements.txt` и, для `react`, пакеты, уже указанные в `frontend/package.json`. Ничего другого не устанавливать.
+diff --git a/stories/US-00.md b/stories/US-00.md
+new file mode 100644
+index 0000000..58648cc
+--- /dev/null
++++ b/stories/US-00.md
+@@ -0,0 +1,160 @@
++# US-00 Семейный список покупок: US-01..US-06
++
++Эта story — US-01..US-06 в одной story: все её части делаются вместе, за один раз. Части ниже — тексты этих stories.
++
++## US-01 Пользователи и общие списки
++
++Как шоппер, я хочу создать список покупок и сообщить его ID семье, чтобы заявки в него могли добавлять только они.
++
++### API
++
++- `POST /api/users` с телом `{"name": string}` возвращает `201` и `{"id": int, "name": string, "token": string}`. Токен для этого запроса не нужен. Имя обрезается по краям и должно быть от 1 до 40 символов. Токен случайный, длиной не меньше 16 символов.
++- `GET /api/me` возвращает `200` и `{"id": int, "name": string}` текущего пользователя.
++- `POST /api/lists` с телом `{"title": string}` создаёт список, шоппером которого становится текущий пользователь, и возвращает `201` и список. Название обрезается по краям и должно быть от 1 до 60 символов.
++- Список: `{"id": string, "title": string, "owner_id": int, "owner_name": string}`. ID списка случайный, допустимый в URL, длиной не меньше 8 символов, чтобы его нельзя было угадать.
++- `GET /api/lists` возвращает `200` и списки, которые текущий пользователь создал или к которым присоединился, в порядке создания.
++- `POST /api/lists/{id}/join` делает текущего пользователя участником и возвращает `200` и список. Повторное присоединение или присоединение к своему списку тоже возвращает `200` и ничего не меняет.
++- `GET /api/lists/{id}` возвращает `200` и список с полем `"members": [{"id": int, "name": string}]`: все, кто в списке, — сначала шоппер, затем участники в порядке присоединения.
++
++### Интерфейс
++
++- Без токена страница показывает текстовое поле «Ваше имя» и кнопку «Начать». «Начать» регистрирует пользователя и сохраняет токен.
++- Вошедший пользователь видит своё имя, текстовое поле «Название списка» с кнопкой «Создать список», текстовое поле «ID списка» с кнопкой «Присоединиться» и список «Мои списки», где на каждый список приходится один элемент: его название и кнопка «Открыть».
++- «Открыть» показывает список: его название заголовком и его ID текстом, чтобы шоппер мог его скопировать.
++
++### Критерии приёмки
++
++- **US-01.1** `POST /api/users` возвращает `201` с `id`, обрезанным `name` и `token`; отсутствующее или пустое имя, а также имя длиннее 40 символов — `422`.
++- **US-01.2** `GET /api/me` и `GET /api/lists` без токена или с неверным токеном возвращают `401`; с верным токеном `GET /api/me` возвращает пользователя.
++- **US-01.3** `POST /api/lists` возвращает `201` со строковым `id` не короче 8 символов, обрезанным названием и текущим пользователем как владельцем; у двух списков разные id; пустое название или название длиннее 60 символов — `422`.
++- **US-01.4** `GET /api/lists` возвращает только списки, которые пользователь создал или к которым присоединился.
++- **US-01.5** После того как Боб присоединился к списку Анны, список есть в `GET /api/lists` Боба, а его `members` — Анна и Боб, даже если Боб присоединился дважды; присоединение к несуществующему id — `404`; пользователь, который не присоединился, получает `403` на `GET /api/lists/{id}`.
++- **US-01.6** Новый посетитель вводит имя, нажимает «Начать», создаёт список и видит его в «Мои списки»; открытый список показывает название и ID; после перезагрузки страницы пользователь по-прежнему вошёл, а список на месте.
++- **US-01.7** Вошедший пользователь вводит ID списка, нажимает «Присоединиться» и видит список в «Мои списки».
++
++## US-02 Товары в списке
++
++Как член семьи, я хочу добавить в общий список то, что мне нужно, с количеством и заметкой, чтобы шоппер знал, что купить и для кого.
++
++### API
++
++- `GET /api/lists/{id}/items` возвращает `200` и все товары списка от всех авторов в порядке создания.
++- `POST /api/lists/{id}/items` с телом `{"name": string, "quantity": int, "note": string}` добавляет товар от имени текущего пользователя и возвращает `201` и товар. `quantity` и `note` необязательны.
++- Товар: `{"id": int, "name": string, "quantity": int, "note": string | null, "author_id": int, "author_name": string, "created_at": string}`.
++- `name` обрезается по краям и должно быть от 1 до 100 символов. `quantity` — целое от 1 до 99, по умолчанию 1. `note` — до 200 символов, по умолчанию `null`.
++- Читать и добавлять товары могут только шоппер и участники списка.
++
++### Интерфейс
++
++- Открытый список показывает текстовое поле «Товар», числовое поле «Количество» (по умолчанию 1), текстовое поле «Заметка» и кнопку «Добавить».
++- Внутри открытого списка страница показывает товары под постоянным заголовком «Купить»; это не название списка пользователя. Это элемент-список с доступным именем «Купить», где на каждый товар приходится один элемент: название, имя автора и заметка, если есть. Название показывается как `Молоко (3)`, если количество больше 1, и как `Молоко`, если оно равно 1.
++- После «Добавить» новый товар появляется, поля «Товар» и «Заметка» очищаются, «Количество» возвращается к 1.
++
++### Критерии приёмки
++
++- **US-02.1** Участник добавляет товар: `201`, количество 1, заметка `null`, автор — этот участник; товар с количеством 3 и заметкой возвращается с ними.
++- **US-02.2** Название обрезается по краям; отсутствующее, пустое или слишком длинное название, количество 0, 100, 1.5 или "abc", а также заметка длиннее 200 символов — `422`.
++- **US-02.3** `GET /api/lists/{id}/items` возвращает товары шоппера и участников в порядке создания, с именами авторов.
++- **US-02.4** Пользователь, который не присоединился к списку, получает `403` при чтении и добавлении товаров; товары другого списка не показываются; несуществующий список — `404`.
++- **US-02.5** Товары сохраняются после перезапуска сервера.
++- **US-02.6** Открытый список показывает `Молоко (3)` с заметкой и именем автора; товар с количеством 1 показан без `(1)`.
++- **US-02.7** Товар, добавленный через форму, появляется с именем пользователя без перезагрузки страницы, а поля сбрасываются.
++
++## US-03 Изменение и удаление своих товаров
++
++Как член семьи, я хочу менять количество в своих заявках или удалять их так, чтобы больше никто не мог их тронуть.
++
++### API
++
++- `PATCH /api/items/{id}` с любыми из полей `"name"`, `"quantity"`, `"note"` возвращает `200` и изменённый товар. Поля, которых нет в теле, не меняются. `"note": null` очищает заметку. Проверки те же, что в US-02.
++- `DELETE /api/items/{id}` возвращает `204`.
++- Менять и удалять товар может только его автор. Все остальные, включая шоппера, получают `403`.
++- Несуществующий id товара — `404`.
++
++### Интерфейс
++
++- У своих товаров в «Купить» есть кнопки «Увеличить количество», «Уменьшить количество» и «Удалить». «Уменьшить количество» неактивна, когда количество равно 1.
++- У чужих товаров этих кнопок нет.
++
++### Критерии приёмки
++
++- **US-03.1** Автор меняет количество на 5: `200`, название не меняется; новое название обрезается по краям; пустое название или количество 0 — `422`.
++- **US-03.2** Автор удаляет товар: `204`, и товара больше нет в списке.
++- **US-03.3** Шоппер или другой участник получает `403` при изменении или удалении чужого товара, и товар остаётся прежним.
++- **US-03.4** `PATCH` и `DELETE` с несуществующим id возвращают `404`.
++- **US-03.5** «Увеличить количество» у `Молоко` показывает `Молоко (2)`, «Уменьшить количество» возвращает `Молоко`; при количестве 1 «Уменьшить количество» неактивна; изменение сохраняется после перезагрузки страницы.
++- **US-03.6** «Удалить» убирает товар из «Купить»; после перезагрузки страницы его по-прежнему нет.
++- **US-03.7** У чужих товаров нет кнопок «Увеличить количество», «Уменьшить количество» и «Удалить».
++
++## US-04 Шоппер отмечает купленное
++
++Как шоппер, я хочу отмечать товары в магазине, чтобы семья видела, что уже куплено.
++
++### API
++
++- У товаров появляется поле `"bought": bool`, у новых товаров `false`.
++- `PUT /api/items/{id}/bought` с телом `{"bought": bool}` устанавливает флаг и возвращает `200` и товар. Это может делать только шоппер списка, к которому относится товар, для любого товара в нём; все остальные получают `403`.
++
++### Интерфейс
++
++- У шоппера у каждого товара есть чекбокс. Отметка переносит товар из «Купить» во второй список «Куплено»; снятие отметки возвращает его обратно.
++- Участники тоже видят список «Куплено», но чекбоксов у них нет.
++
++### Критерии приёмки
++
++- **US-04.1** У нового товара `bought` равно `false`.
++- **US-04.2** Шоппер отмечает товар участника купленным: `200` и `bought` `true`, в списке тоже; `{"bought": false}` возвращает как было.
++- **US-04.3** Участник получает `403`; `{"bought": "maybe"}` — `422`; несуществующий id товара — `404`.
++- **US-04.4** Шоппер отмечает товар, и он переходит из «Купить» в «Куплено»; это сохраняется после перезагрузки страницы.
++- **US-04.5** Шоппер снимает отметку с товара в «Куплено», и он возвращается в «Купить».
++- **US-04.6** Участник не видит чекбоксов и видит купленный шоппером товар в «Куплено».
++
++## US-05 Завершение похода в магазин
++
++Как шоппер, я хочу завершить поход, когда выхожу из магазина, чтобы купленное ушло из списка, а семья видела, что было куплено.
++
++### API
++
++- `POST /api/lists/{id}/trips` завершает поход: каждый купленный товар списка становится товаром нового похода и удаляется из списка; некупленные остаются. Возвращает `201` и поход. Это может делать только шоппер; участники получают `403`.
++- Если купленных товаров нет, ответ — `409`, и ничего не меняется.
++- `GET /api/lists/{id}/trips` возвращает `200` и все походы списка, новые первыми. Читать могут шоппер и участники.
++- Поход: `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`.
++
++### Интерфейс
++
++- Шоппер видит кнопку «Завершить покупки», неактивную, пока «Куплено» пуст. Участники её не видят.
++- Все в списке видят список «История», где на каждый поход приходится один элемент, новые первыми. Он показывает дату `finished_at` по UTC в виде `YYYY-MM-DD` и число товаров с правильным окончанием: «1 товар», «2 товара», «5 товаров» (21 товар, 22 товара, 11 товаров, 12 товаров).
++- После «Завершить покупки» список «Куплено» пуст, а новый поход стоит первым в «История», без перезагрузки страницы.
++
++### Критерии приёмки
++
++- **US-05.1** При двух купленных товарах и одном некупленном шоппер завершает поход: `201` с двумя товарами; в списке остаётся только некупленный.
++- **US-05.2** Без купленных товаров завершение возвращает `409`, и поход не появляется.
++- **US-05.3** Участник получает `403` при завершении, но может читать походы; пользователь, который не присоединился, получает `403` на оба запроса.
++- **US-05.4** Походы возвращаются новыми первыми; товары похода сохраняют количество, заметку и имя автора.
++- **US-05.5** У шоппера «Завершить покупки» неактивна, пока ничего не куплено, и активна после отметки товара; участник кнопку не видит.
++- **US-05.6** После «Завершить покупки» список «Куплено» пуст, а первый элемент «История» показывает дату и «2 товара»; это сохраняется после перезагрузки страницы.
++
++## US-06 Слияние дубликатов и повтор из истории
++
++Как член семьи, я хочу, чтобы моя повторная заявка становилась одной строкой, а прошлый поход можно было вернуть в список одним нажатием, чтобы планировать еженедельные покупки быстро.
++
++### API
++
++- `POST /api/lists/{id}/items` с названием, совпадающим с некупленным товаром того же автора в том же списке (без учёта регистра, после обрезки краёв), не создаёт новый товар. Он прибавляет запрошенное количество к этому товару (не больше 99) и возвращает `200` и товар; заметка не меняется.
++- Товары других авторов и купленные товары никогда не сливаются: то же название создаёт новый товар с `201`.
++- `POST /api/trips/{id}/readd` добавляет все товары похода в его список как товары текущего пользователя, по тому же правилу слияния, с количеством и заметкой из похода. Возвращает `200` и все товары списка, как `GET /api/lists/{id}/items`. Это могут делать шоппер и участники; остальные получают `403`. Несуществующий id похода — `404`.
++
++### Интерфейс
++
++- Если пользователь добавляет название, которое у него уже есть в «Купить», обновляется эта строка, а не добавляется вторая.
++- У каждого элемента «История» есть кнопка «Добавить снова». Она помещает товары похода в «Купить» без перезагрузки страницы.
++
++### Критерии приёмки
++
++- **US-06.1** Один и тот же пользователь добавляет «Молоко» с количеством 2, затем «  молоко » с количеством 3: второй запрос возвращает `200` с тем же id и количеством 5; в списке одно Молоко.
++- **US-06.2** Слияние количеств 98 и 5 даёт 99.
++- **US-06.3** Если Молоко пользователя куплено или Молоко добавил кто-то другой, добавление Молока возвращает `201` и новый товар.
++- **US-06.4** Поход с Молоком ×2 и Яйцами ×1 повторяет участник, у которого в списке есть Молоко ×1: у участника становится Молоко ×3 и Яйца ×1; несуществующий поход — `404`; пользователь, который не присоединился, получает `403`.
++- **US-06.5** Добавление «молоко» через форму, когда «Молоко» пользователя уже в «Купить», оставляет одну строку `Молоко (2)`.
++- **US-06.6** «Добавить снова» в «История» помещает товары похода в «Купить».
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..36f298c
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,44 @@
++"""Общие фикстуры тестов: отдельный файл БД на каждый тест, таблицы через init_db()."""
++
++import pytest
++from fastapi.testclient import TestClient
++
++import app.db
++
++
++@pytest.fixture()
++def client(tmp_path, monkeypatch):
++    db_path = str(tmp_path / "shopping.db")
++    monkeypatch.setenv("SHOPPING_DB", db_path)
++    monkeypatch.setattr(app.db, "DB_PATH", db_path)
++    app.db.init_db()
++    with TestClient(app_module()) as c:
++        yield c
++
++
++def app_module():
++    from app.main import app
++
++    return app
++
++
++@pytest.fixture()
++def anna(client):
++    """Зарегистрированный пользователь с заголовком Authorization."""
++    r = client.post("/api/users", json={"name": "Анна"})
++    assert r.status_code == 201
++    return {"Authorization": "Bearer " + r.json()["token"]}
++
++
++@pytest.fixture()
++def bob(client):
++    r = client.post("/api/users", json={"name": "Боб"})
++    assert r.status_code == 201
++    return {"Authorization": "Bearer " + r.json()["token"]}
++
++
++@pytest.fixture()
++def anna_list(client, anna):
++    r = client.post("/api/lists", json={"title": "Продукты"}, headers=anna)
++    assert r.status_code == 201
++    return r.json()["id"]
+\ No newline at end of file
+diff --git a/tests/test_us01_users_lists.py b/tests/test_us01_users_lists.py
+new file mode 100644
+index 0000000..678e1c1
+--- /dev/null
++++ b/tests/test_us01_users_lists.py
+@@ -0,0 +1,105 @@
++"""US-01: пользователи и общие списки (критерии US-01.1–US-01.5, FR-001..FR-011)."""
++
++
++def register(client, name):
++    return client.post("/api/users", json={"name": name})
++
++
++def auth(client, name):
++    r = client.post("/api/users", json={"name": name})
++    return {"Authorization": "Bearer " + r.json()["token"]}
++
++
++def test_register_trims_name_and_long_token(client):  # US-01.1
++    r = register(client, "  Анна  ")
++    assert r.status_code == 201
++    body = r.json()
++    assert body["name"] == "Анна"
++    assert isinstance(body["id"], int)
++    assert isinstance(body["token"], str) and len(body["token"]) >= 16
++
++
++def test_register_invalid_name_422(client):  # US-01.2
++    assert register(client, "   ").status_code == 422
++    assert client.post("/api/users", json={}).status_code == 422
++    assert register(client, "а" * 41).status_code == 422
++    assert register(client, "а" * 40).status_code == 201
++
++
++def test_me_and_lists_require_valid_token(client, anna):  # US-01.3
++    assert client.get("/api/me").status_code == 401
++    assert client.get("/api/lists").status_code == 401
++    assert client.get("/api/me", headers={"Authorization": "Bearer bogus"}).status_code == 401
++    assert client.get("/api/lists", headers={"Authorization": "Bearer bogus"}).status_code == 401
++    r = client.get("/api/me", headers=anna)
++    assert r.status_code == 200
++    assert r.json()["name"] == "Анна" and isinstance(r.json()["id"], int)
++    assert client.get("/api/lists", headers=anna).status_code == 200
++
++
++def test_create_list(client, anna):  # US-01.4
++    r = client.post("/api/lists", json={"title": "  Продукты  "}, headers=anna)
++    assert r.status_code == 201
++    body = r.json()
++    assert body["title"] == "Продукты"
++    assert isinstance(body["id"], str) and len(body["id"]) >= 8
++    assert body["owner_name"] == "Анна" and isinstance(body["owner_id"], int)
++
++    r2 = client.post("/api/lists", json={"title": "Дача"}, headers=anna)
++    assert r2.status_code == 201
++    assert r2.json()["id"] != body["id"]  # у двух списков ID разные
++
++    assert client.post("/api/lists", json={"title": "   "}, headers=anna).status_code == 422
++    assert client.post("/api/lists", json={"title": "х" * 61}, headers=anna).status_code == 422
++
++
++def test_lists_only_own_and_joined_in_creation_order(client, anna, bob):  # US-01.5
++    lid1 = client.post("/api/lists", json={"title": "Первый"}, headers=anna).json()["id"]
++    lid2 = client.post("/api/lists", json={"title": "Второй"}, headers=anna).json()["id"]
++    lid3 = client.post("/api/lists", json={"title": "Чужой"}, headers=bob).json()["id"]
++    assert client.post(f"/api/lists/{lid2}/join", headers=bob).status_code == 200
++
++    r = client.get("/api/lists", headers=bob)
++    assert r.status_code == 200
++    ids = [l["id"] for l in r.json()]
++    assert ids == [lid2, lid3]  # в порядке создания, чужой «Первый» не виден
++
++    ids_anna = [l["id"] for l in client.get("/api/lists", headers=anna).json()]
++    assert ids_anna == [lid1, lid2]
++
++
++def test_join_idempotent_and_404(client, anna, bob, anna_list):  # US-01.5
++    r = client.post(f"/api/lists/{anna_list}/join", headers=bob)
++    assert r.status_code == 200
++    assert r.json()["id"] == anna_list
++
++    # повторное присоединение — 200 без изменений
++    r2 = client.post(f"/api/lists/{anna_list}/join", headers=bob)
++    assert r2.status_code == 200
++    members = client.get(f"/api/lists/{anna_list}", headers=anna).json()["members"]
++    assert [m["name"] for m in members] == ["Анна", "Боб"]
++
++    # присоединение к своему списку — 200 без изменений
++    own = client.post("/api/lists", json={"title": "Свой"}, headers=bob).json()["id"]
++    assert client.post(f"/api/lists/{own}/join", headers=bob).status_code == 200
++    members = client.get(f"/api/lists/{own}", headers=bob).json()["members"]
++    assert [m["name"] for m in members] == ["Боб"]
++
++    # несуществующий ID — 404
++    assert client.post("/api/lists/nope12345/join", headers=bob).status_code == 404
++
++
++def test_list_detail_members_and_access(client, anna, bob, anna_list):  # US-01.5
++    assert client.post(f"/api/lists/{anna_list}/join", headers=bob).status_code == 200
++
++    r = client.get(f"/api/lists/{anna_list}", headers=anna)
++    assert r.status_code == 200
++    detail = r.json()
++    assert detail["title"] == "Продукты"
++    assert [m["name"] for m in detail["members"]] == ["Анна", "Боб"]
++
++    carl = auth(client, "Карл")
++    r = client.get(f"/api/lists/{anna_list}", headers=carl)
++    assert r.status_code == 403  # посторонний
++
++    assert client.get("/api/lists/nope12345", headers=anna).status_code == 404
+\ No newline at end of file
+diff --git a/tests/test_us02_items.py b/tests/test_us02_items.py
+new file mode 100644
+index 0000000..740549a
+--- /dev/null
++++ b/tests/test_us02_items.py
+@@ -0,0 +1,104 @@
++"""US-02: товары в списке (критерии US-02.1–US-02.6, FR-012..FR-015)."""
++
++import pytest
++
++
++@pytest.fixture()
++def list_with_items(client, anna, bob, anna_list):
++    """Список Анны, к которому присоединился Боб."""
++    assert client.post(f"/api/lists/{anna_list}/join", headers=bob).status_code == 200
++    return anna_list
++
++
++def test_add_item_full_fields_and_defaults(client, anna, anna_list):  # US-02.1
++    r = client.post(
++        f"/api/lists/{anna_list}/items",
++        json={"name": "Молоко", "quantity": 3, "note": "на завтра"},
++        headers=anna,
++    )
++    assert r.status_code == 201
++    item = r.json()
++    assert item["name"] == "Молоко"
++    assert item["quantity"] == 3
++    assert item["note"] == "на завтра"
++    assert item["author_id"] == 1
++    assert item["author_name"] == "Анна"
++    assert isinstance(item["id"], int)
++    assert isinstance(item["created_at"], str)
++    assert item["bought"] is False
++
++    # quantity по умолчанию 1, note по умолчанию null
++    r2 = client.post(f"/api/lists/{anna_list}/items", json={"name": "Хлеб"}, headers=anna)
++    assert r2.status_code == 201
++    assert r2.json()["quantity"] == 1
++    assert r2.json()["note"] is None
++    assert r2.json()["author_name"] == "Анна"  # автор — текущий пользователь
++
++
++def test_item_name_trimmed(client, anna, anna_list):  # US-02.2
++    r = client.post(f"/api/lists/{anna_list}/items", json={"name": "  Сахар  "}, headers=anna)
++    assert r.status_code == 201
++    assert r.json()["name"] == "Сахар"
++
++
++def test_item_validation_422(client, anna, anna_list):  # US-02.3
++    base = f"/api/lists/{anna_list}/items"
++    assert client.post(base, json={"name": ""}, headers=anna).status_code == 422
++    assert client.post(base, json={"name": "   "}, headers=anna).status_code == 422
++    assert client.post(base, json={"name": "х" * 101}, headers=anna).status_code == 422
++    for bad in (0, 100, 1.5, "abc"):
++        assert client.post(base, json={"name": "Х", "quantity": bad}, headers=anna).status_code == 422, bad
++    assert client.post(base, json={"name": "Х", "note": "н" * 201}, headers=anna).status_code == 422
++    # валидные границы проходят
++    assert client.post(base, json={"name": "х" * 100, "quantity": 99, "note": "н" * 200}, headers=anna).status_code == 201
++
++
++def test_get_items_all_authors_in_order(client, anna, bob, list_with_items):  # US-02.4
++    lid = list_with_items
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Молоко"}, headers=anna).status_code == 201
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Хлеб"}, headers=bob).status_code == 201
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Сок"}, headers=anna).status_code == 201
++
++    r = client.get(f"/api/lists/{lid}/items", headers=anna)
++    assert r.status_code == 200
++    items = r.json()
++    assert [i["name"] for i in items] == ["Молоко", "Хлеб", "Сок"]  # порядок создания
++    assert [i["author_name"] for i in items] == ["Анна", "Боб", "Анна"]
++    # товар Боба виден Анне и наоборот
++    assert [i["name"] for i in client.get(f"/api/lists/{lid}/items", headers=bob).json()] == [
++        "Молоко", "Хлеб", "Сок",
++    ]
++
++
++def test_items_access_and_isolation(client, anna, bob, list_with_items):  # US-02.5
++    lid = list_with_items
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Молоко"}, headers=anna).status_code == 201
++
++    # чужой список: пользователь не присоединён — 403
++    other = client.post("/api/lists", json={"title": "Другой"}, headers=bob).json()["id"]
++    assert client.get(f"/api/lists/{other}/items", headers=anna).status_code == 403
++    assert client.post(f"/api/lists/{other}/items", json={"name": "Х"}, headers=anna).status_code == 403
++    # товары другого списка не показываются
++    carl = client.post("/api/users", json={"name": "Карл"}).json()
++    carl_h = {"Authorization": "Bearer " + carl["token"]}
++    assert client.get(f"/api/lists/{lid}/items", headers=carl_h).status_code == 403
++
++    # несуществующий список — 404
++    assert client.get("/api/lists/nope12345/items", headers=anna).status_code == 404
++    assert client.post("/api/lists/nope12345/items", json={"name": "Х"}, headers=anna).status_code == 404
++
++    # без токена — 401
++    assert client.get(f"/api/lists/{lid}/items").status_code == 401
++
++
++def test_items_persist_after_restart(client, anna, anna_list, tmp_path):  # US-02.6
++    from fastapi.testclient import TestClient
++    import app.db
++    from app.main import app as fresh_app
++
++    assert client.post(f"/api/lists/{anna_list}/items", json={"name": "Молоко"}, headers=anna).status_code == 201
++    # «перезапуск сервера»: новый TestClient с тем же файлом БД
++    assert app.db.DB_PATH == str(tmp_path / "shopping.db")
++    fresh = TestClient(fresh_app)
++    items = fresh.get(f"/api/lists/{anna_list}/items", headers=anna).json()
++    assert [i["name"] for i in items] == ["Молоко"]
+\ No newline at end of file
+diff --git a/tests/test_us03_item_edit.py b/tests/test_us03_item_edit.py
+new file mode 100644
+index 0000000..e061726
+--- /dev/null
++++ b/tests/test_us03_item_edit.py
+@@ -0,0 +1,75 @@
++"""US-03: изменение и удаление своих товаров (критерии US-03.1–US-03.4, FR-016, FR-017)."""
++
++import pytest
++
++
++@pytest.fixture()
++def items_env(client, anna, bob, anna_list):
++    """Список Анны с товарами: свой Анне и шопперский."""
++    assert client.post(f"/api/lists/{anna_list}/join", headers=bob).status_code == 200
++    anna_item = client.post(
++        f"/api/lists/{anna_list}/items",
++        json={"name": "Молоко", "quantity": 2, "note": "на завтра"},
++        headers=anna,
++    ).json()
++    owner_item = client.post(f"/api/lists/{anna_list}/items", json={"name": "Хлеб"}, headers=anna).json()
++    return anna, bob, anna_list, anna_item, owner_item
++
++
++def test_patch_own_item(client, anna, items_env):  # US-03.1
++    anna_h, bob_h, lid, item, _ = items_env
++    r = client.patch(f"/api/items/{item['id']}", json={"quantity": 5}, headers=anna_h)
++    assert r.status_code == 200
++    assert r.json()["quantity"] == 5
++    # отсутствующие поля не меняются
++    assert r.json()["name"] == "Молоко"
++    assert r.json()["note"] == "на завтра"
++
++    # "note": null очищает заметку
++    r = client.patch(f"/api/items/{item['id']}", json={"note": None}, headers=anna_h)
++    assert r.status_code == 200 and r.json()["note"] is None
++
++    # валидация как в US-02
++    for bad in ({"name": ""}, {"name": "   "}, {"name": "х" * 101}, {"quantity": 0},
++                {"quantity": 100}, {"quantity": 1.5}, {"quantity": "abc"}, {"note": "н" * 201}):
++        assert client.patch(f"/api/items/{item['id']}", json=bad, headers=anna_h).status_code == 422, bad
++
++    # пустой PATCH — 200 без изменений
++    r = client.patch(f"/api/items/{item['id']}", json={}, headers=anna_h)
++    assert r.status_code == 200 and r.json()["name"] == "Молоко"
++
++    # новое название обрезано по краям
++    r = client.patch(f"/api/items/{item['id']}", json={"name": "  Сок  "}, headers=anna_h)
++    assert r.status_code == 200 and r.json()["name"] == "Сок"
++
++
++def test_patch_invalid_422(client, anna, items_env):  # US-03.2
++    anna_h, _, _, item, _ = items_env
++    assert client.patch(f"/api/items/{item['id']}", json={"name": ""}, headers=anna_h).status_code == 422
++    assert client.patch(f"/api/items/{item['id']}", json={"quantity": 0}, headers=anna_h).status_code == 422
++
++
++def test_delete_own_item(client, anna, items_env):  # US-03.3
++    anna_h, _, lid, item, _ = items_env
++    r = client.delete(f"/api/items/{item['id']}", headers=anna_h)
++    assert r.status_code == 204 and r.content == b""
++    names = [i["name"] for i in client.get(f"/api/lists/{lid}/items", headers=anna_h).json()]
++    assert "Молоко" not in names
++
++
++def test_other_author_forbidden_403(client, anna, items_env):  # US-03.4
++    anna_h, bob_h, lid, anna_item, owner_item = items_env
++    # чужой товар участника — 403 (PATCH и DELETE), товар не меняется
++    assert client.patch(f"/api/items/{anna_item['id']}", json={"quantity": 9}, headers=bob_h).status_code == 403
++    assert client.delete(f"/api/items/{anna_item['id']}", headers=bob_h).status_code == 403
++    # товар шоппера (anna_item создала Анна — шоппер списка) участнику Бобу трогать нельзя
++    item = client.get(f"/api/lists/{lid}/items", headers=anna_h).json()
++    assert [i["quantity"] for i in item if i["name"] == "Молоко"] == [2]
++
++    # несуществующий ID — 404 для обоих запросов
++    assert client.patch("/api/items/999999", json={"quantity": 2}, headers=anna_h).status_code == 404
++    assert client.delete("/api/items/999999", headers=anna_h).status_code == 404
++
++    # без токена — 401
++    assert client.patch(f"/api/items/{anna_item['id']}", json={"quantity": 2}).status_code == 401
++    assert client.delete(f"/api/items/{anna_item['id']}").status_code == 401
+\ No newline at end of file
+diff --git a/tests/test_us04_bought.py b/tests/test_us04_bought.py
+new file mode 100644
+index 0000000..7b595f9
+--- /dev/null
++++ b/tests/test_us04_bought.py
+@@ -0,0 +1,63 @@
++"""US-04: шоппер отмечает купленное (критерии US-04.1–US-04.4, FR-018)."""
++
++import pytest
++
++
++@pytest.fixture()
++def env(client, anna, bob, anna_list):
++    """Список Анны (шоппер), Боб — участник с товаром."""
++    assert client.post(f"/api/lists/{anna_list}/join", headers=bob).status_code == 200
++    item = client.post(
++        f"/api/lists/{anna_list}/items", json={"name": "Молоко"}, headers=bob
++    ).json()
++    return anna, bob, anna_list, item
++
++
++def test_new_item_bought_false(client, anna, env):  # US-04.1
++    anna_h, bob_h, lid, item = env
++    items = client.get(f"/api/lists/{lid}/items", headers=anna_h).json()
++    assert items[0]["bought"] is False
++    assert item["bought"] is False
++
++
++def test_shopper_marks_and_unmarks(client, anna, env):  # US-04.2
++    anna_h, bob_h, lid, item = env
++    r = client.put(f"/api/items/{item['id']}/bought", json={"bought": True}, headers=anna_h)
++    assert r.status_code == 200
++    assert r.json()["bought"] is True
++    # в списке тоже отмечен
++    items = client.get(f"/api/lists/{lid}/items", headers=anna_h).json()
++    assert items[0]["bought"] is True
++    # снятие — возвращает как было
++    r = client.put(f"/api/items/{item['id']}/bought", json={"bought": False}, headers=anna_h)
++    assert r.status_code == 200 and r.json()["bought"] is False
++
++
++def test_member_forbidden_and_validation(client, anna, bob, env):  # US-04.3
++    anna_h, bob_h, lid, item = env
++    # участник (не шоппер) — 403, даже на свой товар
++    assert client.put(f"/api/items/{item['id']}/bought", json={"bought": True}, headers=bob_h).status_code == 403
++    # посторонний — 403
++    carl = client.post("/api/users", json={"name": "Карл"}).json()
++    carl_h = {"Authorization": "Bearer " + carl["token"]}
++    assert client.put(f"/api/items/{item['id']}/bought", json={"bought": True}, headers=carl_h).status_code == 403
++    # "maybe" — 422
++    assert client.put(f"/api/items/{item['id']}/bought", json={"bought": "maybe"}, headers=anna_h).status_code == 422
++    # несуществующий ID — 404
++    assert client.put("/api/items/999999/bought", json={"bought": True}, headers=anna_h).status_code == 404
++    # без токена — 401
++    assert client.put(f"/api/items/{item['id']}/bought", json={"bought": True}).status_code == 401
++
++
++def test_bought_persists_after_restart(client, anna, env, tmp_path):  # US-04.4
++    from fastapi.testclient import TestClient
++    import app.db
++    from app.main import app as fresh_app
++
++    anna_h, bob_h, lid, item = env
++    r = client.put(f"/api/items/{item['id']}/bought", json={"bought": True}, headers=anna_h)
++    assert r.status_code == 200
++    assert app.db.DB_PATH == str(tmp_path / "shopping.db")
++    fresh = TestClient(fresh_app)
++    items = fresh.get(f"/api/lists/{lid}/items", headers=anna_h).json()
++    assert items[0]["bought"] is True
+\ No newline at end of file
+diff --git a/tests/test_us05_trips.py b/tests/test_us05_trips.py
+new file mode 100644
+index 0000000..b1a1272
+--- /dev/null
++++ b/tests/test_us05_trips.py
+@@ -0,0 +1,73 @@
++"""US-05: завершение похода в магазин (критерии US-05.1–US-05.4, FR-019, FR-020)."""
++
++import pytest
++
++
++@pytest.fixture()
++def env(client, anna, bob, anna_list):
++    """Список Анны (шоппер) с товарами: два купленных Анной и один некупленный Боба."""
++    assert client.post(f"/api/lists/{anna_list}/join", headers=bob).status_code == 200
++    i1 = client.post(f"/api/lists/{anna_list}/items", json={"name": "Молоко", "quantity": 2, "note": "на завтра"}, headers=anna).json()
++    i2 = client.post(f"/api/lists/{anna_list}/items", json={"name": "Хлеб"}, headers=bob).json()
++    i3 = client.post(f"/api/lists/{anna_list}/items", json={"name": "Сок"}, headers=bob).json()
++    for item in (i1, i2):
++        assert client.put(f"/api/items/{item['id']}/bought", json={"bought": True}, headers=anna).status_code == 200
++    return anna, bob, anna_list, i1, i2, i3
++
++
++def test_finish_trip_moves_bought_items(client, anna, env):  # US-05.1
++    anna_h, bob_h, lid, i1, i2, i3 = env
++    r = client.post(f"/api/lists/{lid}/trips", headers=anna_h)
++    assert r.status_code == 201
++    trip = r.json()
++    assert isinstance(trip["id"], int)
++    assert isinstance(trip["finished_at"], str)
++    names = sorted(i["name"] for i in trip["items"])
++    assert names == ["Молоко", "Хлеб"]
++    milk = next(i for i in trip["items"] if i["name"] == "Молоко")
++    assert milk["quantity"] == 2
++    assert milk["note"] == "на завтра"
++    assert milk["author_name"] == "Анна"
++    # в списке остаётся только некупленный
++    remaining = client.get(f"/api/lists/{lid}/items", headers=anna_h).json()
++    assert [i["name"] for i in remaining] == ["Сок"]
++
++
++def test_no_bought_items_409(client, anna, anna_list):  # US-05.2
++    r = client.post(f"/api/lists/{anna_list}/trips", headers=anna)
++    assert r.status_code == 409
++    # ничего не меняется: походов нет
++    assert client.get(f"/api/lists/{anna_list}/trips", headers=anna).json() == []
++
++
++def test_trips_permissions(client, anna, bob, env):  # US-05.3
++    anna_h, bob_h, lid, *_ = env
++    # участник: POST — 403, GET — 200
++    assert client.post(f"/api/lists/{lid}/trips", headers=bob_h).status_code == 403
++    assert client.get(f"/api/lists/{lid}/trips", headers=bob_h).status_code == 200
++    # посторонний: 403 на оба
++    carl = client.post("/api/users", json={"name": "Карл"}).json()
++    carl_h = {"Authorization": "Bearer " + carl["token"]}
++    assert client.get(f"/api/lists/{lid}/trips", headers=carl_h).status_code == 403
++    assert client.post(f"/api/lists/{lid}/trips", headers=carl_h).status_code == 403
++    # несуществующий список — 404
++    assert client.post("/api/lists/nope12345/trips", headers=anna_h).status_code == 404
++    assert client.get("/api/lists/nope12345/trips", headers=anna_h).status_code == 404
++
++
++def test_multiple_trips_newest_first(client, anna, bob, anna_list):  # US-05.4
++    anna_h, bob_h, lid = anna, bob, anna_list
++    assert client.post(f"/api/lists/{lid}/join", headers=bob_h).status_code == 200
++    a1 = client.post(f"/api/lists/{lid}/items", json={"name": "Молоко", "quantity": 3, "note": "первый"}, headers=bob_h).json()
++    assert client.put(f"/api/items/{a1['id']}/bought", json={"bought": True}, headers=anna_h).status_code == 200
++    t1 = client.post(f"/api/lists/{lid}/trips", headers=anna_h).json()
++    a2 = client.post(f"/api/lists/{lid}/items", json={"name": "Сок", "quantity": 1}, headers=bob_h).json()
++    assert client.put(f"/api/items/{a2['id']}/bought", json={"bought": True}, headers=anna_h).status_code == 200
++    t2 = client.post(f"/api/lists/{lid}/trips", headers=anna_h).json()
++
++    trips = client.get(f"/api/lists/{lid}/trips", headers=bob_h).json()
++    assert [t["id"] for t in trips] == [t2["id"], t1["id"]]  # новые первыми
++    # товары сохраняют количество, заметку и имя автора
++    m = trips[1]["items"][0]
++    assert (m["name"], m["quantity"], m["note"], m["author_name"]) == ("Молоко", 3, "первый", "Боб")
++    assert trips[0]["items"][0]["name"] == "Сок"
+\ No newline at end of file
+diff --git a/tests/test_us06_merge_readd.py b/tests/test_us06_merge_readd.py
+new file mode 100644
+index 0000000..8d9e928
+--- /dev/null
++++ b/tests/test_us06_merge_readd.py
+@@ -0,0 +1,91 @@
++"""US-06: слияние дубликатов и повтор из истории (критерии US-06.1–US-06.4, FR-021..FR-023)."""
++
++import pytest
++
++
++@pytest.fixture()
++def env(client, anna, bob, anna_list):
++    assert client.post(f"/api/lists/{anna_list}/join", headers=bob).status_code == 200
++    return anna, bob, anna_list
++
++
++def test_merge_same_author_case_insensitive(client, anna, env):  # US-06.1
++    anna_h, bob_h, lid = env
++    r = client.post(f"/api/lists/{lid}/items", json={"name": "Молоко", "quantity": 2, "note": "на завтра"}, headers=anna_h)
++    assert r.status_code == 201
++    first_id = r.json()["id"]
++
++    # повтор с другими пробелами и регистром — слияние, 200, quantity 5
++    r = client.post(f"/api/lists/{lid}/items", json={"name": "  молоко ", "quantity": 3}, headers=anna_h)
++    assert r.status_code == 200
++    assert r.json()["id"] == first_id
++    assert r.json()["quantity"] == 5
++    # заметка не меняется
++    assert r.json()["note"] == "на завтра"
++    # в списке одна строка
++    items = client.get(f"/api/lists/{lid}/items", headers=anna_h).json()
++    assert [i["name"] for i in items] == ["Молоко"]
++    assert items[0]["quantity"] == 5
++
++
++def test_merge_capped_at_99(client, anna, env):  # US-06.2
++    anna_h, _, lid = env
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Молоко", "quantity": 98}, headers=anna_h).status_code == 201
++    r = client.post(f"/api/lists/{lid}/items", json={"name": "молоко", "quantity": 5}, headers=anna_h)
++    assert r.status_code == 200
++    assert r.json()["quantity"] == 99
++
++
++def test_no_merge_bought_or_other_author(client, anna, bob, env):  # US-06.3
++    anna_h, bob_h, lid = env
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Молоко"}, headers=anna_h).status_code == 201
++    # одноимённый купленный товар — новый товар, 201
++    assert client.put(f"/api/items/1/bought", json={"bought": True}, headers=anna_h).status_code == 200
++    r = client.post(f"/api/lists/{lid}/items", json={"name": "молоко"}, headers=anna_h)
++    assert r.status_code == 201 and r.json()["id"] != 1
++    # товар другого автора — 201 и новый товар
++    r = client.post(f"/api/lists/{lid}/items", json={"name": "Молоко"}, headers=bob_h)
++    assert r.status_code == 201
++    items = client.get(f"/api/lists/{lid}/items", headers=anna_h).json()
++    assert len(items) == 3  # купленный + новый свой + чужой
++
++
++def test_readd_from_trip(client, anna, bob, env):  # US-06.4
++    anna_h, bob_h, lid = env
++    # поход: Молоко ×2 (заметка) и Яйца ×1 (заметка) — оба куплены; у Боба своё некупленное Молоко ×1
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Молоко", "quantity": 2, "note": "холодное"}, headers=anna_h).status_code == 201
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "Яйца", "note": "упаковка"}, headers=anna_h).status_code == 201
++    assert client.post(f"/api/lists/{lid}/items", json={"name": "молоко", "quantity": 1}, headers=bob_h).status_code == 201
++    for item in client.get(f"/api/lists/{lid}/items", headers=anna_h).json():
++        if item["author_name"] == "Анна":
++            assert client.put(f"/api/items/{item['id']}/bought", json={"bought": True}, headers=anna_h).status_code == 200
++    trip = client.post(f"/api/lists/{lid}/trips", headers=anna_h).json()
++    # в списке осталась только своя Молоко ×1 Боба
++    remaining = client.get(f"/api/lists/{lid}/items", headers=bob_h).json()
++    assert [(i["name"], i["quantity"]) for i in remaining] == [("молоко", 1)]
++
++    # участник: readd — Молоко сливается с своим (×1 + ×2 = ×3), Яйца — новый товар с заметкой похода
++    r = client.post(f"/api/trips/{trip['id']}/readd", headers=bob_h)
++    assert r.status_code == 200
++    items = r.json()
++    assert len(items) == 2
++    milk = next(i for i in items if i["name"] == "молоко")
++    assert milk["quantity"] == 3 and milk["author_name"] == "Боб"
++    eggs = next(i for i in items if i["name"] == "Яйца")
++    assert eggs["quantity"] == 1 and eggs["note"] == "упаковка" and eggs["author_name"] == "Боб"
++
++    # товары похода не меняются
++    trips = client.get(f"/api/lists/{lid}/trips", headers=anna_h).json()
++    assert len(trips) == 1
++    assert sorted(i["name"] for i in trips[0]["items"]) == ["Молоко", "Яйца"]
++    trip_milk = next(i for i in trips[0]["items"] if i["name"] == "Молоко")
++    assert (trip_milk["quantity"], trip_milk["note"], trip_milk["author_name"]) == (2, "холодное", "Анна")
++
++    # шоппер тоже может readd
++    assert client.post(f"/api/trips/{trip['id']}/readd", headers=anna_h).status_code == 200
++
++    # посторонний — 403; поход не найден — 404
++    carl = client.post("/api/users", json={"name": "Карл"}).json()
++    carl_h = {"Authorization": "Bearer " + carl["token"]}
++    assert client.post(f"/api/trips/{trip['id']}/readd", headers=carl_h).status_code == 403
++    assert client.post("/api/trips/999999/readd", headers=bob_h).status_code == 404
+\ No newline at end of file
