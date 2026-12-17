@@ -29,6 +29,10 @@ child of US-02a. Its file lists the criteria it covers, as `- **US-02.3** ...`.
 --set NAME keeps a separate story set apart from the backlog runs: its projects
 and logs go to <combo>-NAME (e.g. vanilla-en-big for US-00, the whole backlog
 merged into one story by scripts/merge_stories.py).
+
+--set self builds the stories the model wrote itself (scripts/decompose.py):
+S-01, S-02 ... from backlog/ next to the project. Their criteria are AC-NN, mapped
+to the ids of the acceptance tests by stories/PRODUCT-criteria.json.
 """
 
 import argparse
@@ -131,6 +135,9 @@ GIT = ["git", "-c", "user.name=sdd-runner", "-c", "user.email=sdd-runner@localho
        "-c", "core.autocrlf=false"]
 STORY_ID = re.compile(r"^US-\d\d[a-z]*$")
 CRITERION = re.compile(r"^- \*\*(US-\d\d\.\d+)\*\*", re.MULTILINE)
+# --set self: a story the model wrote (scripts/decompose.py) and its criteria.
+SELF_STORY_ID = re.compile(r"^S-\d\d$")
+SELF_CRITERION = re.compile(r"^- \*\*(AC-\d\d)\*\*", re.MULTILINE)
 # Signs in a tool call that the model looked at the answers.
 # Only paths: our tests are stories/tests/test_us0N.py, but in US-04 (64K) the agent
 # named its own test tests/test_us04.py, and the file name alone gave 22 false hits.
@@ -768,14 +775,15 @@ def main() -> int:
         sys.exit(f"Set {provider.upper()}_URL, e.g. http://localhost:11434")
     if provider != "ollama" and not os.environ.get(f"{provider.upper()}_API_KEY"):
         sys.exit(f"Set {provider.upper()}_API_KEY")
-    if not STORY_ID.match(a.story):
+    own = a.set == "self"
+    if not (SELF_STORY_ID if own else STORY_ID).match(a.story):
         sys.exit(f"bad story id {a.story}")
-    story_file = REPO / "stories" / a.lang / f"{a.story}.md"
-    if not story_file.exists():
-        sys.exit(f"no story file {story_file}")
     combo = f"{a.frontend}-{a.lang}" + (f"-{a.set}" if a.set else "")
     slug = a.model.replace(":", "_").replace("/", "_")
     root = a.work.resolve() / slug / combo / f"run{a.run}"
+    story_file = (root / "backlog" if own else REPO / "stories" / a.lang) / f"{a.story}.md"
+    if not story_file.exists():
+        sys.exit(f"no story file {story_file}")
     project = root / "project"
     if REPO in project.parents:
         sys.exit("the work folder must be outside the repo")
@@ -806,10 +814,15 @@ def main() -> int:
     state_path.write_text(json.dumps(state, indent=2))
 
     story_text = story_file.read_text(encoding="utf-8")
-    criteria = CRITERION.findall(story_text)
+    if own:
+        mapping = json.loads((REPO / "stories" / "PRODUCT-criteria.json").read_text(encoding="utf-8"))
+        criteria = [mapping[c] for c in dict.fromkeys(SELF_CRITERION.findall(story_text))
+                    if c in mapping]
+    else:
+        criteria = CRITERION.findall(story_text)
     if not criteria:
         sys.exit(f"no acceptance criteria found in {story_file}")
-    suffix = a.story[5:]
+    suffix = "" if own else a.story[5:]
     parent_id = a.story[:-1] if suffix else None
 
     # Start from the last closed story with this story's input in place.
@@ -936,7 +949,8 @@ def main() -> int:
             outcome = "build_failed"
     if not outcome:
         last_stage = "test"
-        all_criteria = [c for closed in state["closed"] for c in closed["criteria"]] + criteria
+        all_criteria = list(dict.fromkeys(
+            [c for closed in state["closed"] for c in closed["criteria"]] + criteria))
         log_path = log_dir / f"{prefix}-tests.txt"
         tests = run_tests(sb, project, a.lang, all_criteria, log_path)
         scrub_home(log_path)
@@ -963,6 +977,7 @@ def main() -> int:
         "set": a.set or None,
         "num_ctx": num_ctx, "stage": last_stage, "attempt": attempt, "outcome": outcome,
         "spec_tokens": spec_tokens, "criteria_count": len(criteria),
+        "criteria": criteria if own else None,
         "duration_s": round(time.time() - started),
         "local_tokens": {"input": sum(s["input"] for s in stages.values()),
                          "output": sum(s["output"] for s in stages.values())},
