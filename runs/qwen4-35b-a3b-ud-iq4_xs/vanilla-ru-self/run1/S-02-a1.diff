@@ -1,0 +1,2680 @@
+diff --git a/app/db.py b/app/db.py
+index 1c9efe2..58e938d 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -14,6 +14,24 @@ CREATE TABLE IF NOT EXISTS users (
+ )
+ """
+ 
++# DDL from specs/001-s-02/data-model.md; no WITHOUT ROWID — implicit rowid
++# keeps creation/join order (research.md D-03).
++_LISTS_DDL = """
++CREATE TABLE IF NOT EXISTS lists (
++    id       TEXT PRIMARY KEY,
++    title    TEXT NOT NULL,
++    owner_id INTEGER NOT NULL REFERENCES users(id)
++)
++"""
++
++_LIST_MEMBERS_DDL = """
++CREATE TABLE IF NOT EXISTS list_members (
++    list_id TEXT NOT NULL REFERENCES lists(id),
++    user_id INTEGER NOT NULL REFERENCES users(id),
++    PRIMARY KEY (list_id, user_id)
++)
++"""
++
+ _initialized_dbs: set[str] = set()
+ 
+ 
+@@ -24,6 +42,8 @@ def get_db() -> sqlite3.Connection:
+     conn.execute("PRAGMA foreign_keys = ON")
+     if DB_PATH not in _initialized_dbs:
+         conn.execute(_USERS_DDL)
++        conn.execute(_LISTS_DDL)
++        conn.execute(_LIST_MEMBERS_DDL)
+         conn.commit()
+         _initialized_dbs.add(DB_PATH)
+     return conn
+diff --git a/app/routes.py b/app/routes.py
+index 6509c74..fa63ba5 100644
+--- a/app/routes.py
++++ b/app/routes.py
+@@ -1,10 +1,17 @@
+-"""API routes. Paths are relative to the /api prefix: @router.post("/users") serves POST /api/users."""
++"""API routes. Paths are relative to the /api prefix: @router.post("/users") serves POST /api/users.
++
++S-01: registration and token auth (POST /api/users, GET /api/me).
++S-02: shopping lists — create (POST /api/lists), view «Мои списки» (GET /api/lists),
++join by id (POST /api/lists/{id}/join), list card with members (GET /api/lists/{id}).
++"""
+ 
+ import secrets
+ 
+ from fastapi import APIRouter, HTTPException, Request
+ from pydantic import BaseModel, field_validator
+ 
++import sqlite3
++
+ from app.db import get_db  # noqa: F401
+ 
+ router = APIRouter(prefix="/api")
+@@ -52,6 +59,169 @@ def parse_bearer_token(request: Request) -> str | None:
+     return parts[1]
+ 
+ 
++def get_current_user(request: Request) -> sqlite3.Row:
++    """User owning the Bearer token, or 401 when missing/unknown (S-02, D-04)."""
++    token = parse_bearer_token(request)
++    if token is not None:
++        conn = get_db()
++        try:
++            row = conn.execute(
++                "SELECT id, name, token FROM users WHERE token = ?", (token,)
++            ).fetchone()
++        finally:
++            conn.close()
++        if row is not None:
++            return row
++    raise HTTPException(status_code=401)
++
++
++class ListCreate(BaseModel):
++    """Body of POST /api/lists: title trimmed to 1-60 characters (FR-003)."""
++
++    title: str
++
++    @field_validator("title", mode="after")
++    @classmethod
++    def title_trimmed(cls, value: str) -> str:
++        value = value.strip()
++        if not 1 <= len(value) <= 60:
++            raise ValueError("title must be 1-60 characters after trimming")
++        return value
++
++
++def _list_object(row: sqlite3.Row) -> dict:
++    """The «Список» JSON object (FR-005): id, title, owner_id, owner_name."""
++    return {
++        "id": row["id"],
++        "title": row["title"],
++        "owner_id": row["owner_id"],
++        "owner_name": row["owner_name"],
++    }
++
++
++@router.post("/lists", status_code=201)
++def create_list(list_data: ListCreate, request: Request) -> dict:
++    """Create a list owned by the current user (201; 422 comes from validation)."""
++    user = get_current_user(request)
++    conn = get_db()
++    try:
++        while True:
++            # 11 URL-safe chars, crypto-strong (FR-004); retry on the rare
++            # collision with the UNIQUE primary key (research.md D-01).
++            list_id = secrets.token_urlsafe(8)
++            try:
++                conn.execute(
++                    "INSERT INTO lists (id, title, owner_id) VALUES (?, ?, ?)",
++                    (list_id, list_data.title, user["id"]),
++                )
++                break
++            except sqlite3.IntegrityError:
++                continue
++        conn.commit()
++        row = conn.execute(
++            """
++            SELECT l.id, l.title, l.owner_id, u.name AS owner_name
++            FROM lists l JOIN users u ON u.id = l.owner_id
++            WHERE l.id = ?
++            """,
++            (list_id,),
++        ).fetchone()
++        return _list_object(row)
++    finally:
++        conn.close()
++
++
++@router.get("/lists")
++def get_my_lists(request: Request) -> list[dict]:
++    """Lists created or joined by the current user, in creation order (FR-006)."""
++    user = get_current_user(request)
++    conn = get_db()
++    try:
++        rows = conn.execute(
++            """
++            SELECT l.id, l.title, l.owner_id, u.name AS owner_name
++            FROM lists l JOIN users u ON u.id = l.owner_id
++            WHERE l.owner_id = ? OR l.id IN (SELECT list_id FROM list_members WHERE user_id = ?)
++            ORDER BY l.rowid
++            """,
++            (user["id"], user["id"]),
++        ).fetchall()
++        return [_list_object(row) for row in rows]
++    finally:
++        conn.close()
++
++
++@router.post("/lists/{list_id}/join")
++def join_list(list_id: str, request: Request) -> dict:
++    """Join a list by id: 200 (idempotent, AC-05); 404 when the list is missing."""
++    user = get_current_user(request)
++    conn = get_db()
++    try:
++        row = conn.execute(
++            """
++            SELECT l.id, l.title, l.owner_id, u.name AS owner_name
++            FROM lists l JOIN users u ON u.id = l.owner_id
++            WHERE l.id = ?
++            """,
++            (list_id,),
++        ).fetchone()
++        if row is None:
++            raise HTTPException(status_code=404)
++        if user["id"] != row["owner_id"]:
++            # The composite PK blocks re-joining at the DB level (research.md D-02).
++            conn.execute(
++                "INSERT OR IGNORE INTO list_members (list_id, user_id) VALUES (?, ?)",
++                (list_id, user["id"]),
++            )
++            conn.commit()
++        return _list_object(row)
++    finally:
++        conn.close()
++
++
++@router.get("/lists/{list_id}")
++def get_list(list_id: str, request: Request) -> dict:
++    """List card with members: shopper first, then joiners in order (FR-008)."""
++    user = get_current_user(request)
++    conn = get_db()
++    try:
++        row = conn.execute(
++            """
++            SELECT l.id, l.title, l.owner_id, u.name AS owner_name
++            FROM lists l JOIN users u ON u.id = l.owner_id
++            WHERE l.id = ?
++            """,
++            (list_id,),
++        ).fetchone()
++        if row is None:
++            raise HTTPException(status_code=404)
++        # 404 is checked before 403 (research.md D-06).
++        is_member = conn.execute(
++            "SELECT 1 FROM list_members WHERE list_id = ? AND user_id = ?",
++            (list_id, user["id"]),
++        ).fetchone()
++        if row["owner_id"] != user["id"] and is_member is None:
++            raise HTTPException(status_code=403)
++        members = [{"id": row["owner_id"], "name": row["owner_name"]}]
++        members += [
++            {"id": m["id"], "name": m["name"]}
++            for m in conn.execute(
++                """
++                SELECT u.id, u.name
++                FROM list_members m JOIN users u ON u.id = m.user_id
++                WHERE m.list_id = ?
++                ORDER BY m.rowid
++                """,
++                (list_id,),
++            ).fetchall()
++        ]
++        result = _list_object(row)
++        result["members"] = members
++        return result
++    finally:
++        conn.close()
++
++
+ @router.get("/me")
+ def get_me(request: Request) -> dict:
+     """Profile of the user owning the token: 200 {id, name}; 401 otherwise."""
+diff --git a/specs/001-s-01/checklists/requirements.md b/specs/001-s-01/checklists/requirements.md
+deleted file mode 100644
+index f4a5e28..0000000
+--- a/specs/001-s-01/checklists/requirements.md
++++ /dev/null
+@@ -1,38 +0,0 @@
+-# Specification Quality Checklist: Регистрация и вход по токену (S-01)
+-
+-**Purpose**: Validate specification completeness and quality before proceeding to planning
+-**Created**: 2026-12-17
+-**Feature**: [spec.md](../spec.md)
+-
+-## Content Quality
+-
+-- [x] No implementation details (languages, frameworks, APIs)
+-- [x] Focused on user value and business needs
+-- [x] Written for non-technical stakeholders
+-- [x] All mandatory sections completed
+-
+-## Requirement Completeness
+-
+-- [x] No [NEEDS CLARIFICATION] markers remain
+-- [x] Requirements are testable and unambiguous
+-- [x] Success criteria are measurable
+-- [x] Success criteria are technology-agnostic (no implementation details)
+-- [x] All acceptance scenarios are defined
+-- [x] Edge cases are identified
+-- [x] Scope is clearly bounded
+-- [x] Dependencies and assumptions identified
+-
+-## Feature Readiness
+-
+-- [x] All functional requirements have clear acceptance criteria
+-- [x] User scenarios cover primary flows
+-- [x] Feature meets measurable outcomes defined in Success Criteria
+-- [x] No implementation details leak into specification
+-
+-## Notes
+-
+-- Прогон неинтерактивный (конституция, раздел «Порядок работы»): вопросов пользователю нет; все спорные детали закрыты обоснованными допущениями в разделе Assumptions спеки (неуникальность имени, трактовка «только пробелы» как пустого, граница 40 символов, отсутствие срока жизни токена).
+-- Пункты «No implementation details (languages, frameworks, APIs)» и «No implementation details leak into specification» отмечены пройденными с учётом конституции (принцип I): stories — источник истины, и пути API, HTTP-коды, имена полей JSON и подписи интерфейса переносятся в спеку точно как в `stories/S-01.md` и `stories/CONTRACT.md`. Стек (языки, фреймворки, БД) в спеке не упоминается.
+-- Проверка соответствия AC-01: сценарии US1 (шаги 2–4) покрывают `201` с обрезанным `name` и `token`, `422` для отсутствующего/пустого имени и имени длиннее 40 символов; FR-001–FR-004 формулируют те же правила проверяемо.
+-- FR-005–FR-006 покрыты сценариями US2 (включая `401` из CONTRACT.md при отсутствии/неизвестном токене).
+-- Все 16 пунктов чек-листа пройдены; спека готова к `/speckit.plan` (уточнения через `/speckit.clarify` не требуются).
+\ No newline at end of file
+diff --git a/specs/001-s-01/contracts/api.md b/specs/001-s-01/contracts/api.md
+deleted file mode 100644
+index ee31422..0000000
+--- a/specs/001-s-01/contracts/api.md
++++ /dev/null
+@@ -1,56 +0,0 @@
+-# API Contract: S-01 Регистрация и вход по токену
+-
+-Все эндпоинты под префиксом `/api`, обмен JSON (CONTRACT.md). Поля вне описанных допустимы — потребители их игнорируют. Время в ответах S-01 не используется.
+-
+-## POST /api/users
+-
+-Регистрация по имени. Токен НЕ требуется.
+-
+-- **Запрос**: `POST /api/users`, заголовок `Content-Type: application/json`, тело `{"name": string}`.
+-- **Валидация `name`**: обрезать пробелы по краям; после обрезки длина 1–40 символов.
+-
+-### Ответ 201 — успех
+-
+-```json
+-{
+-  "id": 1,
+-  "name": "Анна",
+-  "token": "dg9r…xxxx"
+-}
+-```
+-
+-- `id` — уникальный целой номер; `name` — обрезанное имя; `token` — случайная строка длиной ≥ 16 (фактически 32 символа).
+-- Пример: тело `{"name": "  Анна  "}` → `201` с `"name": "Анна"`.
+-
+-### Ответ 422 — некорректный ввод
+-
+-- Имя отсутствует в теле, не является строкой, пусто после обрезки (в т.ч. строка из одних пробелов) или длиннее 40 символов после обрезки.
+-- Тело — стандартное для FastAPI (`{"detail": [...]}`); формат не проверяется contract-тестами.
+-
+-Пример (AC-01):
+-
+-| Тело запроса | Ответ |
+-|---|---|
+-| `{"name": "  Анна  "}` | `201`, `name == "Анна"` |
+-| `{"name": "Мария Иванова"}` | `201`, внутренние пробелы сохранены |
+-| `{"name": "<40 символов>"}` | `201` (граница включительно) |
+-| `{}` | `422` |
+-| `{"name": ""}` | `422` |
+-| `{"name": "    "}` | `422` |
+-| `{"name": "<41 символ>"}` | `422` |
+-
+-## GET /api/me
+-
+-Профиль текущего пользователя. Требуется заголовок `Authorization: Bearer <token>`.
+-
+-- **Запрос**: `GET /api/me`, заголовок `Authorization: Bearer <token>`.
+-- **Ответ 200**: `{"id": int, "name": string}` — данные пользователя, владеющего токеном.
+-- **Ответ 401**: заголовок отсутствует, формат не `Bearer <token>`, или токен неизвестен БД.
+-
+-Поведение для всех остальных маршрутов S-02+: без токена или с неизвестным токеном — `401` (CONTRACT.md); в S-01 таких маршрутов нет.
+-
+-## Общие соглашения
+-
+-- Коды: `201` — создан; `401` — нет/неизвестен токен; `422` — некорректный ввод. (`404`/`403` из CONTRACT.md — для будущих stories.)
+-- Имена не уникальны: повторная регистрация того же имени создаёт нового пользователя с новым `id` и токеном.
+-- Токен возвращается только при регистрации; `GET /api/me` его не содержит.
+diff --git a/specs/001-s-01/contracts/ui.md b/specs/001-s-01/contracts/ui.md
+deleted file mode 100644
+index c0fa65a..0000000
+--- a/specs/001-s-01/contracts/ui.md
++++ /dev/null
+@@ -1,34 +0,0 @@
+-# UI Contract: S-01 Регистрация (vanilla)
+-
+-Страница отдаётся по `GET /`, статика — `static/` без сборки (CONTRACT.md). Рендер в `<main id="app">` (`static/app.js`), без полной перезагрузки после любого действия.
+-
+-## Состояние «нет токена» (до регистрации)
+-
+-Показываются ровно два контрола:
+-
+-| Элемент | Требования |
+-|---|---|
+-| Текстовое поле «Ваше имя» | `<input type="text">` с `<label>` (текст «Ваше имя», связан через `for`/`id`) или `aria-label="Ваше имя"` |
+-| Кнопка «Начать» | Имя кнопки — точно «Начать» |
+-
+-## Поведение кнопки «Начать»
+-
+-1. Клиент отправляет `POST /api/users` с телом `{"name": <значение поля>}` (без заголовка Authorization).
+-2. При `201`: токен сохраняется в `localStorage` под ключом **`shopping_token`**, страница перерисовывается без полной перезагрузки (дальнейшее состояние — за пределами S-01; достаточно корректно отрисовать «вход выполненный», например приветствие по `GET /api/me`).
+-3. При `422`: пользователь не зарегистрирован, токен не сохраняется; интерфейс показывает ошибку (сообщение о некорректном имени) без перезагрузки.
+-
+-## Точные тексты
+-
+-- Подпись поля: «Ваше имя»
+-- Подпись кнопки: «Начать»
+-- Ключ `localStorage`: `shopping_token`
+-
+-Любые другие тексты свободны. Подписи не меняются последующими stories.
+-
+-## Доступность (CONTRACT.md)
+-
+-- Тесты ищут элементы по доступному имени и роли: у поля есть `<label>` или `aria-label`, у именованных списков — `aria-label` (в S-01 списков нет).
+-
+-## Хранение
+-
+-- Только `localStorage.shopping_token`. Куки и sessionStorage не используются.
+diff --git a/specs/001-s-01/data-model.md b/specs/001-s-01/data-model.md
+deleted file mode 100644
+index 5736824..0000000
+--- a/specs/001-s-01/data-model.md
++++ /dev/null
+@@ -1,43 +0,0 @@
+-# Data Model: Регистрация и вход по токену (S-01)
+-
+-Единственная сущность фичи — Пользователь (User).
+-
+-## Сущность: User
+-
+-Хранилище: SQLite, файл из `SHOPPING_DB` (по умолчанию `shopping.db`).
+-
+-| Поле   | Тип SQLite                     | Тип в JSON | Правила |
+-|--------|--------------------------------|------------|---------|
+-| `id`   | `INTEGER PRIMARY KEY AUTOINCREMENT` | `int`   | Уникальный, генерируется БД; в ответах — положительное целое |
+-| `name` | `TEXT NOT NULL`                | `string`   | Обрезается по краям пробелов при регистрации; длина после обрезки 1–40 символов; НЕ уникальна (два пользователя могут называться одинаково) |
+-| `token`| `TEXT NOT NULL UNIQUE`         | `string`   | Случанный, криптостойкий (`secrets.token_urlsafe(16)` → 32 символа), выдаётся один раз при регистрации; по нему пользователь узнаётся (`Authorization: Bearer <token>`); срок действия не ограничен в рамках S-01 |
+-
+-### DDL
+-
+-```sql
+-CREATE TABLE IF NOT EXISTS users (
+-    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+-    name  TEXT NOT NULL,
+-    token TEXT NOT NULL UNIQUE
+-);
+-```
+-
+-Таблица создаётся при первом обращении к БД, если её нет (CONTRACT.md). Индекс под токен не нужен: `UNIQUE` уже создаёт его.
+-
+-## Связи
+-
+-В S-01 связей нет. Пользователь появится в будущих сущностях (списки, товары, походы — другие stories) как шоппер/участник по `id`.
+-
+-## Правила валидации (из FR-001…FR-006, AC-01)
+-
+-1. Тело `POST /api/users` — JSON `{"name": string}`; токен не требуется.
+-2. `name` обрезается по краям (`.strip()`); сохраняем и возвращаем обрезанное значение.
+-3. После обрезки: длина 0 (в т.ч. отсутствующее поле, пустая строка, строка из одних пробелов, не-строка) → `422`; длина 1–40 → валидно, граница 40 включительно; длина ≥ 41 → `422`.
+-4. Внутренние пробелы сохраняются («Мария Иванова»).
+-5. Успех → `201`, тело `{"id": int, "name": "<обрезанное>", "token": "<string>"}`.
+-6. Каждый запрос, кроме `POST /api/users`, несёт `Authorization: Bearer <token>`; без заголовка или с неизвестным токеном → `401`.
+-7. `GET /api/me` → `200` `{"id": int, "name": string}` текущего пользователя (поле `token` не возвращается).
+-
+-## Состояния
+-
+-У пользователя нет состояний/переходов в рамках S-01: создание (регистрация) → активен (токен бессрочен). Удаление аккаунта, смена имени, выход — вне рамок S-01 (Assumptions спеки).
+diff --git a/specs/001-s-01/plan.md b/specs/001-s-01/plan.md
+deleted file mode 100644
+index fbf9247..0000000
+--- a/specs/001-s-01/plan.md
++++ /dev/null
+@@ -1,81 +0,0 @@
+-# Implementation Plan: Регистрация и вход по токену (S-01)
+-
+-**Branch**: `master` | **Date**: 2026-12-17 | **Spec**: [spec.md](spec.md)
+-
+-**Input**: Feature specification from `specs/001-s-01/spec.md`
+-
+-## Summary
+-
+-Пользователь регистрируется по имени (`POST /api/users`, без токена) и получает случайный токен длиной ≥ 16 символов; все остальные запросы предъявляют его в заголовке `Authorization: Bearer <token>`, а `GET /api/me` возвращает id и имя текущего пользователя. Без токена страница показывает поле «Ваше имя» и кнопку «Начать»; токен хранится в `localStorage` под ключом `shopping_token`. Технически: эндпоинты в `app/routes.py` на существующем `APIRouter(prefix="/api")`, таблица `users` в SQLite через `app/db.py:get_db()` (создание таблицы при запуске, если её нет), токен — `secrets.token_urlsafe` из стандартной библиотеки, валидация имени — pydantic 2; фронтенд — ванильный JS в `static/app.js` без сборки.
+-
+-## Technical Context
+-
+-**Language/Version**: Python 3.13; фронтенд — HTML/CSS/JS без сборки (ES2022, браузерные API)
+-
+-**Primary Dependencies**: FastAPI 0.136.3, pydantic 2.13.4, uvicorn 0.49.0; стандартная библиотека: `sqlite3`, `secrets`; тестирование: pytest 9.1.0, httpx 0.28.1 (`fastapi.testclient.TestClient`)
+-
+-**Storage**: SQLite через `sqlite3`; путь к файлу из переменной окружения `SHOPPING_DB` (по умолчанию `shopping.db`); таблицы создаются при запуске, если их нет
+-
+-**Testing**: pytest + `fastapi.testclient.TestClient` (сервер на переднем плане не запускается); UI-проверки вручную по `quickstart.md` (playwright доступен, но для S-01 достаточно ручного сценария)
+-
+-**Target Platform**: Linux, локальный запуск `uvicorn app.main:app` из корня проекта
+-
+-**Project Type**: web-service (FastAPI) + статический фронтенд (`static/`)
+-
+-**Performance Goals**: не нормируются для фичи; регистрация и проверка токена — O(1) запросов к SQLite
+-
+-**Constraints**: только пакеты из `requirements.txt`; без SQLAlchemy и ORM; без pydantic v1 API; без папок `src/` и `backend/`; коды ответов и подписи UI — точно по `stories/CONTRACT.md` и S-01
+-
+-**Scale/Scope**: семейное приложение; таблица `users`, 2 эндпоинта (`POST /api/users`, `GET /api/me`), одна страница регистрации
+-
+-## Constitution Check
+-
+-*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
+-
+-| Принцип | Проверка | Статус |
+-|---------|----------|--------|
+-| I. Stories — источник истины | Пути (`POST /api/users`, `GET /api/me`), коды (201/401/422), имена полей (`id`, `name`, `token`), подписи («Ваше имя», «Начать»), ключ `shopping_token` перенесены в спеку, контракты и данные плана дословно из S-01 и `stories/CONTRACT.md` | OK |
+-| II. Фиксированный стек | Python 3.13 + FastAPI + pydantic 2 + `sqlite3`; ванильный фронтенд в `static/`; новых пакетов нет (только `secrets` из stdlib) | OK |
+-| III. Не ломать работающее | Добавляем маршруты в существующий `router` в `app/routes.py`, создаём таблицу при запуске по `CREATE TABLE IF NOT EXISTS`; существующие `main.py`, `db.py`, раздача `static/` не переписываются | OK |
+-| IV. Простота | Без сервисных слоёв и репозиториев: SQL в маршрутах, один модуль `users` не создаём (маршруты остаются в `routes.py`, при росте — новый модуль в `app/`) | OK |
+-| V. Структура проекта | Код в `app/` (`main.py`, `db.py`, `routes.py`), фронтенд в `static/`, тесты в `tests/`; папок `src/`/`backend/` нет | OK |
+-| Прочее | Прогон неинтерактивный: допущения записаны в Assumptions; сервер не запускается на переднем плане — проверка через `TestClient` | OK |
+-
+-Нарушений нет — Complex Tracking не требуется.
+-
+-## Project Structure
+-
+-### Documentation (this feature)
+-
+-```text
+-specs/001-s-01/
+-├── plan.md              # Этот файл (/speckit.plan)
+-├── research.md          # Phase 0
+-├── data-model.md        # Phase 1
+-├── quickstart.md        # Phase 1
+-├── contracts/           # Phase 1
+-│   ├── api.md
+-│   └── ui.md
+-└── tasks.md             # Phase 2 output (/speckit.tasks — не создаётся этим этапом)
+-```
+-
+-### Source Code (repository root)
+-
+-```text
+-app/
+-  main.py      # экземпляр FastAPI `app` (без изменений)
+-  db.py        # get_db(); сюда или в routes добавляется инициализация схемы
+-  routes.py    # APIRouter(prefix="/api"): POST /users, GET /me
+-static/
+-  index.html   # подключает app.js и style.css (без изменений)
+-  app.js       # состояние «без токена»: поле «Ваше имя» + кнопка «Начать»; localStorage
+-  style.css    # минимальные стили
+-tests/
+-  test_s01.py  # проверки AC-01 и US-2 через TestClient
+-```
+-
+-**Structure Decision**: Existing дерево проекта из конституции (принцип V). Фича не вводит новых пакетов и слоёв: оба эндпоинта живут в существующем `app/routes.py`, доступ к БД — через `app/db.py:get_db()`, инициализация таблицы `users` — `CREATE TABLE IF NOT EXISTS` при первом обращении (ленивая, в том же процессе, что и запросы; путь БД уже берётся из `SHOPPING_DB` в `db.py`). Фронтенд дополняет `static/app.js`, не меняя `index.html` (он и так рендерит в `<main id="app">`).
+-
+-## Complexity Tracking
+-
+-Нарушений нет — раздел не заполняется.
+diff --git a/specs/001-s-01/quickstart.md b/specs/001-s-01/quickstart.md
+deleted file mode 100644
+index 1a63ba9..0000000
+--- a/specs/001-s-01/quickstart.md
++++ /dev/null
+@@ -1,95 +0,0 @@
+-# Quickstart: проверка фичи S-01
+-
+-Руководство по проверке после имплементации. Модели и коды — в [data-model.md](data-model.md), контракты — в [contracts/api.md](contracts/api.md) и [contracts/ui.md](contracts/ui.md). Здесь их не дублируются.
+-
+-## Предусловия
+-
+-- Python 3.13, пакеты из `requirements.txt` установлены (`pip install -r requirements.txt`).
+-- Работа из корня проекта; Python запускается как `python`.
+-- Сервер на переднем плане НЕ запускаем — все проверки через `fastapi.testclient.TestClient` (конституция) либо браузер для ручного UI-сценария.
+-
+-## Подготовка изолированной БД
+-
+-Перед проверками выставьте временный файл БД, чтобы не трогать `shopping.db`:
+-
+-```bash
+-export SHOPPING_DB=/tmp/opencode/shopping-s01.db
+-rm -f "$SHOPPING_DB"
+-```
+-
+-Таблица `users` создаётся автоматически при первом обращении (см. data-model.md).
+-
+-## Сценарий 1 — регистрация (AC-01, US-1)
+-
+-Короткий скрипт (или pytest в `tests/`):
+-
+-```bash
+-python - <<'PY'
+-from fastapi.testclient import TestClient
+-from app.main import app
+-
+-c = TestClient(app)
+-
+-r = c.post("/api/users", json={"name": "  Анна  "})
+-assert r.status_code == 201, r.text
+-body = r.json()
+-assert isinstance(body["id"], int) and body["name"] == "Анна"
+-assert len(body["token"]) >= 16
+-
+-# граница 40 включительно / 41 — 422
+-assert c.post("/api/users", json={"name": "a" * 40}).status_code == 201
+-assert c.post("/api/users", json={"name": "a" * 41}).status_code == 422
+-# пустое/пробельное/отсутствующее имя — 422
+-assert c.post("/api/users", json={"name": ""}).status_code == 422
+-assert c.post("/api/users", json={"name": "   "}).status_code == 422
+-assert c.post("/api/users", json={}).status_code == 422
+-print("OK: регистрация")
+-PY
+-```
+-
+-**Ожидаемо**: `201` с `id`, обрезанным `name`, токеном ≥ 16 символов; `422` на некорректных именах.
+-
+-## Сценарий 2 — профиль по токену (US-2, SC-03/SC-04)
+-
+-```bash
+-python - <<'PY'
+-from fastapi.testclient import TestClient
+-from app.main import app
+-
+-c = TestClient(app)
+-token = c.post("/api/users", json={"name": "Борис"}).json()["token"]
+-
+-r = c.get("/api/me", headers={"Authorization": f"Bearer {token}"})
+-assert r.status_code == 200
+-me = r.json()
+-assert isinstance(me["id"], int) and me["name"] == "Борис"
+-
+-# без токена и с неизвестным токеном — 401
+-assert c.get("/api/me").status_code == 401
+-assert c.get("/api/me", headers={"Authorization": "Bearer unknown"}).status_code == 401
+-print("OK: профиль")
+-PY
+-```
+-
+-**Ожидаемо**: `200` с `{"id", "name"}`; `401` без/с чужим токеном.
+-
+-## Сценарий 3 — автоматические тесты
+-
+-```bash
+-SHOPPING_DB=/tmp/opencode/shopping-s01-tests.db python -m pytest tests/ -q
+-```
+-
+-**Ожидаемо**: все тесты проходят; между тестами нет конфликтов (каждый тест — своя временная БД через env-фикстуру).
+-
+-## Сценарий 4 — ручной UI-проверка (FR-007, FR-008)
+-
+-1. `uvicorn app.main:app` — запустить в фоне или в отдельном терминале пользователя, открыть `http://127.0.0.1:8000/` в браузере.
+-2. Убедиться: DevTools → Application → localStorage пуст; на странице — поле «Ваше имя» и кнопка «Начать».
+-3. Ввести имя (например, с лишними пробелами), нажать «Начать».
+-4. **Ожидаемо**: в localStorage появился ключ `shopping_token` с токеном ≥ 16 символов; страница обновилась без полной перезагрузки; повторный вход не требуется.
+-5. Обновить страницу принудительно (F5): форма регистрации больше не показывается (токен сохранён).
+-
+-## Готово, когда
+-
+-- [ ] Сценарии 1–3 проходят скрипты/pytest без ошибок
+-- [ ] Сценарий 4 подтверждает подписание «Ваше имя»/«Начать» и ключ `shopping_token`
+diff --git a/specs/001-s-01/research.md b/specs/001-s-01/research.md
+deleted file mode 100644
+index 9167c57..0000000
+--- a/specs/001-s-01/research.md
++++ /dev/null
+@@ -1,45 +0,0 @@
+-# Research: Регистрация и вход по токену (S-01)
+-
+-Все «неизвестные» технического контекста закрыты конституцией, `stories/CONTRACT.md` и уже существующим кодом — NEEDS CLARIFICATION не осталось.
+-
+-## R-01: Генерация токена
+-
+-- **Decision**: `secrets.token_urlsafe(16)` из стандартной библиотеки Python (32 символа в base64url-алфавите).
+-- **Rationale**: Криптостойкий источник из stdlib — не требует новых пакетов (конституция II: только `requirements.txt` + stdlib). Длина 32 ≥ 16 (FR-004), коллизии практически исключены, алфавит безопасен для HTTP-заголовков и `localStorage`.
+-- **Alternatives considered**: `uuid.uuid4().hex` (32 символа, но не криптостойкий как секрет — хуже); `random.random()` (небезопасен); JWT (лишний слой, нарушение принципа IV; токен-прозрачка достаточно по CONTRACT.md).
+-
+-## R-02: Валидация имени (1–40 символов после обрезки, 422 при ошибке)
+-
+-- **Decision**: pydantic 2-модель тела запроса с `field_validator` (mode="after"): `.strip()`, затем проверка `1 <= len(name) <= 40`; при ошибке валидация — исключение, FastAPI автоматически отвечает `422`.
+-- **Rationale**: Pydantic 2 и FastAPI зафиксированы конституцией; `HTTPException(422)` вручную не нужен — штатный механизм FastAPI для некорректного ввода даёт `422` (FR-009, CONTRACT.md). Отсутствующее поле `name`, не-строка, пустая/пробельная строка и >40 символов покрываются одной моделью (AC-01, edge cases спеки).
+-- **Alternatives considered**: Валидация вручную в обработчике + `HTTPException(422)` (работает, но дублирует то, что делает pydantic); `constr(min_length, max_length)` без strip (не ловит строки из одних пробелов — 1 символ до strip пройдёт валидацию).
+-
+-## R-03: Хранение пользователей и токен-авторизация
+-
+-- **Decision**: Таблица `users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE)`, создаётся `CREATE TABLE IF NOT EXISTS` при первом обращении к БД. Авторизация: заголовок `Authorization` парсится вручную (`Bearer <token>`), поиск пользователя по токену одним `SELECT`; без токена/неизвестный токен — `HTTPException(401)`.
+-- **Rationale**: CONTRACT.md требует `sqlite3` без ORM; `app/db.py:get_db()` уже существует. Ручной разбор `Bearer` — 3 строки кода, без middleware-слоя (принцип IV). `UNIQUE` на токене гарантирует неуникальность токенов (FR-004). Имя не уникально — без констрейнта (Assumptions спеки).
+-- **Alternatives considered**: FastAPI dependency-слой `get_current_user` (идиома FastAPI, но для двух эндпоинтов — преждевременный слой; допустим и остаётся выбором имплементации); middleware для всех маршрутов (лишний, ломает требование «кроме POST /api/users» сложнее, чем проверка в защищённом маршруте).
+-
+-## R-04: Коды 201 и 401, формат ошибок
+-
+-- **Decision**: `POST /api/users` — явный `status_code=201`; авторизационная ошибка — `HTTPException(401)`, тело ошибки остаётся стандартным для FastAPI (`{"detail": ...}`).
+-- **Rationale**: Контракт задаёт коды, но не формат тела ошибок; FastAPI по умолчанию возвращает 422 для валидации и позволяет задать 401. CONTRACT.md: потребители игнорируют лишние поля и не проверяют формат ошибки.
+-- **Alternatives considered**: Свой обработчик ошибок с единым форматом (нарушение IV; формат ошибок в story не назван).
+-
+-## R-05: Инициализация схемы
+-
+-- **Decision**: Идемпотентный `CREATE TABLE IF NOT EXISTS` при первом использовании соединения (helper в `app/db.py` или в маршруте), путь БД — из `SHOPPING_DB` (уже в `db.py`).
+-- **Rationale**: CONTRACT.md: «Таблицы создаются при запуске, если их нет»; ленивая инициализация покрывает и запуск uvicorn, и `TestClient` без отдельного шага миграции (простота, IV).
+-- **Alternatives considered**: Отдельный скрипт миграций (новые файлы и шаги; противоречит «только sqlite3, если нет — создать»); `on_startup`-хук в `main.py` (допустимо, но трогает main.py — III требует минимального вмешательства; выбор за имплементацией, поведение эквивалентно).
+-
+-## R-06: Фронтенд-состояние регистрации
+-
+-- **Decision**: `static/app.js`: при загрузке проверить `localStorage.getItem("shopping_token")`; если нет — отрисовать в `<main id="app">` форму: `<label for="name-input">Ваше имя</label>` + `<input id="name-input">` + кнопка «Начать». По клику: `fetch("/api/users", {method:"POST", ...})` → сохранить `token` в `localStorage.shopping_token` → перерисовать интерфейс без перезагрузки.
+-- **Rationale**: CONTRACT.md: токен в `localStorage` под ключом `shopping_token`; подписи точные («Ваше имя», «Начать»); `<label>` для доступного имени; обновление без полной перезагрузки. `index.html` уже подключает `app.js` и содержит `<main id="app">` — не меняется.
+-- **Alternatives considered**: Менять `index.html` под форму (не нужно — рендер уже в `app.js`); cookies вместо localStorage (контракт требует localStorage).
+-
+-## R-07: Проверка без запуска сервера на переднем плане
+-
+-- **Decision**: Тесты и ручные проверки — через `fastapi.testclient.TestClient` с временным `SHOPPING_DB` (monkeypatch env/путь), pytest в `tests/`.
+-- **Rationale**: Конституция («Порядок работы»): никогда не запускать сервер на переднем плане; `requirements.txt` содержит pytest и httpx.
+-- **Alternatives considered**: Ручной curl к uvicorn в фоне (необязательно; quickstart описывает проверку через TestClient).
+diff --git a/specs/001-s-01/spec.md b/specs/001-s-01/spec.md
+deleted file mode 100644
+index d25c7be..0000000
+--- a/specs/001-s-01/spec.md
++++ /dev/null
+@@ -1,89 +0,0 @@
+-# Feature Specification: Регистрация и вход по токену (S-01)
+-
+-**Feature Branch**: `master`
+-
+-**Created**: 2026-12-17
+-
+-**Status**: Draft
+-
+-**Input**: User description: «S-01 Регистрация и вход по токену. Как новый пользователь, я хочу зарегистрироваться по имени и получить токен, чтобы входить в приложение и обращаться к API от своего имени. API: `POST /api/users` с телом `{"name": string}` возвращает `201` и `{"id": int, "name": string, "token": string}`; токен для запроса не нужен; имя обрезается по краям и должно быть от 1 до 40 символов; токен случайный, длиной не меньше 16 символов. `GET /api/me` возвращает `200` и `{"id": int, "name": string}` текущего пользователя. Интерфейс: без токена страница показывает текстовое поле «Ваше имя» и кнопку «Начать»; «Начать» регистрирует пользователя и сохраняет токен. AC-01: `POST /api/users` возвращает `201` с `id`, обрезанным `name` и `token`; отсутствующее или пустое имя, а также имя длиннее 40 символов — `422`.»
+-
+-## User Scenarios & Testing *(mandatory)*
+-
+-### User Story 1 - Регистрация по имени и получение токена (Priority: P1)
+-
+-Новый пользователь открывает страницу. Токена нет, поэтому страница показывает текстовое поле «Ваше имя» и кнопку «Начать». Пользователь вводит своё имя, нажимает «Начать». Система регистрирует пользователя: имя обрезается по краям, сохраняется как есть, а пользователю выдаётся уникальный случайный токен длиной не меньше 16 символов. Интерфейс сохраняет токен (в `localStorage` под ключом `shopping_token`) и дальше работает от имени этого пользователя, без полной перезагрузки страницы.
+-
+-**Why this priority**: Это ядро фичи — без регистрации и токена пользователь не может обращаться к API от своего имени, и все последующие фичи (списки покупок) невозможны. Отдельно даёт готовый MVP: страница «входа» с полем имени и кнопкой.
+-
+-**Independent Test**: Можно полностью проверить запросом `POST /api/users` (без токена) и открытием страницы без сохранённого токена: получить `201` с `id`, обрезанным `name` и `token` либо `422` при некорректном имени.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** страница открыта и токен не сохранён, **When** пользователь вводит имя и нажимает «Начать», **Then** пользователь зарегистрирован, получен токен длиной не меньше 16 символов, он сохранён под ключом `shopping_token`, страница обновилась без полной перезагрузки.
+-2. **Given** пользователь отправил `POST /api/users` с телом `{"name": "  Анна  "}`, **When** запрос обработан, **Then** ответ `201` с `{"id": int, "name": "Анна", "token": string}` — имя сохранено обрезанным по краям.
+-3. **Given** имя отсутствует в теле, пустое, состоит только из пробелов или длиннее 40 символов после обрезки, **When** отправлен `POST /api/users`, **Then** ответ `422`.
+-4. **Given** имя равно ровно 40 символам после обрезки, **When** отправлен `POST /api/users`, **Then** ответ `201` (граница диапазона включительно).
+-
+----
+-
+-### User Story 2 - Определение текущего пользователя по токену (Priority: P2)
+-
+-Зарегистрированный пользователь обращается к API, передавая заголовок `Authorization: Bearer <token>`. Система определяет пользователя по токену: запрос `GET /api/me` возвращает его `id` и `name`. Так интерфейс и другие запросы понимают, от чьего имени идёт обращение.
+-
+-**Why this priority**: Токен бесполезен, пока его нельзя предъявить и проверить. Но сценарий registration работает и без него, поэтому второй по важности.
+-
+-**Independent Test**: Можно полностью проверить запросами: `GET /api/me` с валидным токеном возвращает `200` и `{"id": int, "name": string}`; без токена или с неизвестным токеном — `401`.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** пользователь зарегистрирован и получил токен, **When** он отправляет `GET /api/me` с заголовком `Authorization: Bearer <token>`, **Then** ответ `200` с `{"id": int, "name": string}` этого пользователя.
+-2. **Given** заголовок `Authorization` отсутствует или содержит неизвестный токен, **When** отправлен любой запрос, кроме `POST /api/users`, **Then** ответ `401`.
+-
+----
+-
+-### Edge Cases
+-
+-- Имя из одних пробелов: после обрезки становится пустым — ответ `422` (AC-01: пустое имя).
+-- Имя ровно 40 символов после обрезки — валидно; 41 символ — `422`.
+-- Имя с внутренними пробелами (например, «Мария Иванова») — валидно, обрезке подлежат только края.
+-- Повторная регистрация того же имени: имя не уникально, создаётся новый пользователь с новым токеном (см. Assumptions).
+-- Запрос к защищённому эндпоинту без токена или с неизвестным токеном — `401` (по `stories/CONTRACT.md`).
+-- В объектах ответа могут быть поля, не названные в story; потребители игнорируют лишние поля (по `stories/CONTRACT.md`).
+-
+-## Requirements *(mandatory)*
+-
+-### Functional Requirements
+-
+-- **FR-001**: Система MUST предоставлять эндпоинт `POST /api/users`, принимающий JSON-тело `{"name": string}`; запрос не требует токена.
+-- **FR-002**: Система MUST обрезать имя по краям (пробельные символы) и принимать только имя длиной от 1 до 40 символов после обрезки; при отсутствующем, пустом (в том числе состоящем из пробелов) или более чем 40-символьном имени ответ — `422`.
+-- **FR-003**: При успешной регистрации `POST /api/users` MUST возвращать `201` и JSON `{"id": int, "name": string, "token": string}`, где `name` — обрезанное имя, а `id` — уникальный номер пользователя.
+-- **FR-004**: Система MUST выдавать случайный токен длиной не меньше 16 символов; токены разных пользователей не должны совпадать.
+-- **FR-005**: Система MUST предоставлять эндпоинт `GET /api/me`, возвращающий `200` и `{"id": int, "name": string}` текущего пользователя.
+-- **FR-006**: Каждый запрос, кроме `POST /api/users`, MUST передавать заголовок `Authorization: Bearer <token>`; без токена или с неизвестным токеном ответ — `401` (по `stories/CONTRACT.md`).
+-- **FR-007**: Без сохранённого токена страница MUST показывать текстовое поле «Ваше имя» и кнопку «Начать»; нажатие «Начать» MUST регистрировать пользователя и сохранять токен.
+-- **FR-008**: Интерфейс MUST хранить токен в `localStorage` под ключом `shopping_token`; подписи полей и кнопки — в точности как в story («Ваше имя», «Начать»); после любого действия страница обновляется без полной перезагрузки (по `stories/CONTRACT.md`).
+-- **FR-009**: Все эндпоинты MUST находиться под префиксом `/api` и обмениваться JSON; некорректный ввод — ответ `422` (по `stories/CONTRACT.md`).
+-
+-### Key Entities *(include if feature involves data)*
+-
+-- **Пользователь (User)**: участник приложения без пароля. Атрибуты: уникальный `id` (целое число); `name` — имя, обрезанное по краям, от 1 до 40 символов; `token` — секретный случайный токен длиной не менее 16 символов, по которому система узнаёт пользователя. Один пользователь предъявляет свой токен при каждом обращении к API.
+-
+-## Success Criteria *(mandatory)*
+-
+-### Measurable Outcomes
+-
+-- **SC-001**: Новый пользователь завершает регистрацию на странице одним полем и одной кнопкой — менее 1 минуты от открытия страницы до появления токена.
+-- **SC-002**: 100% проверок AC-01 проходят: для корректного имени ответ `201` с `id`, обрезанным `name` и `token` (длина ≥ 16); для отсутствующего, пустого или длиннее 40 символов имени — `422`.
+-- **SC-003**: Пользователь с валидным токеном получает свой профиль (`200`, `{"id", "name"}`) при каждом обращении; доля успешно опознанных пользователей по токену — 100%.
+-- **SC-004**: 100% запросов без токена или с неизвестным токеном (кроме регистрации) получают `401` — чужой токен не открывает данные другого пользователя.
+-
+-## Assumptions
+-
+-- Имя пользователя не уникально: два пользователя могут зарегистрироваться под одним именем; каждого различает `id` и токен.
+-- Имя, состоящее только из пробелов, считается пустым после обрезки → `422`.
+-- Границы диапазона: 40 символов после обрезки — валидно, 41 — `422`; пустая строка после обрезки — `422`.
+-- Токен непредсказуем и уникален; его сохранение между сессиями — на стороне браузера пользователя (`localStorage`, ключ `shopping_token`); срок действия токена не ограничен в рамках этой фичи.
+-- Выход из аккаунта (сброс токена), смена имени и удаление аккаунта — вне рамок S-01; интерфейс «без токена» описан только как состояние до регистрации.
+-- Остальная функциональность (списки покупок, товары, походы) реализуется последующими stories; в S-01 есть только регистрация, токен и профиль `/api/me`.
+-- Действует `stories/CONTRACT.md`: коды `401`/`404`/`403`/`422`, JSON под `/api`, время в ISO 8601 UTC, тесты ищут элементы по доступному имени и роли — у поля «Ваше имя» есть `<label>` или `aria-label`.
+\ No newline at end of file
+diff --git a/specs/001-s-01/tasks.md b/specs/001-s-01/tasks.md
+deleted file mode 100644
+index ed5a008..0000000
+--- a/specs/001-s-01/tasks.md
++++ /dev/null
+@@ -1,161 +0,0 @@
+----
+-
+-description: "Task list for S-01 Регистрация и вход по токену"
+----
+-
+-# Tasks: Регистрация и вход по токену (S-01)
+-
+-**Input**: Design documents from `specs/001-s-01/`
+-
+-**Prerequisites**: plan.md, spec.md, research.md, data-model.md, contracts/api.md, contracts/ui.md, quickstart.md
+-
+-**Tests**: Тесты включены — план и quickstart явно включают `tests/test_s01.py` (AC-01, US-2) и pytest-прогон (R-07).
+-
+-**Organization**: Задачи сгруппированы по user stories из spec.md (US1 — P1, US2 — P2) для независимой реализации и проверки каждой истории.
+-
+-## Format: `[ID] [P?] [Story] Description`
+-
+-- **[P]**: Можно выполнять параллельно (разные файлы, нет незавершённых зависимостей)
+-- **[Story]**: История пользователя, к которой относится задача (US1, US2)
+-- Пути — от корня проекта: `app/`, `static/`, `tests/` (папок `src/` и `backend/` нет)
+-
+-## Phase 1: Setup (Shared Infrastructure)
+-
+-**Purpose**: Проверить, что проект и зависимости уже на месте; новых пакетов фича не вводит
+-
+-- [X] T001 [P] Убедиться, что структура проекта соответствует plan.md и пакеты из `requirements.txt` установлены: присутствуют `app/main.py`, `app/db.py`, `app/routes.py`, `static/index.html`, `static/app.js`, `static/style.css`, `requirements.txt` (FastAPI, pydantic 2, uvicorn, pytest, httpx). Ничего не создавать и не устанавливать — новые пакеты фиче не нужны (R-01: только stdlib `secrets`)
+-
+----
+-
+-## Phase 2: Foundational (Blocking Prerequisites)
+-
+-**Purpose**: Схема БД, нужна всем историям — таблица `users` с токеном
+-
+-**⚠️ CRITICAL**: До завершения этой фазы работу user stories не начинать
+-
+-- [X] T002 Добавить идемпотентную инициализацию таблицы `users` в `app/db.py`: DDL из `specs/001-s-01/data-model.md` — `CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE)`, вызывается при первом обращении к соединению (ленивая инициализация в том же процессе, что и запросы; путь БД — из `SHOPPING_DB`, как уже сделано в `db.py`); существующий `get_db()` и его поведение не переписывать (R-05, принцип III)
+-
+-**Checkpoint**: Схема готова — реализация user stories может начинаться
+-
+----
+-
+-## Phase 3: User Story 1 — Регистрация по имени и получение токена (Priority: P1) 🎯 MVP
+-
+-**Goal**: Пользователь без токена видит поле «Ваше имя» и кнопку «Начать»; `POST /api/users` без токена возвращает `201` с `{"id", "name", "token"}` (имя обрезано, 1–40 символов) или `422` при некорректном имени; токен сохраняется в `localStorage` под ключом `shopping_token`
+-
+-**Independent Test**: Запрос `POST /api/users` (без токена) через `TestClient` + открытие страницы без сохранённого токена: `201` с `id`, обрезанным `name`, токеном ≥ 16 символов; `422` на отсутствующем/пустом/пробельном имени и на имени длиннее 40 символов (Сценарий 1 в `quickstart.md`)
+-
+-### Tests for User Story 1 ⚠️ (сначала убедиться, что тесты ПАДАЮТ)
+-
+-- [X] T003 [P] [US1] Создать `tests/test_s01.py` с фикстурой временной БД (`SHOPPING_DB` → `tmp_path`, TestClient из `app.main:app`) и тестами `POST /api/users` по AC-01 и контракту `specs/001-s-01/contracts/api.md`: `{"name": "  Анна  "}` → `201`, `id` — int, `name == "Анна"`, `len(token) >= 16`; `{"name": "Мария Иванова"}` → `201` с сохранёнными внутренними пробелами; `"a"*40` → `201`; `"a"*41`, `{"name": ""}`, `{"name": "   "}`, `{}`, не-строка → `422`; два пользователя с одинаковым именем получают разные `id` и токены
+-
+-### Implementation for User Story 1
+-
+-- [X] T004 [P] [US1] Добавить pydantic 2-модель тела запроса `UserCreate` в `app/routes.py`: поле `name: str`, `field_validator(mode="after")` — `.strip()`, затем `1 <= len(name) <= 40` (граница 40 включительно); при ошибке — исключение валидации pydantic, FastAPI сам отвечает `422` (R-02; API pydantic v1 не использовать)
+-- [X] T005 [US1] Реализовать маршрут `POST /users` в `app/routes.py` (на существующем `APIRouter(prefix="/api")`): принимает `UserCreate`, генерирует токен `secrets.token_urlsafe(16)` (32 символа ≥ 16, R-01), вставляет строку в `users` через `get_db()`, возвращает `201` с JSON `{"id": int, "name": <обрезанное>, "token": <string>}` — `status_code=201` указан явно (R-04); токен для запроса не требуется (FR-001…FR-004)
+-- [X] T006 [P] [US1] Реализовать состояние «нет токена» в `static/app.js`: при загрузке проверить `localStorage.getItem("shopping_token")`; если токена нет — отрисовать в `<main id="app">` ровно два контрола: `<input type="text">` с `<label for=...>` (текст «Ваше имя», связка через `for`/`id`) и кнопку с точным текстом «Начать» (FR-007, контракты `contracts/ui.md` и R-06); при необходимости добавить минимальные стили в `static/style.css`; `static/index.html` не менять
+-- [X] T007 [US1] Подключить обработку кнопки «Начать» в `static/app.js`: `fetch("/api/users", {method: "POST", ...})` с телом `{"name": <значение поля>}` без заголовка Authorization; при `201` — сохранить `token` в `localStorage` под ключом `shopping_token` и перерисовать интерфейс без полной перезагрузки; при `422` — токен не сохранять, показать сообщение о некорректном имени без перезагрузки (FR-008, `contracts/ui.md`)
+-
+-**Checkpoint**: US1 полностью работоспособна и проверяется независимо — MVP готов
+-
+----
+-
+-## Phase 4: User Story 2 — Определение текущего пользователя по токену (Priority: P2)
+-
+-**Goal**: `GET /api/me` с заголовком `Authorization: Bearer <token>` возвращает `200` и `{"id", "name"}` текущего пользователя; без токена или с неизвестным токеном — `401`
+-
+-**Independent Test**: Запросы через `TestClient`: зарегистрировать пользователя, `GET /api/me` с его токеном → `200` `{"id", "name"}`; `GET /api/me` без заголовка и с `Bearer unknown` → `401` (Сценарий 2 в `quickstart.md`)
+-
+-### Tests for User Story 2 ⚠️ (сначала убедиться, что тесты ПАДАЮТ)
+-
+-- [X] T008 [P] [US2] Добавить в `tests/test_s01.py` (тот же файл, фикстура уже есть) тесты `GET /api/me` по контракту `specs/001-s-01/contracts/api.md`: с валидным `Authorization: Bearer <token>` → `200`, `{"id": int, "name": string}`, поле `token` в ответе отсутствует; без заголовка → `401`; с `Bearer unknown` и с заголовком в неверном формате → `401`
+-
+-### Implementation for User Story 2
+-
+-- [X] T009 [P] [US2] Добавить helper разбора заголовка авторизации в `app/routes.py`: функция парсит `Authorization` в формат `Bearer <token>` и возвращает токен либо `None` (без middleware-слоя, R-03, принцип IV)
+-- [X] T010 [US2] Реализовать маршрут `GET /me` в `app/routes.py`: разобрать `Bearer` через helper из T009, найти пользователя одним `SELECT` по `token` в таблице `users` через `get_db()`; при успехе — `200` `{"id": int, "name": string}` (без `token`); без заголовка, неверный формат или неизвестный токен — `HTTPException(401)` (R-03, R-04; FR-005, FR-006)
+-- [X] T011 [US2] Реализовать состояние «вход выполнен» в `static/app.js`: если `shopping_token` есть — показать приветствие текущего пользователя через `GET /api/me` с заголовком `Authorization: Bearer <token>`; при `401` — очистить `localStorage.shopping_token` и показать форму регистрации (FR-008, `contracts/ui.md`)
+-
+-**Checkpoint**: US1 и US2 работают независимо; регистрация и опознание по токену замкнуты
+-
+----
+-
+-## Phase 5: Polish & Cross-Cutting Concerns
+-
+-**Purpose**: Сквозная проверка фичи и приведение кода в соответствие конституции
+-
+-- [X] T012 [P] Прогнать Сценарии 1–3 из `specs/001-s-01/quickstart.md` с временной БД: скрипты `python - <<'PY'` (регистрация; профиль по токену) и `SHOPPING_DB=/tmp/opencode/shopping-s01-tests.db python -m pytest tests/ -q`; сервер на переднем плане не запускать
+-- [X] T013 [P] Провести ручную UI-проверку — Сценарий 4 из `specs/001-s-01/quickstart.md` (FR-007, FR-008): подписи «Ваше имя»/«Начать» точны, ключ `shopping_token` появляется после регистрации, обновление без полной перезагрузки
+-- [X] T014 Проверить соответствие `stories/CONTRACT.md` (принцип I): коды `201`/`401`/`422`, префикс `/api`, JSON-обмен, имена полей `id`/`name`/`token`; вычитка `app/routes.py`, `app/db.py`, `static/app.js` на лишние слои и переписанное существующее поведение (принципы III–IV)
+-
+----
+-
+-## Dependencies & Execution Order
+-
+-### Phase Dependencies
+-
+-- **Setup (Phase 1)**: зависимостей нет — можно начинать сразу
+-- **Foundational (Phase 2)**: зависит от Setup; БЛОКИРУЕТ все user stories
+-- **User Stories (Phase 3–4)**: обе зависят от завершения Phase 2; между собой независимы (US2 тестируется через регистрацию из US1, но код маршрутов раздельный); последовательность по приоритету P1 → P2
+-- **Polish (Phase 5)**: зависит от завершения US1 и US2
+-
+-### User Story Dependencies
+-
+-- **User Story 1 (P1)**: стартует после Foundational (T002) — зависимостей от других историй нет
+-- **User Story 2 (P2)**: стартует после Foundational (T002) — T008/T010 используют регистрацию как фикстуру/данные, но маршруты и файлы раздельны; история остаётся независимо тестируемой
+-
+-### Within Each User Story
+-
+-- Тесты (T003, T008) написать первыми и убедиться, что они падают
+-- Модель валидации (T004) и helper (T009) до маршрутов (T005, T010)
+-- Backend-маршрут до фронтенда, использующего эндпоинт (T005 → T007; T010 → T011 в части данных)
+-- Задачи в `static/app.js` (T006 → T007 → T011) последовательны — один файл, конкуренции быть не должно
+-
+-### Parallel Opportunities
+-
+-- T001 параллелится со всем остальным Setup
+-- После T002: бэкенд-тесты (T003 ∥ T008), модель UserCreate (T004) ∥ helper Bearer (T009) ∥ фронтенд-разметка (T006) — все в разных файлах/частях
+-- В Phase 5: T012 ∥ T013 (независимые проверки)
+-
+----
+-
+-## Parallel Example: User Story 1
+-
+-```bash
+-# После T002 параллельно стартуют:
+-Task: "Тесты POST /api/users в tests/test_s01.py"        # T003
+-Task: "Модель UserCreate в app/routes.py"                # T004
+-Task: "Форма «Ваше имя»/«Начать» в static/app.js"        # T006
+-# Затем T005 (зависит от T002, T004) и T007 (зависит от T005, T006)
+-```
+-
+----
+-
+-## Implementation Strategy
+-
+-### MVP First (User Story 1 Only)
+-
+-1. Завершить Phase 1: Setup (T001)
+-2. Завершить Phase 2: Foundational (T002) — КРИТИЧНО, блокирует истории
+-3. Завершить Phase 3: User Story 1 (T003–T007)
+-4. **STOP and VALIDATE**: проверить US1 независимо — Сценарий 1 quickstart + ручной UI-прогон формы
+-5. Показать/задеплоить MVP: страница регистрации с токеном
+-
+-### Incremental Delivery
+-
+-1. Setup + Foundational → фундамент готов
+-2. + User Story 1 → независимая проверка → MVP (регистрация и токен)
+-3. + User Story 2 → независимая проверка → полный S-01 (`/api/me`, вход по токену)
+-4. + Polish → сквозная валидация quickstart и CONTRACT.md
+-5. Каждая история добавляет ценность, не ломая предыдущую (принцип III)
+-
+----
+-
+-## Notes
+-
+-- [P] = разные файлы, нет зависимостей; задачи в `static/app.js` не помечать [P]
+-- [Story]-метки только у фаз историй; Setup/Foundational/Polish — без метки
+-- Имена не уникальны; имя из одних пробелов → `422`; 40 символов включительно валидно, 41 → `422`
+-- Токен возвращается только при регистрации; `GET /api/me` поля `token` не содержит
+-- Commit после каждой задачи или логической группы; на checkpoint'ах — независимая валидация
+-- Избегать: расплывчатых задач, конфликтов в одном файле, зависимостей между историями, ломающих независимость
+\ No newline at end of file
+diff --git a/specs/001-s-02/checklists/requirements.md b/specs/001-s-02/checklists/requirements.md
+new file mode 100644
+index 0000000..cec125d
+--- /dev/null
++++ b/specs/001-s-02/checklists/requirements.md
+@@ -0,0 +1,36 @@
++# Specification Quality Checklist: Создание и присоединение к спискам (S-02)
++
++**Purpose**: Validate specification completeness and quality before proceeding to planning
++**Created**: 2026-12-17
++**Feature**: [spec.md](../spec.md)
++
++## Content Quality
++
++- [x] No implementation details (languages, frameworks, APIs)
++- [x] Focused on user value and business needs
++- [x] Written for non-technical stakeholders
++- [x] All mandatory sections completed
++
++## Requirement Completeness
++
++- [x] No [NEEDS CLARIFICATION] markers remain
++- [x] Requirements are testable and unambiguous
++- [x] Success criteria are measurable
++- [x] Success criteria are technology-agnostic (no implementation details)
++- [x] All acceptance scenarios are defined
++- [x] Edge cases are identified
++- [x] Scope is clearly bounded
++- [x] Dependencies and assumptions identified
++
++## Feature Readiness
++
++- [x] All functional requirements have clear acceptance criteria
++- [x] User scenarios cover primary flows
++- [x] Feature meets measurable outcomes defined in Success Criteria
++- [x] No implementation details leak into specification
++
++## Notes
++
++- По конституции «Stories — источник истины» (`.specify/memory/constitution.md`, принцип I) пути API (`POST /api/lists`, `POST /api/lists/{id}/join`, `GET /api/lists/{id}`), HTTP-коды (`200/201/401/403/404/422`), имена полей JSON (`id`, `title`, `owner_id`, `owner_name`, `members`) и точные подписи интерфейса намеренно перенесены в спеку из `stories/S-02.md` и `stories/CONTRACT.md` без изменений: story побеждает указание шаблона «без технических деталей». Все остальные формулировки (сценарии, критерии, допущения) написаны на языке пользователей и измеримы.
++- Маркеров [NEEDS CLARIFICATION] не осталось: поведение описано в стори полностью, остальные пробелы закрыты допущениями в разделе Assumptions (регистрация из S-01, фиксированный стек, отсутствие удаления списков в объёме фичи).
++- Все пункты чек-листа пройдены; спека готова к `/speckit.plan`.
+\ No newline at end of file
+diff --git a/specs/001-s-02/contracts/api.md b/specs/001-s-02/contracts/api.md
+new file mode 100644
+index 0000000..273f1c8
+--- /dev/null
++++ b/specs/001-s-02/contracts/api.md
+@@ -0,0 +1,158 @@
++# Контракт API: Создание и присоединение к спискам (S-02)
++
++**Branch**: `001-s-02` | **Date**: 2026-12-17
++
++Пути, коды, имена полей — точно из `stories/S-02.md` и `stories/CONTRACT.md`
++(конституция I). Все эндпоинты под префиксом `/api`, обмен JSON. Аутентификация —
++заголовок `Authorization: Bearer <token>` (токен выдаёт `POST /api/users` из S-01);
++без токена или с неизвестным токеном — `401` (FR-001).
++
++## Объекты
++
++**Список** (FR-005):
++
++```json
++{
++  "id": "d3fA8kQ2xLm",
++  "title": "Продукты",
++  "owner_id": 1,
++  "owner_name": "Анна"
++}
++```
++
++- `id` — строка, случайная, ≥ 8 символов, допустима в URL (FR-004).
++- `title` — строка, 1–60 символов после обрезки по краям (FR-003).
++
++**Список с составом** (`GET /api/lists/{id}`, FR-008) — тот же объект плюс:
++
++```json
++{
++  "id": "d3fA8kQ2xLm",
++  "title": "Продукты",
++  "owner_id": 1,
++  "owner_name": "Анна",
++  "members": [
++    {"id": 1, "name": "Анна"},
++    {"id": 2, "name": "Боб"}
++  ]
++}
++```
++
++`members` — все, кто в списке: **сначала шоппер**, затем участники **в порядке
++присоединения** (FR-008). Дубли исключены: повторное присоединение состав не меняет.
++
++Объекты могут содержать поля, не названные выше; тесты лишние поля игнорируют
++(CONTRACT.md).
++
++---
++
++## POST /api/lists — создать список
++
++Требование: аутентификация. FR-002, FR-003, FR-004.
++
++**Запрос**:
++
++```http
++POST /api/lists
++Authorization: Bearer <token>
++Content-Type: application/json
++
++{"title": "  Продукты  "}
++```
++
++**Ответ `201`** — созданный список (объект «Список»); шоппер — текущий
++пользователь; `title` сохранён обрезанным (`"Продукты"`); `id` — новый случайный.
++
++**Ошибки**:
++
++| Код | Когда |
++|-----|-------|
++| `401` | нет/неверный токен |
++| `422` | `title` отсутствует, не строка, пуст после обрезки (включая «только пробелы») или длиннее 60 символов после обрезки |
++
++Список не создан ни в одном случае отказа.
++
++---
++
++## GET /api/lists — «Мои списки»
++
++Требование: аутентификация. FR-006.
++
++**Ответ `200`** — массив объектов «Список»: только те списки, которые текущий
++пользователь **создал или к которым присоединился**, **в порядке создания**
++(постоянный). Чужие списки не возвращаются. Пустой массив — если списков нет
++(Edge Cases: ошибок нет).
++
++**Ошибки**:
++
++| Код | Когда |
++|-----|-------|
++| `401` | нет/неверный токен |
++
++---
++
++## POST /api/lists/{id}/join — присоединиться к списку
++
++Требование: аутентификация. FR-007.
++
++**Запрос**:
++
++```http
++POST /api/lists/{id}/join
++Authorization: Bearer <token>
++```
++
++**Ответ `200`** — объект «Список»; текущий пользователь становится участником.
++
++Идемпотентность (FR-007, AC-05):
++
++- повторное присоединение → `200`, состав и участники **не меняются**;
++- присоединение к **своему** списку → `200`, ничего не меняется.
++
++**Ошибки**:
++
++| Код | Когда |
++|-----|-------|
++| `401` | нет/неверный токен |
++| `404` | список с таким `id` не существует |
++
++---
++
++## GET /api/lists/{id} — карточка списка с составом
++
++Требование: аутентификация. FR-008.
++
++**Ответ `200`** — объект «Список с составом» (см. выше): шоппер, затем участники
++в порядке присоединения.
++
++**Ошибки**:
++
++| Код | Когда |
++|-----|-------|
++| `401` | нет/неверный токен |
++| `404` | список с таким `id` не существует |
++| `403` | список существует, но пользователь не шоппер и не участник |
++
++---
++
++## Зависимости от S-01 (не меняются)
++
++- `POST /api/users` — регистрация по имени, выдача токена (`201`, `422`).
++- `GET /api/me` — профиль по токену (`200` `{id, name}`; `401`).
++- Заголовок `Authorization: Bearer <token>` на всех запросах, кроме `POST /api/users`.
++- Некорректный ввод — `422`; время (если появится) — строки ISO 8601 в UTC.
++
++## Матрица «сценарий → код» (для приёмки, AC-03…AC-05)
++
++| Сценарий | Ожидаемый код |
++|----------|----------------|
++| Создание валидного списка | `201` |
++| Создание с обрезкой краёв | `201`, `title` обрезан |
++| Пустое/61-символьное название | `422`, список не создан |
++| Два списка — сравнение `id` | `id` разные, ≥ 8 символов |
++| `GET /api/lists` после создания/присоединения | `200`, только свои списки, порядок создания |
++| Повторный join / join своего списка | `200`, без изменений |
++| Join по несуществующему id | `404` |
++| `GET /api/lists/{id}` без присоединения | `403` |
++| `GET /api/lists/{id}` после присоединения | `200`, `members`: шоппер первым, затем по присоединению |
++| Любой `/api/lists*` без токена | `401` |
+\ No newline at end of file
+diff --git a/specs/001-s-02/contracts/ui.md b/specs/001-s-02/contracts/ui.md
+new file mode 100644
+index 0000000..0dac35c
+--- /dev/null
++++ b/specs/001-s-02/contracts/ui.md
+@@ -0,0 +1,67 @@
++# Контракт UI: список на экране вошедшего пользователя (S-02)
++
++**Branch**: `001-s-02` | **Date**: 2026-12-17
++
++Тексты кнопок, подписи полей и названия — точно из `stories/S-02.md` (конституция I).
++Интерфейс отдаётся по `GET /` (`static/index.html`); токен хранится в `localStorage`
++под ключом `shopping_token` (CONTRACT.md, FR-011). После любого действия страница
++обновляется **без полной перезагрузки** (перерисовка DOM — существующий паттерн
++`static/app.js`).
++
++Доступность (CONTRACT.md: «тесты ищут элементы по доступному имени и роли»):
++у каждого поля есть `<label>` (или `aria-label`), у каждого именованного списка —
++`aria-label`.
++
++## Состояния экрана
++
++### 1. Нет токена — форма регистрации (S-01, без изменений)
++
++Поле «Ваше имя» + кнопка «Начать». Не затрагивается этой стори.
++
++### 2. Вошёл — главный экран (FR-009, US3-3)
++
++Сверху вниз:
++
++| Элемент | Требование |
++|---------|------------|
++| Приветствие | имя пользователя из `GET /api/me` (уже есть в S-01: «Вы вошли как …») |
++| Форма создания | `<label>` **«Название списка»** + текстовое поле + кнопка **«Создать список»** |
++| Форма присоединения | `<label>` **«ID списка»** + текстовое поле + кнопка **«Присоединиться»** |
++| Список «Мои списки» | именованный список с `aria-label="Мои списки"`; на **каждый** список — **один элемент**: его название и кнопка **«Открыть»** |
++
++Данные «Мои списки» — `GET /api/lists` (списки, созданные или присоединённые,
++в порядке создания — [contracts/api.md](./api.md)).
++
++Поведение:
++
++- **«Создать список»** → `POST /api/lists {"title": <значение поля>}`; при `201`
++  список появляется в «Мои списки» (перерисовка); при `422` — сообщение об ошибке
++  ввода (паттерн `<p class="error">` формы регистрации), список не создан.
++- **«Присоединиться»** → `POST /api/lists/{id}/join`; при `200` список появляется
++  в «Мои списки» (FR-011/US2-6); при `404` — сообщение «список не найден» (иное
++  для `422` не предусмотрено контрактом).
++- Пустые «Мои списки»: список пуст, ошибок нет (Edge Cases).
++
++### 3. Карточка списка — по «Открыть» (FR-010, US1-6, US3-5)
++
++- Название списка — **заголовком** (элемент заголовка, например `<h2>`).
++- ID списка — **текстом**, который шоппер может скопировать (обычный выделяемый
++  текст; не сокращается многоточием).
++- Источник данных — `GET /api/lists/{id}`; состав `members` на этом экране не
++  требуется стори и может не отображаться.
++
++### Перезагрузка (FR-011, US3-4, SC-005)
++
++Токен в `localStorage` → после перезагрузки пользователь снова вошёл, списки на
++месте (данные приходят с сервера при загрузке). Токен недействителен → существующее
++поведение S-01: очистка токена и форма регистрации.
++
++## Матрица «действие → видимый результат» (для приёмки, AC-06, AC-07)
++
++| Действие | Ожидаемый результат |
++|----------|----------------------|
++| Ввёл имя → «Начать» | главный экран (состояние 2) |
++| Ввёл название → «Создать список» | список в «Мои списки»: название + «Открыть» |
++| «Открыть» у списка | карточка: название заголовком, ID текстом |
++| Ввёл ID → «Присоединиться» | чужой список в «Мои списки» |
++| Перезагрузил страницу | пользователь вошёл, списки на месте |
+\ No newline at end of file
+diff --git a/specs/001-s-02/data-model.md b/specs/001-s-02/data-model.md
+new file mode 100644
+index 0000000..a706b96
+--- /dev/null
++++ b/specs/001-s-02/data-model.md
+@@ -0,0 +1,129 @@
++# Phase 1 Data Model: Создание и присоединение к спискам (S-02)
++
++**Branch**: `001-s-02` | **Date**: 2026-12-17 | **Plan**: [plan.md](./plan.md)
++
++Модель дополняет существующую таблицу `users` (S-01) двумя таблицами. DDL
++размещается в `app/db.py` отдельными идемпотентными константами по образцу
++`_USERS_DDL` и выполняется при первом открытии файла базы (`PRAGMA foreign_keys = ON`
++уже включается в `get_db()`).
++
++## Сущности
++
++### Пользователь (существует, S-01 — без изменений)
++
++| Поле | Тип | Ограничения | Notes |
++|------|-----|-------------|-------|
++| `id` | INTEGER | PK, AUTOINCREMENT | |
++| `name` | TEXT | NOT NULL | 1–40 символов после strip (S-01) |
++| `token` | TEXT | NOT NULL, UNIQUE | секрет для `Authorization: Bearer` |
++
++### Список покупок (`lists`) — новая
++
++| Поле | Тип | Ограничения | Источник требования |
++|------|-----|-------------|---------------------|
++| `id` | TEXT | PK | FR-004: случайный, URL-safe, ≥ 8 символов — `secrets.token_urlsafe(8)` (11 симв.); коллизия обрабатывается повторной генерацией |
++| `title` | TEXT | NOT NULL | FR-003: 1–60 символов **после strip**; валидируется в API (pydantic), в БД — как есть |
++| `owner_id` | INTEGER | NOT NULL, FK → `users(id)` | FR-002: шоппер — пользователь, создавший список |
++
++Порядок создания (FR-006) хранит implicit rowid таблицы; колонка даты не нужна
++(research D-03). Выборки: `ORDER BY lists.rowid`.
++
++### Членство (`list_members`) — новая, только присоединённые
++
++| Поле | Тип | Ограничения | Источник требования |
++|------|-----|-------------|---------------------|
++| `list_id` | TEXT | NOT NULL, FK → `lists(id)`, часть PK | FR-007 |
++| `user_id` | INTEGER | NOT NULL, FK → `users(id)`, часть PK | FR-007 |
++
++- Составной `PRIMARY KEY (list_id, user_id)` → повторное присоединение отсекается
++  на уровне БД (`INSERT OR IGNORE`, research D-02): FR-007/AC-05 «состав не меняется».
++- **Шоппер в `list_members` не хранится**: владелец считается участником всегда
++  (CONTRACT.md), поэтому дублей в `members` не бывает.
++- Порядок присоединения (FR-008) хранит implicit rowid таблицы; выборки:
++  `ORDER BY list_members.rowid`.
++
++## Связи
++
++```text
++users 1 ──── owner_id ──── N lists          (шоппер создаёт списки)
++lists N ──── list_members ──── N users      (участники по присоединению)
++```
++
++«Мой список» (FR-006) = список, где `owner_id = текущий` **или** существует строка
++`list_members` для текущего пользователя.
++
++## Правила валидации (API-слой)
++
++| Правило | Код отказа | Требование |
++|---------|-----------|------------|
++| `title` отсутствует / не строка | 422 | CONTRACT.md «некорректный ввод — 422» |
++| `title` пуст после strip (включая «только пробелы») | 422 | FR-003, Edge Cases |
++| `title` длиннее 60 символов после strip | 422 | FR-003, Edge Cases (60 — ок, 61 — 422) |
++| Присоединение/чтение по несуществующему `id` | 404 | FR-007, FR-008 |
++| Чтение чужого списка без членства | 403 | FR-008 |
++| Нет/неверен токен | 401 | FR-001 |
++
++Обрезка (`strip`) выполняется при валидации в API; в БД попадает уже обрезанное
++значение (FR-003, сценарий US1-2: `"  Продукты  "` → `"Продукты"`).
++
++## Состояния
++
++Список не имеет статусов — переходов состояния нет. Членство бинарно:
++«присоединён» (строка в `list_members`, либо сам владелец) / «не присоединён».
++Выход из списка и удаление списков в этой стори не предусмотрены (Assumptions спеки).
++
++## Ключевые запросы
++
++Создание списка (FR-002, FR-004):
++
++```sql
++INSERT INTO lists (id, title, owner_id) VALUES (?, ?, ?)  -- id — новый token_urlsafe(8)
++```
++
++«Мои списки» в порядке создания (FR-006):
++
++```sql
++SELECT l.id, l.title, l.owner_id, u.name AS owner_name
++FROM lists l JOIN users u ON u.id = l.owner_id
++WHERE l.owner_id = ? OR l.id IN (SELECT list_id FROM list_members WHERE user_id = ?)
++ORDER BY l.rowid
++```
++
++Присоединение идемпотентно (FR-007):
++
++```sql
++INSERT OR IGNORE INTO list_members (list_id, user_id) VALUES (?, ?)
++```
++
++Состав списка (FR-008): владелец первым, затем участники в порядке присоединения —
++отдельным запросом берётся владелец (`users` по `lists.owner_id`), затем:
++
++```sql
++SELECT u.id, u.name
++FROM list_members m JOIN users u ON u.id = m.user_id
++WHERE m.list_id = ?
++ORDER BY m.rowid
++```
++
++Проверка доступа к `GET /api/lists/{id}` (FR-008): список найден по `id`
++(иначе 404); доступ — `owner_id = текущий` или EXISTS в `list_members`
++(иначе 403).
++
++## DDL (для `app/db.py`)
++
++```sql
++CREATE TABLE IF NOT EXISTS lists (
++    id       TEXT PRIMARY KEY,
++    title    TEXT NOT NULL,
++    owner_id INTEGER NOT NULL REFERENCES users(id)
++)
++
++CREATE TABLE IF NOT EXISTS list_members (
++    list_id TEXT NOT NULL REFERENCES lists(id),
++    user_id INTEGER NOT NULL REFERENCES users(id),
++    PRIMARY KEY (list_id, user_id)
++)
++```
++
++Обе таблицы создаются без `WITHOUT ROWID` — implicit rowid используется для
++порядка (research D-03).
+\ No newline at end of file
+diff --git a/specs/001-s-02/plan.md b/specs/001-s-02/plan.md
+new file mode 100644
+index 0000000..4b0c0a3
+--- /dev/null
++++ b/specs/001-s-02/plan.md
+@@ -0,0 +1,122 @@
++# Implementation Plan: Создание и присоединение к спискам (S-02)
++
++**Branch**: `001-s-02` | **Date**: 2026-12-17 | **Spec**: [spec.md](./spec.md)
++
++**Input**: Feature specification from `/specs/001-s-02/spec.md`
++
++## Summary
++
++Фича добавляет поверх готовой аутентификации S-01 (`POST /api/users`, `GET /api/me`,
++заголовок `Authorization: Bearer <token>`, токен в `localStorage` под ключом
++`shopping_token`) управление списками покупок: создание списка с случайным URL-safe
++ID (FR-001…FR-005), просмотр «Мои списки» (FR-006), присоединение к чужому списку по
++ID идемпотентно (FR-007), детальный просмотр с составом `members` (FR-008) и
++интерфейс с формами «Название списка»/«ID списка» и списком «Мои списки» (FR-009…FR-011).
++
++Технический подход (детали — в [research.md](./research.md)):
++
++- Две новые таблицы SQLite (`lists`, `list_members`) по образцу существующей `users`;
++  ID списка — `secrets.token_urlsafe(8)` (11 символов, ≥ 8, допустим в URL).
++- Владелец (шоппер) считается участником всегда и в БД отдельной строкой не хранится;
++  присоединённые хранятся в `list_members` с составным PK `(list_id, user_id)` —
++  повторное присоединение отсекается на уровне БД (`INSERT OR IGNORE`).
++- Порядок создания списков и порядок присоединения фиксируются implicit rowid SQLite
++  (`ORDER BY rowid`), дополнительные временные метки не нужны.
++- Маршруты добавляются в существующий `app/routes.py` (APIRouter с префиксом `/api`);
++  валидация названия через pydantic 2 `field_validator` (те же 422, что у `UserCreate.name`).
++- Фронтенд расширяет `renderLoggedIn()` в `static/app.js`: две формы, «Мои списки»
++  и карточка списка; перерисовка без полной перезагрузки по существующему образцу.
++
++## Technical Context
++
++**Language/Version**: Python 3.13 (бэкенд), vanilla HTML/CSS/JS без сборки (фронтенд)
++
++**Primary Dependencies**: FastAPI 0.136.3, pydantic 2.13.4, uvicorn 0.49.0;
++стандартная библиотека `sqlite3` и `secrets`. Новых пакетов нет — только
++`requirements.txt` (конституция II).
++
++**Storage**: SQLite через `sqlite3` из стандартной библиотеки; файл из переменной
++окружения `SHOPPING_DB` (по умолчанию `shopping.db`); таблицы создаются лениво и
++идемпотентно в `app/db.py` (паттерн `_USERS_DDL`).
++
++**Testing**: pytest 9.1.0 + `fastapi.testclient.TestClient` с изолированной БД
++(`monkeypatch.setattr(db, "DB_PATH", ...)` — образец `tests/test_s01.py`).
++Playwright 1.65.3 доступен для UI-проверок, но обязательных UI-тестов стори не задаёт.
++
++**Target Platform**: Linux, локальный запуск `uvicorn app.main:app` из корня проекта
++
++**Project Type**: web-service (REST API `/api`) + статический фронтенд в `static/`
++
++**Performance Goals**: спецтребований нет (семейное приложение, единицы
++одновременных пользователей); стори задают только функциональные гарантии.
++
++**Constraints**: без ORM и SQLAlchemy; без pydantic v1 API; без новых пакетов;
++тексты кнопок и подписи полей — точно как в `stories/S-02.md`; существующее
++поведение S-01 не ломать (`tests/test_s01.py` должен проходить).
++
++**Scale/Scope**: одна семья — десятки пользователей, десятки списков, сотни
++строк memberships; объём кода — один модуль маршрутов и один JS-модуль.
++
++## Constitution Check
++
++*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
++
++| # | Принцип | Вердикт | Обоснование |
++|---|---------|---------|-------------|
++| I | Stories — источник истины | ✅ PASS | Пути (`POST /api/lists`, `GET /api/lists`, `POST /api/lists/{id}/join`, `GET /api/lists/{id}`), коды (200/201/401/403/404/422), имена полей (`id`, `title`, `owner_id`, `owner_name`, `members[].id/.name`) и подписи («Название списка», «Создать список», «ID списка», «Присоединиться», «Мои списки», «Открыть») перенесены из `stories/S-02.md` и `stories/CONTRACT.md` в спеку и контракты без изменений ([contracts/api.md](./contracts/api.md), [contracts/ui.md](./contracts/ui.md)). |
++| II | Фиксированный стек | ✅ PASS | FastAPI + pydantic 2 + `sqlite3`; генерация ID — `secrets` из стандартной библиотеки; фронтенд — vanilla в `static/`. Новые пакеты не нужны, установка пакетов не требуется. |
++| III | Не ломать работающее | ✅ PASS | Изменения только добавляющие: новые DDL-константы в `app/db.py`, новые маршруты и модели в `app/routes.py`, расширение `renderLoggedIn()` в `static/app.js`. Существование `users`, `POST /api/users`, `GET /api/me`, формы регистрации не затрагивается; `tests/test_s01.py` остаётся зелёным. |
++| IV | Простота | ✅ PASS | Минимально достаточно: 2 таблицы, 4 маршрута, 1 pydantic-модель, 1 хелпер аутентификации. Владелец не дублируется строкой в `list_members`; порядок через implicit rowid без колонок дат; ни сервисного слоя, ни репозиториев, ни DI-фреймворка. |
++| V | Структура проекта | ✅ PASS | Код в существующем дереве `app/` (`main.py`, `db.py`, `routes.py`) и `static/` (`index.html`, `app.js`, `style.css`); папок `src/` и `backend/` нет; документация — в `specs/001-s-02/`. |
++
++Нарушений нет — Complexity Tracking не требуется.
++
++**Post-design re-check (после Phase 1)**: ✅ PASS без изменений. Контракты
++([contracts/api.md](./contracts/api.md), [contracts/ui.md](./contracts/ui.md))
++дословно воспроизводят API- и UI-разделы `stories/S-02.md`; схема данных
++([data-model.md](./data-model.md)) укладывается в фиксированный стек и принцип III
++(только ADD-операции к существующим таблицам); проектную структуру
++([Project Structure](#project-structure)) принцип V подтверждает.
++
++## Project Structure
++
++### Documentation (this feature)
++
++```text
++specs/001-s-02/
++├── plan.md              # этот файл (/speckit.plan)
++├── research.md          # Phase 0: принятые решения
++├── data-model.md        # Phase 1: таблицы, правила, запросы
++├── quickstart.md        # Phase 1: проверка фичи end-to-end
++├── contracts/           # Phase 1: контракты интерфейсов
++│   ├── api.md           # 4 REST-эндпоинта + аутентификация
++│   └── ui.md            # экран вошедшего пользователя
++└── tasks.md             # Phase 2 output (/speckit.tasks — не этот этап)
++```
++
++### Source Code (repository root)
++
++```text
++app/
++├── main.py      # без изменений (роутер и / уже подключены)
++├── db.py        # + DDL таблиц lists и list_members (паттерн _USERS_DDL)
++└── routes.py    # + модель ListCreate, хелпер current_user, 4 маршрута /lists*
++static/
++├── index.html   # без изменений (<main id="app"> + подключение app.js)
++├── app.js       # расширение renderLoggedIn(): формы, «Мои списки», карточка
++└── style.css    # точечные стили новых элементов (формы, карточка списка)
++tests/
++└── test_s02.py  # новые тесты (пишутся только на этапе /speckit.implement)
++```
++
++**Structure Decision**: существующая структура из `AGENTS.md` и конституции (принцип V)
++применяется как есть. Фича не создаёт новых модулей: маршруты живут в
++`app/routes.py` рядом с S-01, DDL — в `app/db.py`, UI — в существующих
++`static/app.js`/`static/style.css`. Единственный новый файл — тесты `tests/test_s02.py`
++на этапе имплементации.
++
++## Complexity Tracking
++
++> **Fill ONLY if Constitution Check has violations that must be justified**
++
++Нарушений нет — раздел не заполняется.
+\ No newline at end of file
+diff --git a/specs/001-s-02/quickstart.md b/specs/001-s-02/quickstart.md
+new file mode 100644
+index 0000000..2114067
+--- /dev/null
++++ b/specs/001-s-02/quickstart.md
+@@ -0,0 +1,111 @@
++# Quickstart: проверка фичи S-02 end-to-end
++
++**Branch**: `001-s-02` | **Date**: 2026-12-17
++
++Руководство по проверке: как убедиться, что создание и присоединение к спискам
++работают. Поведение эндпоинтов описано в [contracts/api.md](./contracts/api.md),
++экрана — в [contracts/ui.md](./contracts/ui.md), таблицы — в
++[data-model.md](./data-model.md). Код здесь — только проверочные сниппеты,
++не реализация.
++
++## Предварительные требования
++
++- Python 3.13, пакеты из `requirements.txt` установлены (нового пакета фича не требует).
++- Работать из корня проекта; Python запускать как `python`.
++- Для изоляции БД — переменная окружения `SHOPPING_DB` (по умолчанию `shopping.db`):
++  тесты и ручные прогоны используют отдельный файл, например `SHOPPING_DB=/tmp/s02-check.db`.
++- Сервер на переднем плане не запускать (конституция): API проверяется через
++  `fastapi.testclient.TestClient`, UI — в отдельном терминале или Playwright.
++
++## 1. Регрессия S-01
++
++```bash
++python -m pytest tests/test_s01.py -q
++```
++
++**Ожидаемо**: все тесты зелёные — существующее поведение не сломано
++(конституция III).
++
++## 2. API: сценарии по User Stories
++
++Проверочный скрипт (короткий, через `TestClient`; фикстура — по образцу
++`tests/test_s01.py`: изолированная БД через `monkeypatch.setattr(db, "DB_PATH", ...)`):
++
++```python
++from fastapi.testclient import TestClient
++from app.main import app as fastapi_app
++
++client = TestClient(fastapi_app)
++
++def register(name):  # S-01: регистрация и токен
++    r = client.post("/api/users", json={"name": name})
++    assert r.status_code == 201
++    return {"Authorization": f"Bearer {r.json()['token']}"}
++
++anna, bob = register("Анна"), register("Боб")
++
++# US1: создание списка — 201, обрезанный title, id ≥ 8 символов
++r = client.post("/api/lists", json={"title": "  Продукты  "}, headers=anna)
++assert r.status_code == 201
++list_id = r.json()["id"]
++assert len(list_id) >= 8 and r.json()["title"] == "Продукты"
++
++# US1: невалидное название — 422, список не создан
++assert client.post("/api/lists", json={"title": "   "}, headers=anna).status_code == 422
++
++# US2: присоединение Боба — 200; повтор — 200 без изменений (AC-05)
++assert client.post(f"/api/lists/{list_id}/join", headers=bob).status_code == 200
++assert client.post(f"/api/lists/{list_id}/join", headers=bob).status_code == 200
++
++# US2/US3: «Мои списки» Боба содержит чужой список; карточка —members: Анна, Боб
++mine = client.get("/api/lists", headers=bob).json()
++assert any(l["id"] == list_id for l in mine)
++detail = client.get(f"/api/lists/{list_id}", headers=bob).json()
++assert [m["name"] for m in detail["members"]] == ["Анна", "Боб"]
++
++# SC-002: второй список — другой id
++r2 = client.post("/api/lists", json={"title": "Хлеб"}, headers=anna)
++assert r2.status_code == 201 and r2.json()["id"] != list_id
++
++# Отказные пути: чужой без присоединения — 403, несуществующий id — 404, без токена — 401
++carol = register("Кара")
++assert client.get(f"/api/lists/{list_id}", headers=carol).status_code == 403
++assert client.post("/api/lists/no-such-id/join", headers=bob).status_code == 404
++assert client.get("/api/lists").status_code == 401
++```
++
++**Ожидаемо**: все утверждения выполняются; полная матрица кодов — в разделе
++«Матрица "сценарий → код"» файла [contracts/api.md](./contracts/api.md).
++После имплементации те же сценарии живут в `tests/test_s02.py` (пишется на этапе
++`/speckit.implement`).
++
++## 3. UI: ручной сценарий приёмки (AC-06, AC-07)
++
++1. Запустить сервер в отдельном терминале с изолированной БД:
++   `SHOPPING_DB=/tmp/s02-ui.db python -m uvicorn app.main:app` (в этом quickstart —
++   для человека; агент сервер не поднимает).
++2. Открыть `http://127.0.0.1:8000/` в браузере.
++3. Пройти по матрице «действие → видимый результат» в [contracts/ui.md](./contracts/ui.md):
++   - ввести имя → «Начать» → главный экран с приветствием;
++   - «Название списка» → «Создать список» → список виден в «Мои списки»
++     (название + кнопка «Открыть»);
++   - «Открыть» → карточка: название заголовком, ID текстом (можно выделить и скопировать);
++   - во втором браузере/окне инкогнито зарегистрироваться, скопировать ID списка
++     Анны, нажать «Присоединиться» → список в «Мои списки» Боба;
++   - перезагрузить страницу → пользователь вошёл, списки на месте
++     (токен в `localStorage.shopping_token`, FR-011).
++
++**Ожидаемо**: все тексты кнопок и подписей совпадают с контрактом дословно
++(«Название списка», «Создать список», «ID списка», «Присоединиться»,
++«Мои списки», «Открыть»); у полей есть `<label>`, у «Мои списки» — `aria-label`.
++
++## 4. Критерии успеха спеки
++
++| Критерий | Как проверяется |
++|----------|-----------------|
++| SC-001 (создание < 3 действий) | п.3, шаг «Создать список» |
++| SC-002 (уникальный ID ≥ 8, неугадываемый) | п.2: два списка → разные `id`, длина ≥ 8 |
++| SC-003 (присоединение без дублей) | п.2: повторный join → `members` без изменений |
++| SC-004 (ровно свои списки, 403 на чужой) | п.2: «Мои списки» + 403 |
++| SC-005 (вход и списки после перезагрузки) | п.3, шаг перезагрузки |
++| SC-006 (422 на невалидные названия) | п.2: пустое/пробельное/61 символ |
+\ No newline at end of file
+diff --git a/specs/001-s-02/research.md b/specs/001-s-02/research.md
+new file mode 100644
+index 0000000..eb98e67
+--- /dev/null
++++ b/specs/001-s-02/research.md
+@@ -0,0 +1,139 @@
++# Phase 0 Research: Создание и присоединение к спискам (S-02)
++
++**Branch**: `001-s-02` | **Date**: 2026-12-17 | **Plan**: [plan.md](./plan.md)
++
++Непояснённых пунктов (NEEDS CLARIFICATION) в Technical Context нет: стек, хранилище,
++тестирование и поведение заданы конституцией, `stories/S-02.md`, `stories/CONTRACT.md`
++и кодом S-01. Ниже — решения по открытым проектным развилкам (генерация ID,
++хранение членства и порядок, аутентификация, валидация, UI-паттерн, семантика ошибок).
++
++---
++
++## D-01. Генерация ID списка
++
++- **Decision**: `secrets.token_urlsafe(8)` — строка из 11 URL-safe символов
++  (алфавит `A–Z a–z 0–9 - _`), коллизийно-стойкая вставка с повтором при `UNIQUE`-конфликте.
++- **Rationale**: FR-004 требует строковый ID ≥ 8 символов, допустимый в URL и
++  неугадываемый; `token_urlsafe(8)` даёт 11 символов (~66 бит энтропии),
++  криптографически стойкий, из стандартной библиотеки. Тот же приём уже применён
++  для пользовательских токенов (`secrets.token_urlsafe(16)` в `routes.py`) — единый
++  паттерн. Коллизия 11-символьного id при десятках списков практически невозможна,
++  но `PRIMARY KEY` + короткий цикл повторной генерации закрывает вопрос полностью.
++- **Alternatives considered**:
++  - `uuid4().hex` (32 символа) — годится, но длиннее требуемого и менее «читаем»
++    для ручного ввода семьёй; `token_urlsafe` короче при бо́льшей энтропии на символ.
++  - Счётчик/автоинкремент — отклонён: ID становится угадываемым (нарушает FR-004, SC-002).
++  - Сторонняя библиотека (nanoid, shortuuid) — отклонена: конституция II запрещает
++    пакеты вне `requirements.txt`.
++
++## D-02. Хранение членства и идемпотентное присоединение
++
++- **Decision**: таблица `list_members (list_id, user_id)` с составным
++  `PRIMARY KEY (list_id, user_id)`; присоединение — `INSERT OR IGNORE`; владелец
++  (шоппер) в `list_members` **не** хранится и считается участником всегда.
++- **Rationale**: составной PK делает повторное присоединение естественным
++  no-op'ом на уровне БД (FR-007: повторный join — `200`, состав не меняется) без
++  проверок «существует ли уже» в коде. Правило CONTRACT.md «шоппер — всегда член»
++  реализовано вычислительно: `members` = владелец первым + строки `list_members`;
++  дублей нет, потому что владелец строку в `list_members` не вставляет. Присоединение
++  к собственному списку маршрут распознаёт по `user_id == owner_id` и возвращает
++  `200` без записи (FR-007: «ничего не меняется»).
++- **Alternatives considered**:
++  - Хранить владельца отдельной строкой `list_members` — отклонено: дублирование
++    источника истины и риск задвоения в `members` (AC-05).
++  - JSON-колонка участников в `lists` — отклонено: порядок присоединения и
++    атомарность `INSERT OR IGNORE` с JSON не гарантируются, запросы «мои списки»
++    усложняются; `sqlite3` без JSON-табличных расширений.
++
++## D-03. Порядок «Мои списки» и порядок `members`
++
++- **Decision**: порядок создания списков и порядок присоединения фиксирует implicit
++  rowid SQLite; выборки — `ORDER BY lists.rowid` и `ORDER BY list_members.rowid`.
++  Явные колонки дат не заводятся.
++- **Rationale**: FR-006 и FR-008 требуют стабильного постоянного порядка; rowid
++  автоинкрементален, стабилен и не требует разрешения коллизий меток времени
++  (две операции в одну секунду дали бы одинаковый ISO-штэмп). Таблицы создаются
++  без `WITHOUT ROWID`, rowid доступен всегда. Это минимальное решение (конституция IV).
++- **Alternatives considered**:
++  - Колонки `created_at`/`joined_at` (ISO 8601 UTC по CONTRACT.md) — отклонено:
++    лишние колонки и риск нестабильного порядка при равных метках; время в этой
++    стори нигде не показывается.
++  - Счётчик-колонка `seq INTEGER` — отклонено: дублирует rowid.
++
++## D-04. Аутентификация новых маршрутов
++
++- **Decision**: переиспользовать `parse_bearer_token(request)` из `app/routes.py`
++  и добавить рядом хелпер `get_current_user(request) -> sqlite3.Row`, который
++  бросает `HTTPException(401)` при отсутствии/неверном токене. Все 4 новых маршрута
++  начинают с этого хелпера.
++- **Rationale**: FR-001 требует 401 для `GET /api/lists` без/с неверным токеном —
++  поведение уже реализовано для `GET /api/me` тем же разбором заголовка; хелпер
++  убирает дублирование в 4 маршрутах. Прямая функция + `Request` — существующий
++  стиль кода S-01 (конституция III: дополнять, не переписывать).
++- **Alternatives considered**:
++  - FastAPI `Depends`-зависимость — идиоматично, но вводит второй паттерн аутентификации
++    в проекте ради одного вызова; отклонено принципом IV (простота) и III (единый стиль).
++  - HTTP middleware для всех `/api/lists*` — отклонено: middleware перехватывает пути,
++    которые стори не описывает, и усложняет отладку.
++
++## D-05. Валидация названия списка (422)
++
++- **Decision**: pydantic-модель `ListCreate(BaseModel)` с `@field_validator("title",
++  mode="after")`: `value.strip()`, затем проверка `1 <= len(value) <= 60`, иначе
++  `ValueError` — FastAPI сам отвечает `422`. Тело запроса — `{"title": string}`.
++- **Rationale**: FR-003 (обрезка + 1–60 символов) дословно повторяет валидацию
++  имени пользователя в `UserCreate.name` (1–40 после strip) — тот же паттерн
++  pydantic 2. Не-строковый/отсутствующий `title` тоже даёт `422` штатно.
++  Границы 60/61 проверены спекой (Edge Cases).
++- **Alternatives considered**:
++  - Ручные проверки в обработчике с `HTTPException(422)` — отклонено: повторяет
++    то, что уже делает pydantic, и расходится со стилем S-01.
++
++## D-06. Семантика 403/404 для `GET /api/lists/{id}` и `join`
++
++- **Decision**: сначала ищем список по `id`; нет строки → `404`. Есть — доступ
++  разрешён владельцу и участникам `list_members`; иначе `403` (только для
++  `GET /api/lists/{id}`; `join` по чужому списку как раз и выдаёт доступ).
++  Проверка порядка: 404 раньше 403, иначе чужой список «светился» бы как 403.
++- **Rationale**: FR-007/FR-008 и AC-05 задают: несуществующий id — `404`,
++  чужой без присоединения на чтение — `403`. CONTRACT.md дублирует: «Если список
++  не существует — 404; если существует, но пользователь не шоппер и не участник — 403».
++- **Alternatives considered**:
++  - Возвращать 404 и для чужих списков (скрытие существования) — отклонено:
++    CONTRACT.md явно требует 403 для существующего списка.
++
++## D-07. Фронтенд-паттерн состояния «вошёл»
++
++- **Decision**: расширить `renderLoggedIn()` в `static/app.js`: после `GET /api/me`
++  рендерить (а) приветствие с именем, (б) форму создания — `<label>` «Название
++  списка» + input + кнопка «Создать список», (в) форму присоединения — `<label>`
++  «ID списка» + input + кнопка «Присоединиться», (г) `<ul aria-label="Мои списки">`
++  с `<li>` на каждый список (название + кнопка «Открыть»); данные — `GET /api/lists`.
++  «Открыть» переключает карточку: название в заголовке (`h2`), ID выделяемым
++  текстом, источник — `GET /api/lists/{id}`. Все действия
++  перерисовывают DOM через `replaceChildren()` без перезагрузки страницы.
++- **Rationale**: FR-009…FR-011 и требование CONTRACT.md «тесты ищут элементы по
++  доступному имени и роли: у каждого поля `<label>`/`aria-label`, у каждого
++  именованного списка `aria-label`» — единственный способ пройти приёмку.
++  Токен уже хранится в `localStorage.shopping_token` (FR-011, код S-01), поэтому
++  вход и списки переживают перезагрузку штатно. Ошибки форм показываются тем же
++  паттерном `<p class="error">`, что и в форме регистрации (422/404 → понятный текст).
++- **Alternatives considered**:
++  - Кнопка «копировать» рядом с ID через `navigator.clipboard` — отклонено:
++    FR-010 требует лишь «ID текстом, чтобы шоппер мог его скопировать» (выделение);
++    clipboard API лишняя зависимость от контекста страницы.
++  - Отдельные HTML-шаблоны/роутинг страниц — отклонено: стори описывает один
++    экран с состояниями, SPA-роутер избыточен (конституция IV).
++
++## D-08. Проверка результата (методология)
++
++- **Decision**: API проверяется pytest + `TestClient` на изолированной БД
++  (`tmp_path`, monkeypatch `db.DB_PATH`) — тот же fixture-образец, что в
++  `tests/test_s01.py`; сценарии покрывают AC-03…AC-05 и edge cases спеки.
++  UI проверяется вручную/Playwright по сценариям quickstart.md. Сервер на переднем
++  плане не запускается (конституция: только `TestClient` или короткие скрипты).
++- **Rationale**: воспроизводит уже принятый в проекте способ тестирования;
++  изоляция БД исключает влияние на `shopping.db`.
++- **Alternatives considered**:
++  - Интеграционные тесты через `uvicorn` + httpx — отклонено: `TestClient` покрывает
++    те же контракты без фонового процесса.
+\ No newline at end of file
+diff --git a/specs/001-s-02/spec.md b/specs/001-s-02/spec.md
+new file mode 100644
+index 0000000..916cb0c
+--- /dev/null
++++ b/specs/001-s-02/spec.md
+@@ -0,0 +1,123 @@
++# Feature Specification: Создание и присоединение к спискам (S-02)
++
++**Feature Branch**: `001-s-02`
++
++**Created**: 2026-12-17
++
++**Status**: Draft
++
++**Input**: User description: "S-02 Создание и присоединение к спискам — пользователь хочет создавать список покупок и присоединяться к чужому списку по его ID, чтобы вести общий список с семьёй."
++
++## User Scenarios & Testing *(mandatory)*
++
++### User Story 1 - Создание списка покупок (Priority: P1)
++
++Вошедший пользователь создаёт список покупок: вводит название и нажимает «Создать список». Список сохраняется, пользователь становится его шоппером (владельцем), и список появляется в «Мои списки». ID списка достаточно длинный и случайный, чтобы его нельзя было угадать — шоппер может поделиться им с семьёй.
++
++**Why this priority**: Создание списка — базовая ценность функции: без списка нечего покупать и не к чему присоединяться. Эта история самостоятельно даёт работающий продукт (личный список).
++
++**Independent Test**: Можно проверить отдельно: войти, создать список через `POST /api/lists`, увидеть его в `GET /api/lists` и в «Мои списки» с названием и кнопкой «Открыть».
++
++**Acceptance Scenarios**:
++
++1. **Given** пользователь вошёл (есть токен), **When** отправляет `POST /api/lists` с телом `{"title": "Продукты"}`, **Then** получен `201` и список вида `{"id": string, "title": "Продукты", "owner_id": int, "owner_name": string}`, где `id` — строка не короче 8 символов, допустимая в URL; владелец — текущий пользователь.
++2. **Given** пользователь вошёл, **When** отправляет `POST /api/lists` с названием с пробелами по краям (`"  Продукты  "`), **Then** название сохранено обрезанным: `"Продукты"`.
++3. **Given** пользователь вошёл, **When** отправляет `POST /api/lists` с пустым названием или названием длиннее 60 символов, **Then** получен `422` и список не создан.
++4. **Given** пользователь создал два списка, **When** сравнивает их `id`, **Then** id разные (id случайные).
++5. **Given** пользователь на странице видит «Мои списки», **When** список создан, **Then** он отображается одним элементом: название и кнопка «Открыть».
++6. **Given** список открыт через «Открыть», **When** пользователь смотрит на карточку, **Then** название показано заголовком, а ID — текстом, который шоппер может скопировать.
++
++---
++
++### User Story 2 - Присоединение к чужому списку по ID (Priority: P2)
++
++Вошедший пользователь знает ID списка члена семьи: вводит его в поле «ID списка» и нажимает «Присоединиться». Пользователь становится участником списка, и список появляется в его «Мои списки» — так семья ведёт общий список.
++
++**Why this priority**: Присоединение превращает личный список в семейный — это и есть цель стори. Но оно требует уже существующего списка (P1).
++
++**Independent Test**: Можно проверить отдельно: Анна создаёт список, Боб по её ID вызывает `POST /api/lists/{id}/join`; список появляется в `GET /api/lists` Боба, а в `GET /api/lists/{id}` у `members` — Анна (шоппер) и Боб.
++
++**Acceptance Scenarios**:
++
++1. **Given** у Анны есть список, Боб вошёл, **When** Боб отправляет `POST /api/lists/{id}/join` с этим id, **Then** получен `200` и список; Боб — участник.
++2. **Given** Боб присоединился к списку Анны, **When** он повторно отправляет тот же запрос или запрашивает `GET /api/lists`, **Then** получен `200`, состав и участники не изменились (Боб не задвоился); список виден в `GET /api/lists` Боба; `members` — сначала шоппер Анна, затем Боб, в порядке присоединения.
++3. **Given** пользователь вошёл, **When** он отправляет `POST /api/lists/{id}/join` для своего собственного списка, **Then** получен `200` и ничего не меняется.
++4. **Given** пользователь вошёл, **When** он отправляет `POST /api/lists/{id}/join` для несуществующего id, **Then** получен `404`.
++5. **Given** пользователь не присоединён к чужому списку, **When** он запрашивает `GET /api/lists/{id}`, **Then** получен `403`.
++6. **Given** пользователь вошёл, **When** вводит ID списка и нажимает «Присоединиться», **Then** список появляется в «Мои списки».
++
++---
++
++### User Story 3 - Просмотр «Мои списки» и карточки списка (Priority: P3)
++
++Вошедший пользователь открывает страницу и видит своё имя, формы создания и присоединения, а также «Мои списки» — все списки, которые он создал или к которым присоединился, в порядке создания. Нажатие «Открыть» показывает карточку списка: название заголовком и ID текстом.
++
++**Why this priority**: Отражает уже созданные и присоединённые списки; полезно, но опирается на P1 и P2 и проверяется их сценариями.
++
++**Independent Test**: Можно проверить отдельно: после создания/присоединения списков `GET /api/lists` возвращает ровно их в порядке создания; в интерфейсе каждый список — один элемент с названием и кнопкой «Открыть».
++
++**Acceptance Scenarios**:
++
++1. **Given** у пользователя есть созданные и присоединённые списки, **When** он запрашивает `GET /api/lists`, **Then** получен `200` и массив только этих списков, в порядке создания.
++2. **Given** есть чужой список, к которому пользователь не присоединялся, **When** пользователь запрашивает `GET /api/lists`, **Then** этого списка в ответе нет.
++3. **Given** пользователь вошёл, **When** открывает главную страницу, **Then** видит своё имя, поле «Название списка» с кнопкой «Создать список», поле «ID списка» с кнопкой «Присоединиться» и список «Мои списки».
++4. **Given** пользователь вошёл и создал список, **When** перезагружает страницу, **Then** пользователь по-прежнему вошёл (токен сохранён), а список на месте в «Мои списки».
++5. **Given** пользователь открыл карточку списка, **When** смотрит на неё, **Then** видит название заголовком и ID текстом для копирования.
++
++---
++
++### Edge Cases
++
++- Название состоит только из пробелов: после обрезки становится пустым → `422`.
++- Название длиной ровно 60 символов — принимается; 61 символ — `422`.
++- Название из 1 символа — принимается.
++- Повторное присоединение участника к списку — `200`, состав участников не меняется.
++- Присоединение шоппера к собственному списку — `200`, ничего не меняется.
++- Присоединение/просмотр по несуществующему ID — `404`.
++- Просмотр чужого списка без присоединения — `403`.
++- Запрос `GET /api/me` или `GET /api/lists` без токена или с неверным токеном — `401`.
++- ID списков двух пользователей не совпадают (id случайные, не короче 8 символов) — угадать чужой ID практически невозможно.
++- У пользователя нет списков: «Мои списки» пуста, ошибок нет.
++
++## Requirements *(mandatory)*
++
++### Functional Requirements
++
++- **FR-001**: Система MUST аутентифицировать пользователя по секретному токену: `GET /api/me` и `GET /api/lists` без токена или с неверным токеном возвращают `401`; с верным токеном `GET /api/me` возвращает пользователя.
++- **FR-002**: Система MUST создавать список по запросу `POST /api/lists` с телом `{"title": string}`: шоппером становится текущий пользователь; ответ — `201` и список.
++- **FR-003**: Система MUST обрезывать название списка по краям и отклонять пустое название или название длиннее 60 символов с кодом `422`.
++- **FR-004**: Система MUST присваивать каждому списку случайный строковый `id`, допустимый в URL, длиной не меньше 8 символов; у разных списков id не совпадают.
++- **FR-005**: Список возвращается как объект `{"id": string, "title": string, "owner_id": int, "owner_name": string}`.
++- **FR-006**: Система MUST возвращать по `GET /api/lists` (код `200`) только списки, которые текущий пользователь создал или к которым присоединился, в порядке создания.
++- **FR-007**: Система MUST делать текущего пользователя участником списка по запросу `POST /api/lists/{id}/join` и возвращать `200` и список; повторное присоединение или присоединение к своему списку возвращает `200` и ничего не меняет; присоединение к несуществующему id — `404`.
++- **FR-008**: Система MUST возвращать по `GET /api/lists/{id}` (код `200`) список с полем `"members": [{"id": int, "name": string}]`: все, кто в списке, — сначала шоппер, затем участники в порядке присоединения; пользователь, не присоединившийся к списку, получает `403`; несуществующий id — `404`.
++- **FR-009**: Интерфейс MUST показывать вошедшему пользователю его имя, текстовое поле «Название списка» с кнопкой «Создать список», текстовое поле «ID списка» с кнопкой «Присоединиться» и список «Мои списки», где на каждый список — один элемент: его название и кнопка «Открыть».
++- **FR-010**: По нажатию «Открыть» интерфейс MUST показывать список: название заголовком и его ID текстом, чтобы шоппер мог его скопировать.
++- **FR-011**: Система MUST сохранять вход пользователя и его списки между перезагрузками страницы (токен хранится в `localStorage` под ключом `shopping_token`); после любого действия страница обновляется без полной перезагрузки.
++
++### Key Entities
++
++- **Пользователь**: участник семьи; идентифицируется секретным токеном. Атрибуты: `id` (int), `name` (string). Пользователь может быть шоппером (владельцем) списков и участником чужих списков.
++- **Список покупок**: общий список для семьи. Атрибуты: `id` (string, случайный, ≥ 8 символов, допустим в URL), `title` (string, 1–60 символов после обрезки), `owner_id` (int), `owner_name` (string), `members` (в детальной выдаче: `[{id, name}]` — шоппер первым, затем участники в порядке присоединения).
++- **Членство (участие)**: связь «пользователь — список» для присоединённых пользователей; шоппер считается членом списка всегда; порядок присоединения определяет порядок в `members`.
++
++## Success Criteria *(mandatory)*
++
++### Measurable Outcomes
++
++- **SC-001**: Пользователь может создать список и увидеть его в «Мои списки» менее чем за 3 действия (ввод названия — «Создать список» — просмотр списка), при 100% успешных попыток с корректным названием.
++- **SC-002**: 100% списков, созданных системой, имеют уникальный ID длиной не короче 8 символов; перебор чужого ID неприемлем: вероятность угадывания при 100 попытках близка к нулю.
++- **SC-003**: После присоединения по ID чужого списка список появляется в «Мои списки» присоединившегося в 100% случаев, а детальный просмотр показывает всех участников без дублей при многократном присоединении.
++- **SC-004**: Пользователь видит ровно те списки, которые создал или к которым присоединился: доля чужих списков в «Мои списки» — 0%; попытки открыть не присоединённый список получают отклоняющий ответ (`403`) в 100% случаев.
++- **SC-005**: После перезагрузки страницы пользователь по-прежнему вошёл и видит свои списки в 100% случаев.
++- **SC-006**: Недопустимые названия (пустое, из одних пробелов, длиннее 60 символов) отклоняются в 100% случаев с понятной ошибкой `422`, без создания списков.
++
++## Assumptions
++
++- Регистрация и вход (имя, «Начать», токен, `GET /api/me`) реализованы предыдущей сторей (S-01) по `stories/CONTRACT.md`: `POST /api/users`, заголовок `Authorization: Bearer <token>`, токен в `localStorage` под ключом `shopping_token`. В этой стори они используются как готовая зависимость.
++- Стория S-02 охватывает только создание, присоединение и просмотр списков; товары и походы — предмет других сторей и вне объёма этой фичи.
++- Удаление списков и выход из списков в этой стори не требуются.
++- Порядок создания списков в `GET /api/lists` и порядок присоединения в `members` сохраняются постоянно.
++- Фиксированный стек проекта (FastAPI + `sqlite3` в `app/`, vanilla HTML/CSS/JS в `static/`) и структура из `AGENTS.md` и конституции применяются как есть.
++- В интерфейсе все подписи полей, тексты кнопок и названия («Название списка», «Создать список», «ID списка», «Присоединиться», «Мои списки», «Открыть») используются точно как в стори; у каждого поля есть `<label>`/`aria-label`, у именованного списка — `aria-label` (требование `stories/CONTRACT.md`).
++- Некорректный ввод на любом эндпоинте отвечает `422`; время (если появится) — строки ISO 8601 в UTC.
+\ No newline at end of file
+diff --git a/specs/001-s-02/tasks.md b/specs/001-s-02/tasks.md
+new file mode 100644
+index 0000000..d44e341
+--- /dev/null
++++ b/specs/001-s-02/tasks.md
+@@ -0,0 +1,212 @@
++---
++
++description: "Task list for S-02 feature implementation"
++---
++
++# Tasks: Создание и присоединение к спискам (S-02)
++
++**Input**: Design documents from `/specs/001-s-02/`
++
++**Prerequisites**: plan.md (required), spec.md (required for user stories), research.md, data-model.md, contracts/api.md, contracts/ui.md, quickstart.md
++
++**Tests**: тесты явно запланированы дизайн-документами (plan.md: `tests/test_s02.py` «пишутся только на этапе /speckit.implement»; research.md D-08: pytest + `TestClient` на изолированной БД), поэтому test-задачи включены. Пишутся **до** реализации в своей истории и должны сначала упасть.
++
++**Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
++
++## Format: `[ID] [P?] [Story] Description`
++
++- **[P]**: Can run in parallel (different files, no dependencies)
++- **[Story]**: Which user story this task belongs to (US1, US2, US3)
++- Include exact file paths in descriptions
++
++## Path Conventions
++
++Существующее дерево из `AGENTS.md` и конституции (принцип V): бэкенд в `app/` (`main.py`, `db.py`, `routes.py`), фронтенд в `static/` (`index.html`, `app.js`, `style.css`), тесты в `tests/`. Папок `src/` и `backend/` нет. Новых пакетов нет — `requirements.txt` не меняется (конституция II). Все задачи выполняются из корня проекта, Python запускается как `python`. `static/index.html` и `app/main.py` не меняются (router и `/` уже подключены).
++
++## Phase 1: Setup (Shared Infrastructure)
++
++**Purpose**: Базовая линия проекта. Приложение S-01 уже реализовано — инициализации не требуется, фиксируется только «зелёная» отправная точка (конституция III: не ломать работающее).
++
++- [X] T001 Убедиться, что базовая линия S-01 зелёная: `python -m pytest tests/test_s01.py -q` — все тесты проходят до начала изменений (регрессия по quickstart.md §1)
++- [X] T002 [P] Убедиться, что новых пакетов фича не требует: `requirements.txt` остаётся без изменений; используются только FastAPI/pydantic 2 и стандартные `sqlite3`/`secrets` (конституция II, research.md D-01)
++
++---
++
++## Phase 2: Foundational (Blocking Prerequisites)
++
++**Purpose**: Схема БД и аутентификационный хелпер, общие для всех четырёх маршрутов S-02. **⚠️ CRITICAL**: ни одна user story не начинается раньше завершения этой фазы.
++
++- [X] T003 [P] Добавить в `app/db.py` идемпотентные DDL-константы `_LISTS_DDL` и `_LIST_MEMBERS_DDL` по образцу `_USERS_DDL` (таблицы `lists` и `list_members` из [data-model.md](./data-model.md) §DDL: `lists(id TEXT PRIMARY KEY, title TEXT NOT NULL, owner_id INTEGER NOT NULL REFERENCES users(id))`; `list_members(list_id TEXT NOT NULL REFERENCES lists(id), user_id INTEGER NOT NULL REFERENCES users(id), PRIMARY KEY (list_id, user_id))`; обе — без `WITHOUT ROWID`, implicit rowid нужен для порядка, research.md D-03) и выполнять их в `get_db()` в том же ленивом блоке инициализации, что и `_USERS_DDL`
++- [X] T004 [P] Добавить в `app/routes.py` хелпер `get_current_user(request: Request) -> sqlite3.Row` рядом с `parse_bearer_token` (research.md D-04): разбирает токен через `parse_bearer_token(request)`, ищет пользователя в `users` по `token`, при отсутствии/неверном токене бросает `HTTPException(status_code=401)`; соединение — через `get_db()` с `finally: conn.close()` по стилю `get_me`. Все 4 маршрута S-02 начинают с этого хелпера
++
++**Checkpoint**: Foundation ready — таблицы созданы, аутентификация готова; user story можно начинать
++
++---
++
++## Phase 3: User Story 1 - Создание списка покупок (Priority: P1) 🎯 MVP
++
++**Goal**: Вошедший пользователь создаёт список («Название списка» → «Создать список»), становится его шоппером, видит его в «Мои списки» (название + кнопка «Открыть») и открывает карточку: название заголовком, ID выделяемым текстом.
++
++**Independent Test**: регистрация → `POST /api/lists {"title": "  Продукты  "}` → `201`, `title == "Продукты"`, `id` ≥ 8 символов, поля `id/title/owner_id/owner_name`; невалидное название → `422` (список не создан); два списка → разные `id`; `GET /api/lists` показывает созданный список; в UI: форма создаёт список, он виден в «Мои списки», «Открыть» показывает карточку (US1-1…US1-6, quickstart.md §2).
++
++### Tests for User Story 1
++
++> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
++
++- [X] T005 [US1] Создать `tests/test_s02.py` с fixture-клиентом по образцу `tests/test_s01.py` (изолированная БД: `monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))` + `TestClient(app.main:app)`) и хелпером регистрации `_register`; покрыть `POST /api/lists`: `201` и форма ответа `{id, title, owner_id, owner_name}` (US1-1), обрезка краёв `"  Продукты  "` → `"Продукты"` (US1-2), `422` при пустом/пробельном/61-символьном названии и границами 1 и 60 символов — принимается (US1-3, Edge Cases, [contracts/api.md](./contracts/api.md)), отсутствие `title`/не-строка → `422`, два списка → разные `id` длиной ≥ 8 (US1-4, SC-002), `401` без токена (FR-001); в `422`-кейсах убедиться, что список не создан (`GET /api/lists` пуст); покрыть `GET /api/lists`: созданный список присутствует, у нового пользователя пустой массив без ошибок (Edge Cases), `401` без токена
++
++### Implementation for User Story 1
++
++- [X] T006 [US1] Добавить pydantic-модель `ListCreate(BaseModel)` в `app/routes.py` по образцу `UserCreate` (research.md D-05): поле `title: str` и `@field_validator("title", mode="after")` — `value.strip()`, затем `1 <= len(value) <= 60`, иначе `ValueError` (FastAPI сам отвечает `422`, FR-003); в БД попадает уже обрезанное значение
++- [X] T007 [US1] Реализовать маршрут `POST /api/lists` (`status_code=201`) в `app/routes.py` (depends on T005, T006): `get_current_user(request)` → `401` без/с неверным токеном; `id = secrets.token_urlsafe(8)` с коротким циклом повторной генерации при `UNIQUE`-конфликте (research.md D-01); `INSERT INTO lists (id, title, owner_id) VALUES (?, ?, ?)` по запросу из [data-model.md](./data-model.md) (шоппер — текущий пользователь, FR-002); ответ `201` — объект `{id, title, owner_id, owner_name}` (FR-005), `owner_name` — из `users.name`
++- [X] T008 [US1] Реализовать маршрут `GET /api/lists` в `app/routes.py` (depends on T005, T007): `get_current_user(request)` → `401`; запрос «мои списки» из [data-model.md](./data-model.md) §Ключевые запросы — `WHERE l.owner_id = ? OR l.id IN (SELECT list_id FROM list_members WHERE user_id = ?)` с `ORDER BY l.rowid` (FR-006, порядок создания); ответ `200` — массив объектов `{id, title, owner_id, owner_name}`
++- [X] T009 [US1] Расширить `renderLoggedIn()` в `static/app.js` формой создания (contracts/ui.md §состояние 2, FR-009): `<label>` **«Название списка»** (связан с полем через `for`/`id`) + `<input type="text">` + кнопка **«Создать список»** — тексты дословно из [contracts/ui.md](./contracts/ui.md); клик (и Enter в поле) → `POST /api/lists {"title": <значение поля>}` с заголовком `Authorization: Bearer <token>`; `201` → перерисовка через `replaceChildren()` без перезагрузки страницы; `422` → сообщение об ошибке паттерном `<p class="error">` формы регистрации (список не создан); кнопка `type="button"` по стилю `renderRegister()`
++- [X] T010 [US1] Расширить `renderLoggedIn()` в `static/app.js` блоком «Мои списки» (depends on T009 — тот же файл): `GET /api/lists` с Bearer-токеном → `<ul aria-label="Мои списки">`, на каждый список один `<li>`: название + кнопка **«Открыть»** (FR-009, US1-5); пустой массив — список пуст, ошибок нет (Edge Cases); данные перезапрашиваются при каждой перерисовке (FR-011)
++- [X] T011 [US1] Реализовать в `static/app.js` карточку списка по кнопке «Открыть» (depends on T010 — тот же файл, FR-010, US1-6): название — заголовком (`<h2>`), ID — обычным выделяемым текстом без многоточия (можно скопировать); источник — объект списка из `GET /api/lists` (содержит `id` и `title`; канонический источник `GET /api/lists/{id}` появится в US2 — см. Polish); перерисовка `replaceChildren()` без перезагрузки страницы
++
++**Checkpoint**: At this point, User Story 1 should be fully functional and testable independently — личный список работает end-to-end (MVP)
++
++---
++
++## Phase 4: User Story 2 - Присоединение к чужому списку по ID (Priority: P2)
++
++**Goal**: Пользователь со знанием ID списка вводит его в поле «ID списка», нажимает «Присоединиться» и становится участником; список появляется в его «Мои списки»; детальный просмотр показывает состав: шоппер первым, затем участники в порядке присоединения; присоединение идемпотентно.
++
++**Independent Test**: Анна создаёт список → Боб по её ID вызывает `POST /api/lists/{id}/join` → `200`; список виден в `GET /api/lists` Боба; `GET /api/lists/{id}` у Боба возвращает `members = [Анна, Боб]`; повторный join и join своего списка → `200` без изменений; несуществующий id → `404`; чужой список без присоединения на чтение → `403` (US2-1…US2-6).
++
++### Tests for User Story 2
++
++> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
++
++- [X] T012 [US2] Добавить в `tests/test_s02.py` тесты `POST /api/lists/{id}/join` и `GET /api/lists/{id}` (depends on T005 — тот же файл): join чужого списка → `200`; присоединившийся видит список в своём `GET /api/lists` (US2-1); повторный join → `200`, `members` без дублей и изменений, порядок: сначала шоппер, затем участники в порядке присоединения (US2-2, FR-008, SC-003); join своего списка → `200`, ничего не меняется (US2-3); join по несуществующему id → `404` (US2-4); `GET /api/lists/{id}` не-участником → `403` (US2-5), после присоединения → `200` с `members: [{id, name}]` (US2-2); `GET /api/lists/{id}` по несуществующему id → `404`; оба маршрута без токена → `401` (FR-001); матрица кодов — [contracts/api.md](./contracts/api.md) §«Матрица "сценарий → код"»
++
++### Implementation for User Story 2
++
++- [X] T013 [US2] Реализовать маршрут `POST /api/lists/{id}/join` в `app/routes.py` (depends on T012): `get_current_user(request)` → `401`; поиск списка по `id` — нет строки → `404` (FR-007); если `user_id == owner_id` → `200` без записи (research.md D-02, US2-3); иначе `INSERT OR IGNORE INTO list_members (list_id, user_id) VALUES (?, ?)` — повторное присоединение отсекается составным PK на уровне БД (FR-007, US2-2); ответ `200` — объект `{id, title, owner_id, owner_name}`
++- [X] T014 [US2] Реализовать маршрут `GET /api/lists/{id}` в `app/routes.py` (depends on T013 — тот же файл): поиск списка по `id` — нет строки → `404`; доступ — `owner_id = текущий` или EXISTS в `list_members`, иначе `403` (проверка 404 раньше 403, research.md D-06, US2-5); ответ `200` — объект списка плюс `members: [{"id": int, "name": string}]`: владелец первым (из `users` по `lists.owner_id`), затем участники запросом `SELECT u.id, u.name FROM list_members m JOIN users u ON u.id = m.user_id WHERE m.list_id = ? ORDER BY m.rowid` (FR-008, [data-model.md](./data-model.md) §Ключевые запросы); состав на этом шаге включает и присоединённых (таблица `list_members` уже создана в T003)
++- [X] T015 [US2] Расширить `renderLoggedIn()` в `static/app.js` формой присоединения (depends on T009, T010 — тот же файл; contracts/ui.md §состояние 2, FR-009): `<label>` **«ID списка»** + `<input type="text">` + кнопка **«Присоединиться»** — тексты дословно; клик (и Enter) → `POST /api/lists/{id}/join` с Bearer-токеном; `200` → перерисовка: список появляется в «Мои списки» (US2-6, FR-011); `404` → сообщение «список не найден» паттерном `<p class="error">` ([contracts/ui.md](./contracts/ui.md)); форма размещается под формой создания
++
++**Checkpoint**: At this point, User Stories 1 AND 2 should both work independently — личный список + присоединение к семейному
++
++---
++
++## Phase 5: User Story 3 - Просмотр «Мои списки» и карточки списка (Priority: P3)
++
++**Goal**: Вошедший пользователь видит цельный экран: своё имя, обе формы («Название списка»/«Создать список» и «ID списка»/«Присоединиться») и «Мои списки» — все созданные и присоединённые списки в порядке создания; «Открыть» показывает карточку; вход и списки переживают перезагрузку страницы.
++
++**Independent Test**: после создания и присоединения списков `GET /api/lists` возвращает ровно их, в порядке создания, без чужих; в интерфейсе каждый список — один элемент с названием и кнопкой «Открыть»; после перезагрузки страницы пользователь вошёл (токен в `localStorage`), списки на месте (US3-1…US3-5, SC-005).
++
++### Tests for User Story 3
++
++> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
++
++- [X] T016 [US3] Добавить в `tests/test_s02.py` тесты FR-006 в смешанном сценарии (depends on T012 — тот же файл): у пользователя есть созданные и присоединённые списки (через join из T013) → `GET /api/lists` возвращает `200` и массив **ровно этих** списков **в порядке создания** (created/joined чередуются по `rowid`, US3-1); чужой список, к которому пользователь не присоединялся, в ответе отсутствует (US3-2, SC-004); у пользователя без списков — пустой массив, ошибок нет (Edge Cases)
++
++### Implementation for User Story 3
++
++- [X] T017 [US3] Собрать цельный экран вошедшего пользователя в `static/app.js` (depends on T015 — тот же файл) строго по порядку из [contracts/ui.md](./contracts/ui.md) §состояние 2: приветствие с именем («Вы вошли как …», уже есть из S-01) → форма создания (T009) → форма присоединения (T015) → `<ul aria-label="Мои списки">` (T010); после **любого** действия — перерисовка `replaceChildren()` без полной перезагрузки (FR-009, FR-011); у каждого поля есть `<label>`, у «Мои списки» — `aria-label` (требование `stories/CONTRACT.md`)
++- [X] T018 [P] [US3] Добавить точечные стили новых элементов в `static/style.css` (не переписывая существующие правила): отступы двух форм («Название списка», «ID списка»), списка «Мои списки» (`ul`/`li` — один список — один элемент с названием и кнопкой «Открыть»), карточки (`h2` с названием, ID — выделяемый текст); сохранить существующий стиль кнопок/полей/`.error` (конституция III)
++
++**Checkpoint**: All user stories should now be independently functional — полный экран просмотра и семейное использование
++
++---
++
++## Phase N: Polish & Cross-Cutting Concerns
++
++**Purpose**: Улучшения, затрагивающие несколько user stories.
++
++- [X] T019 Перевести источник данных карточки списка на `GET /api/lists/{id}` в `static/app.js` по [contracts/ui.md](./contracts/ui.md) §состояние 3 («Источник данных — `GET /api/lists/{id}`»; состав `members` на экране не отображается); при `403`/`404` — сообщение паттерном `<p class="error">`
++- [X] T020 [P] Обновить комментарии-шапки в `static/app.js` и `app/routes.py`, перечислив поведение S-02 (списки: создание, присоединение, просмотр), по образцу существующих комментариев в этих файлах; код не переписывать (конституция III)
++- [X] T021 Прогнать полную регрессию: `python -m pytest tests/ -q` — `tests/test_s01.py` и `tests/test_s02.py` зелёные (конституция III, quickstart.md §1)
++- [X] T022 Пройти ручной UI-сценарий приёмки из quickstart.md §3 по матрице «действие → видимый результат» в [contracts/ui.md](./contracts/ui.md): регистрация → создание списка → «Открыть» (карточка: название заголовком, ID текстом) → присоединение по ID чужого списка во втором окне → перезагрузка страницы (вход и списки на месте, SC-005); сверить дословность текстов: «Название списка», «Создать список», «ID списка», «Присоединиться», «Мои списки», «Открыть»; сервер в отдельном терминале с `SHOPPING_DB=/tmp/s02-ui.db`
++
++---
++
++## Dependencies & Execution Order
++
++### Phase Dependencies
++
++- **Setup (Phase 1)**: No dependencies — can start immediately (только проверки базовой линии, кода не меняет)
++- **Foundational (Phase 2)**: Depends on Setup completion — BLOCKS all user stories
++- **User Stories (Phase 3+)**: All depend on Foundational phase completion
++  - US1 → US2 → US3 выполняются последовательно в порядке приоритета (P1 → P2 → P3): US2 функционально требует уже существующий список из US1, US3 интегрирует экран US1/US2
++- **Polish (Final Phase)**: Depends on all user stories being complete
++
++### User Story Dependencies
++
++- **User Story 1 (P1)**: Can start after Foundational (Phase 2) — no dependencies on other stories; MVP
++- **User Story 2 (P2)**: Depends on Phase 2; функционально опирается на список, созданный в US1 (тесты сами создают его через `POST /api/lists`), но проверяется независимо; интеграция с UI US1 — только через существующий блок «Мои списки»
++- **User Story 3 (P3)**: Depends on Phase 2; проверяет FR-006 на материале US1+US2, UI-задачи собирают экран из компонентов US1/US2
++
++### Within Each User Story
++
++- Tests MUST be written and FAIL before implementation (T005 → T006–T008, T012 → T013–T014, T016 → T017)
++- Models before routes (`ListCreate` T006 before `POST /api/lists` T007)
++- Backend routes before frontend rendering of the same data (T007/T008 before T009–T011; T013/T014 before T015)
++- Same-file tasks are strictly sequential: `app/routes.py` (T004, T006–T008, T013–T014), `static/app.js` (T009–T011, T015, T017, T019), `tests/test_s02.py` (T005, T012, T016)
++- Story complete before moving to next priority
++
++### Parallel Opportunities
++
++- T001 ∥ T002 (Setup — разные проверки, кода не меняют)
++- T003 ∥ T004 (Foundational — разные файлы: `app/db.py` и `app/routes.py`)
++- T017 ∥ T018 (US3 — разные файлы: `static/app.js` и `static/style.css`; стили additive и не зависят от порядка в T017)
++- T019–T022 — после завершения всех историй; T020 ∥ T022 (разные сущности: код-комментарии и ручной прогон); T021 и T022 выполняются в конце последовательно
++- После завершения Foundational теоретически возможны параллельные исполнители на US-историях, но из-за общих файлов (`app/routes.py`, `static/app.js`, `tests/test_s02.py`) последовательный порядок P1 → P2 → P3 надёжнее
++
++---
++
++## Parallel Example: User Story 1
++
++```bash
++# Foundational (Phase 2) — оба сразу, разные файлы:
++Task: "DDL lists/list_members in app/db.py"
++Task: "get_current_user helper in app/routes.py"
++
++# User Story 1 — строго последовательно (тесты сначала, затем модель, маршруты, UI):
++Task: "Tests for POST /api/lists and GET /api/lists in tests/test_s02.py"   # должен упасть
++Task: "ListCreate model in app/routes.py"
++Task: "POST /api/lists route in app/routes.py"
++Task: "GET /api/lists route in app/routes.py"
++Task: "Create form + Мои списки + card in static/app.js"
++```
++
++---
++
++## Implementation Strategy
++
++### MVP First (User Story 1 Only)
++
++1. Complete Phase 1: Setup (базовая линия)
++2. Complete Phase 2: Foundational (CRITICAL — blocks all stories)
++3. Complete Phase 3: User Story 1
++4. **STOP and VALIDATE**: сценарии US1-1…US1-6 и quickstart.md §2 для создания списка
++5. Deploy/demo if ready — личный список работает
++
++### Incremental Delivery
++
++1. Complete Setup + Foundational → Foundation ready
++2. Add User Story 1 → Test independently → Demo (MVP!)
++3. Add User Story 2 → Test independently → Demo (семейный список через join)
++4. Add User Story 3 → Test independently → Demo (цельный экран + перезагрузка)
++5. Polish: регрессия S-01+S-02 и ручная приёмка по quickstart.md
++6. Each story adds value without breaking previous stories (`tests/test_s01.py` зелёный на каждом шаге)
++
++### Parallel Team Strategy
++
++С несколькими разработчиками: после Foundational один разработчик ведёт бэкенд-истории (T005–T008, T012–T014), второй — фронтенд (T009–T011, T015, T017–T018), но все задачи в `app/routes.py`, `static/app.js` и `tests/test_s02.py` остаются строго последовательными внутри истории.
++
++---
++
++## Notes
++
++- [P] tasks = different files, no dependencies
++- [Story] label maps task to specific user story for traceability
++- Each user story is independently completable and testable
++- Verify tests fail before implementing (research.md D-08)
++- Commit after each task or logical group
++- Stop at any checkpoint to validate story independently
++- Avoid: vague tasks, same-file conflicts, cross-story dependencies that break independence
++- Контракты (`contracts/api.md`, `contracts/ui.md`) и `stories/S-02.md`/`stories/CONTRACT.md` — источник истины: пути, коды, имена полей и все тексты интерфейса переносятся дословно (конституция I)
++- Карточка в US1 использует данные `GET /api/lists` (достаточно для FR-010); канонический источник `GET /api/lists/{id}` подключается в Polish (T019) — стори источник данных карточки не требует
++- Новые пакеты не устанавливать; сервер на переднем плане не запускать (конституция; API — через `TestClient`, UI-приёмка T022 — в отдельном терминале человеком)
+diff --git a/static/app.js b/static/app.js
+index 9797a66..d417552 100644
+--- a/static/app.js
++++ b/static/app.js
+@@ -1,5 +1,7 @@
+ // Shopping list UI. Renders into <main id="app">.
+ // S-01: registration form (no token) and logged-in greeting (token in localStorage).
++// S-02: lists — создание («Название списка»/«Создать список»), присоединение
++// («ID списка»/«Присоединиться»), просмотр «Мои списки» и карточка списка.
+ 
+ const TOKEN_KEY = "shopping_token";
+ 
+@@ -71,7 +73,7 @@ function showError(element, message) {
+   element.hidden = false;
+ }
+ 
+-// Состояние «вход выполнен»: приветствие текущего пользователя по GET /api/me.
++// Состояние «вход выполнен»: приветствие + формы создания/присоединения + «Мои списки».
+ async function renderLoggedIn() {
+   const app = document.getElementById("app");
+   app.replaceChildren();
+@@ -93,6 +95,9 @@ async function renderLoggedIn() {
+   if (response.status === 200) {
+     const me = await response.json();
+     greeting.textContent = `Вы вошли как ${me.name}`;
++    appendCreateForm(app);
++    appendJoinForm(app);
++    loadMyLists(app);
+   } else if (response.status === 401) {
+     localStorage.removeItem(TOKEN_KEY);
+     render(); // токен недействителен — снова форма регистрации
+@@ -101,4 +106,184 @@ async function renderLoggedIn() {
+   }
+ }
+ 
++// S-02: форма создания списка — «Название списка» + «Создать список» (FR-009).
++function appendCreateForm(app) {
++  const form = document.createElement("div");
++  form.className = "list-form";
++
++  const label = document.createElement("label");
++  label.setAttribute("for", "list-title");
++  label.textContent = "Название списка";
++
++  const input = document.createElement("input");
++  input.type = "text";
++  input.id = "list-title";
++
++  const button = document.createElement("button");
++  button.type = "button";
++  button.textContent = "Создать список";
++
++  const error = document.createElement("p");
++  error.className = "error";
++  error.hidden = true;
++  error.textContent = "Некорректное название: введите от 1 до 60 символов.";
++
++  button.addEventListener("click", async () => {
++    error.hidden = true;
++    let response;
++    try {
++      response = await fetch("/api/lists", {
++        method: "POST",
++        headers: {
++          "Content-Type": "application/json",
++          Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY)}`,
++        },
++        body: JSON.stringify({ title: input.value }),
++      });
++    } catch {
++      showError(error, "Не удалось связаться с сервером.");
++      return;
++    }
++    if (response.status === 201) {
++      render(); // перерисовка без перезагрузки: список виден в «Мои списки»
++    } else if (response.status === 422) {
++      showError(error, "Некорректное название: введите от 1 до 60 символов.");
++    } else {
++      showError(error, "Не удалось создать список. Попробуйте ещё раз.");
++    }
++  });
++
++  input.addEventListener("keydown", (event) => {
++    if (event.key === "Enter") button.click();
++  });
++
++  form.append(label, input, button, error);
++  app.append(form);
++}
++
++// S-02: форма присоединения — «ID списка» + «Присоединиться» (FR-009, US2-6).
++function appendJoinForm(app) {
++  const form = document.createElement("div");
++  form.className = "list-form";
++
++  const label = document.createElement("label");
++  label.setAttribute("for", "list-id");
++  label.textContent = "ID списка";
++
++  const input = document.createElement("input");
++  input.type = "text";
++  input.id = "list-id";
++
++  const button = document.createElement("button");
++  button.type = "button";
++  button.textContent = "Присоединиться";
++
++  const error = document.createElement("p");
++  error.className = "error";
++  error.hidden = true;
++  error.textContent = "Список не найден.";
++
++  button.addEventListener("click", async () => {
++    error.hidden = true;
++    let response;
++    try {
++      response = await fetch(`/api/lists/${encodeURIComponent(input.value.trim())}/join`, {
++        method: "POST",
++        headers: { Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY)}` },
++      });
++    } catch {
++      showError(error, "Не удалось связаться с сервером.");
++      return;
++    }
++    if (response.status === 200) {
++      render(); // перерисовка: список появился в «Мои списки»
++    } else if (response.status === 404) {
++      showError(error, "Список не найден.");
++    } else {
++      showError(error, "Не удалось присоединиться. Попробуйте ещё раз.");
++    }
++  });
++
++  input.addEventListener("keydown", (event) => {
++    if (event.key === "Enter") button.click();
++  });
++
++  form.append(label, input, button, error);
++  app.append(form);
++}
++
++// S-02: «Мои списки» — созданные и присоединённые списки, данные с сервера (FR-006).
++async function loadMyLists(app) {
++  const list = document.createElement("ul");
++  list.setAttribute("aria-label", "Мои списки");
++  app.append(list);
++
++  let response;
++  try {
++    response = await fetch("/api/lists", {
++      headers: { Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY)}` },
++    });
++  } catch {
++    const item = document.createElement("li");
++    item.textContent = "Не удалось связаться с сервером.";
++    list.append(item);
++    return;
++  }
++  if (response.status !== 200) {
++    const item = document.createElement("li");
++    item.textContent = "Не удалось загрузить списки.";
++    list.append(item);
++    return;
++  }
++  for (const item of await response.json()) {
++    const li = document.createElement("li");
++    li.textContent = item.title;
++    const open = document.createElement("button");
++    open.type = "button";
++    open.textContent = "Открыть";
++    open.addEventListener("click", () => renderListCard(item.id));
++    li.append(open);
++    list.append(li);
++  }
++}
++
++// S-02: карточка списка — данные с GET /api/lists/{id}: название заголовком,
++// ID выделяемым текстом (FR-010; состав members на экране не отображается).
++async function renderListCard(listId) {
++  const app = document.getElementById("app");
++  app.replaceChildren();
++
++  let response;
++  try {
++    response = await fetch(`/api/lists/${encodeURIComponent(listId)}`, {
++      headers: { Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY)}` },
++    });
++  } catch {
++    const error = document.createElement("p");
++    error.className = "error";
++    error.textContent = "Не удалось связаться с сервером.";
++    app.append(error);
++    return;
++  }
++  if (response.status !== 200) {
++    const error = document.createElement("p");
++    error.className = "error";
++    error.textContent =
++      response.status === 404 ? "Список не найден." : "Список недоступен.";
++    app.append(error);
++    return;
++  }
++  const list = await response.json();
++
++  const title = document.createElement("h2");
++  title.id = "list-card-title";
++  title.textContent = list.title;
++
++  const id = document.createElement("p");
++  id.id = "list-card-id";
++  id.textContent = list.id;
++
++  app.append(title, id);
++}
++
+ render();
+diff --git a/static/style.css b/static/style.css
+index bdcf6bf..b68a21d 100644
+--- a/static/style.css
++++ b/static/style.css
+@@ -30,3 +30,36 @@ body {
+ #app .error {
+   color: #b00020;
+ }
++
++/* S-02: формы «Название списка» и «ID списка» с отступом друг от друга. */
++#app form.list-form,
++#app .list-form {
++  margin-top: 1rem;
++}
++
++/* S-02: «Мои списки» — один список покупок — один элемент со названием и кнопкой. */
++#app ul[aria-label="Мои списки"] {
++  list-style: none;
++  padding: 0;
++  margin-top: 1rem;
++}
++
++#app ul[aria-label="Мои списки"] li {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 0.5rem;
++  padding: 0.4rem 0;
++  border-bottom: 1px solid #eee;
++}
++
++/* S-02: карточка списка — название заголовком, ID выделяемым текстом. */
++#app #list-card-title {
++  margin-bottom: 0.5rem;
++}
++
++#app #list-card-id {
++  user-select: text;
++  word-break: break-all;
++  font-family: monospace;
++}
+diff --git a/stories/S-01.md b/stories/S-01.md
+deleted file mode 100644
+index 6710442..0000000
+--- a/stories/S-01.md
++++ /dev/null
+@@ -1,16 +0,0 @@
+-# S-01 Регистрация и вход по токену
+-
+-Как новый пользователь, я хочу зарегистрироваться по имени и получить токен, чтобы входить в приложение и обращаться к API от своего имени.
+-
+-## API
+-
+-- `POST /api/users` с телом `{"name": string}` возвращает `201` и `{"id": int, "name": string, "token": string}`. Токен для этого запроса не нужен. Имя обрезается по краям и должно быть от 1 до 40 символов. Токен случайный, длиной не меньше 16 символов.
+-- `GET /api/me` возвращает `200` и `{"id": int, "name": string}` текущего пользователя.
+-
+-## Интерфейс
+-
+-- Без токена страница показывает текстовое поле «Ваше имя» и кнопку «Начать». «Начать» регистрирует пользователя и сохраняет токен.
+-
+-## Критерии приёмки
+-
+-- **AC-01** `POST /api/users` возвращает `201` с `id`, обрезанным `name` и `token`; отсутствующее или пустое имя, а также имя длиннее 40 символов — `422`.
+\ No newline at end of file
+diff --git a/stories/S-02.md b/stories/S-02.md
+new file mode 100644
+index 0000000..2ce32bd
+--- /dev/null
++++ b/stories/S-02.md
+@@ -0,0 +1,25 @@
++# S-02 Создание и присоединение к спискам
++
++Как пользователь, я хочу создавать список покупок и присоединяться к чужому списку по его ID, чтобы вести общий список с семьёй.
++
++## API
++
++- `POST /api/lists` с телом `{"title": string}` создаёт список, шоппером которого становится текущий пользователь, и возвращает `201` и список. Название обрезается по краям и должно быть от 1 до 60 символов.
++- Список: `{"id": string, "title": string, "owner_id": int, "owner_name": string}`. ID списка случайный, допустимый в URL, длиной не меньше 8 символов, чтобы его нельзя было угадать.
++- `GET /api/lists` возвращает `200` и списки, которые текущий пользователь создал или к которым присоединился, в порядке создания.
++- `POST /api/lists/{id}/join` делает текущего пользователя участником и возвращает `200` и список. Повторное присоединение или присоединение к своему списку тоже возвращает `200` и ничего не меняет.
++- `GET /api/lists/{id}` возвращает `200` и список с полем `"members": [{"id": int, "name": string}]`: все, кто в списке, — сначала шоппер, затем участники в порядке присоединения.
++
++## Интерфейс
++
++- Вошедший пользователь видит своё имя, текстовое поле «Название списка» с кнопкой «Создать список», текстовое поле «ID списка» с кнопкой «Присоединиться» и список «Мои списки», где на каждый список приходится один элемент: его название и кнопка «Открыть».
++- «Открыть» показывает список: его название заголовком и его ID текстом, чтобы шоппер мог его скопировать.
++
++## Критерии приёмки
++
++- **AC-02** `GET /api/me` и `GET /api/lists` без токена или с неверным токеном возвращают `401`; с верным токеном `GET /api/me` возвращает пользователя.
++- **AC-03** `POST /api/lists` возвращает `201` со строковым `id` не короче 8 символов, обрезанным названием и текущим пользователем как владельцем; у двух списков разные id; пустое название или название длиннее 60 символов — `422`.
++- **AC-04** `GET /api/lists` возвращает только списки, которые пользователь создал или к которым присоединился.
++- **AC-05** После того как Боб присоединился к списку Анны, список есть в `GET /api/lists` Боба, а его `members` — Анна и Боб, даже если Боб присоединился дважды; присоединение к несуществующему id — `404`; пользователь, который не присоединился, получает `403` на `GET /api/lists/{id}`.
++- **AC-06** Новый посетитель вводит имя, нажимает «Начать», создаёт список и видит его в «Мои списки»; открытый список показывает название и ID; после перезагрузки страницы пользователь по-прежнему вошёл, а список на месте.
++- **AC-07** Вошедший пользователь вводит ID списка, нажимает «Присоединиться» и видит список в «Мои списки».
+\ No newline at end of file
+diff --git a/tests/test_s02.py b/tests/test_s02.py
+new file mode 100644
+index 0000000..99c9010
+--- /dev/null
++++ b/tests/test_s02.py
+@@ -0,0 +1,272 @@
++"""Tests for S-02: creating and joining shopping lists (specs/001-s-02/contracts/api.md)."""
++
++import pytest
++from fastapi.testclient import TestClient
++
++from app import db
++from app.main import app as fastapi_app
++
++
++@pytest.fixture()
++def client(tmp_path, monkeypatch) -> TestClient:
++    """TestClient against `app.main:app` with an isolated SQLite database."""
++    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
++    return TestClient(fastapi_app)
++
++
++def _register(client: TestClient, name: str = "Борис") -> dict:
++    r = client.post("/api/users", json={"name": name})
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def _auth(user: dict) -> dict:
++    return {"Authorization": f"Bearer {user['token']}"}
++
++
++# --- User Story 1: POST /api/lists (FR-001...FR-005) ---
++
++
++def test_create_list_returns_list_object(client: TestClient):
++    anna = _register(client, "Анна")
++    r = client.post("/api/lists", json={"title": "Продукты"}, headers=_auth(anna))
++    assert r.status_code == 201, r.text
++    body = r.json()
++    assert isinstance(body["id"], str)
++    assert body["title"] == "Продукты"
++    assert body["owner_id"] == anna["id"]
++    assert body["owner_name"] == "Анна"
++
++
++def test_create_list_trims_title(client: TestClient):
++    anna = _register(client, "Анна")
++    r = client.post("/api/lists", json={"title": "  Продукты  "}, headers=_auth(anna))
++    assert r.status_code == 201, r.text
++    assert r.json()["title"] == "Продукты"
++
++
++def test_list_id_is_at_least_8_chars(client: TestClient):
++    anna = _register(client, "Анна")
++    r = client.post("/api/lists", json={"title": "Продукты"}, headers=_auth(anna))
++    assert len(r.json()["id"]) >= 8
++
++
++@pytest.mark.parametrize(
++    "title",
++    ["", "   ", "a" * 61, None, 123],
++)
++def test_create_list_invalid_title_422_nothing_created(client: TestClient, title):
++    anna = _register(client, "Анна")
++    r = client.post("/api/lists", json={"title": title}, headers=_auth(anna))
++    assert r.status_code == 422
++    # Список не создан ни в одном случае отказа.
++    mine = client.get("/api/lists", headers=_auth(anna))
++    assert mine.status_code == 200
++    assert mine.json() == []
++
++
++def test_create_list_missing_title_422(client: TestClient):
++    anna = _register(client, "Анна")
++    assert client.post("/api/lists", json={}, headers=_auth(anna)).status_code == 422
++
++
++@pytest.mark.parametrize("length", [1, 60])
++def test_create_list_title_boundaries_ok(client: TestClient, length: int):
++    anna = _register(client, "Анна")
++    r = client.post("/api/lists", json={"title": "a" * length}, headers=_auth(anna))
++    assert r.status_code == 201, r.text
++    assert r.json()["title"] == "a" * length
++
++
++def test_two_lists_have_distinct_ids(client: TestClient):
++    anna = _register(client, "Анна")
++    a = client.post("/api/lists", json={"title": "Продукты"}, headers=_auth(anna))
++    b = client.post("/api/lists", json={"title": "Хлеб"}, headers=_auth(anna))
++    assert a.status_code == 201 and b.status_code == 201
++    assert a.json()["id"] != b.json()["id"]
++    assert len(a.json()["id"]) >= 8 and len(b.json()["id"]) >= 8
++
++
++@pytest.mark.parametrize(
++    "headers",
++    [{}, {"Authorization": "Bearer unknown"}, {"Authorization": "Token abc"}],
++)
++def test_create_list_without_token_401(client: TestClient, headers: dict):
++    r = client.post("/api/lists", json={"title": "Продукты"}, headers=headers)
++    assert r.status_code == 401
++
++
++# --- User Story 1: GET /api/lists (FR-006) ---
++
++
++def test_my_lists_shows_created_list(client: TestClient):
++    anna = _register(client, "Анна")
++    created = client.post(
++        "/api/lists", json={"title": "Продукты"}, headers=_auth(anna)
++    ).json()
++    r = client.get("/api/lists", headers=_auth(anna))
++    assert r.status_code == 200, r.text
++    mine = r.json()
++    assert any(item["id"] == created["id"] for item in mine)
++    item = next(item for item in mine if item["id"] == created["id"])
++    assert item["title"] == "Продукты"
++    assert item["owner_name"] == "Анна"
++
++
++def test_my_lists_empty_for_new_user(client: TestClient):
++    r = client.get("/api/lists", headers=_auth(_register(client)))
++    assert r.status_code == 200, r.text
++    assert r.json() == []
++
++
++@pytest.mark.parametrize(
++    "headers",
++    [{}, {"Authorization": "Bearer unknown"}],
++)
++def test_my_lists_without_token_401(client: TestClient, headers: dict):
++    assert client.get("/api/lists", headers=headers).status_code == 401
++
++
++# --- User Story 2: POST /api/lists/{id}/join и GET /api/lists/{id} (FR-007, FR-008) ---
++
++
++def _create_list(client: TestClient, owner: dict, title: str = "Продукты") -> dict:
++    r = client.post("/api/lists", json={"title": title}, headers=_auth(owner))
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def test_join_someone_elses_list(client: TestClient):
++    anna = _register(client, "Анна")
++    bob = _register(client, "Боб")
++    lst = _create_list(client, anna)
++    r = client.post(f"/api/lists/{lst['id']}/join", headers=_auth(bob))
++    assert r.status_code == 200, r.text
++    body = r.json()
++    assert body["id"] == lst["id"]
++    assert body["title"] == "Продукты"
++    assert body["owner_id"] == anna["id"]
++    assert body["owner_name"] == "Анна"
++
++
++def test_joined_list_appears_in_my_lists(client: TestClient):
++    anna = _register(client, "Анна")
++    bob = _register(client, "Боб")
++    lst = _create_list(client, anna)
++    assert client.post(f"/api/lists/{lst['id']}/join", headers=_auth(bob)).status_code == 200
++    mine = client.get("/api/lists", headers=_auth(bob))
++    assert mine.status_code == 200
++    assert any(item["id"] == lst["id"] for item in mine.json())
++
++
++def test_repeat_join_keeps_members_unchanged_in_order(client: TestClient):
++    anna = _register(client, "Анна")
++    bob = _register(client, "Боб")
++    carol = _register(client, "Кара")
++    lst = _create_list(client, anna)
++    assert client.post(f"/api/lists/{lst['id']}/join", headers=_auth(bob)).status_code == 200
++    assert client.post(f"/api/lists/{lst['id']}/join", headers=_auth(carol)).status_code == 200
++    # Повторное присоединение — 200, состав и порядок не меняются.
++    again = client.post(f"/api/lists/{lst['id']}/join", headers=_auth(bob))
++    assert again.status_code == 200
++    # Сначала шоппер, затем участники в порядке присоединения.
++    detail = client.get(f"/api/lists/{lst['id']}", headers=_auth(anna))
++    assert detail.status_code == 200
++    assert [m["name"] for m in detail.json()["members"]] == ["Анна", "Боб", "Кара"]
++    detail2 = client.get(f"/api/lists/{lst['id']}", headers=_auth(anna))
++    assert [m["name"] for m in detail2.json()["members"]] == ["Анна", "Боб", "Кара"]
++
++
++def test_join_own_list_200_nothing_changes(client: TestClient):
++    anna = _register(client, "Анна")
++    lst = _create_list(client, anna)
++    r = client.post(f"/api/lists/{lst['id']}/join", headers=_auth(anna))
++    assert r.status_code == 200, r.text
++    detail = client.get(f"/api/lists/{lst['id']}", headers=_auth(anna))
++    assert [m["name"] for m in detail.json()["members"]] == ["Анна"]
++
++
++def test_join_nonexistent_list_404(client: TestClient):
++    anna = _register(client, "Анна")
++    assert client.post("/api/lists/no-such-id/join", headers=_auth(anna)).status_code == 404
++
++
++def test_get_detail_non_member_403_then_member_200(client: TestClient):
++    anna = _register(client, "Анна")
++    bob = _register(client, "Боб")
++    lst = _create_list(client, anna)
++    # Чужой список без присоединения на чтение — 403.
++    assert client.get(f"/api/lists/{lst['id']}", headers=_auth(bob)).status_code == 403
++    # После присоединения — 200 с members: шоппер первым, затем участники.
++    assert client.post(f"/api/lists/{lst['id']}/join", headers=_auth(bob)).status_code == 200
++    r = client.get(f"/api/lists/{lst['id']}", headers=_auth(bob))
++    assert r.status_code == 200, r.text
++    body = r.json()
++    assert body["id"] == lst["id"]
++    assert body["title"] == "Продукты"
++    assert body["owner_id"] == anna["id"]
++    assert body["owner_name"] == "Анна"
++    assert body["members"] == [
++        {"id": anna["id"], "name": "Анна"},
++        {"id": bob["id"], "name": "Боб"},
++    ]
++
++
++def test_get_detail_nonexistent_404(client: TestClient):
++    anna = _register(client, "Анна")
++    assert client.get("/api/lists/no-such-id", headers=_auth(anna)).status_code == 404
++
++
++@pytest.mark.parametrize("method", ["get", "post"])
++def test_detail_and_join_without_token_401(client: TestClient, method: str):
++    anna = _register(client, "Анна")
++    lst = _create_list(client, anna)
++    headers = {} if method == "get" else {"Authorization": "Bearer unknown"}
++    if method == "get":
++        assert client.get(f"/api/lists/{lst['id']}").status_code == 401
++        assert client.get(f"/api/lists/{lst['id']}", headers=headers).status_code == 401
++    else:
++        assert client.post(f"/api/lists/{lst['id']}/join").status_code == 401
++        assert client.post(f"/api/lists/{lst['id']}/join", headers=headers).status_code == 401
++
++
++# --- User Story 3: FR-006 в смешанном сценарии — «Мои списки» ---
++
++
++def test_my_lists_mixed_created_and_joined_in_creation_order(client: TestClient):
++    anna = _register(client, "Анна")
++    bob = _register(client, "Боб")
++    # Чередование created/joined по rowid: A1(anna) → B1(bob) → A2(anna) → join A1(bob)
++    # → A3(anna) → join A2(bob). Порядок «Мои списки» — порядок создания списков (rowid): A1, B1, A2.
++    a1 = _create_list(client, anna, "A1")
++    b1 = _create_list(client, bob, "B1")
++    a2 = _create_list(client, anna, "A2")
++    assert client.post(f"/api/lists/{a1['id']}/join", headers=_auth(bob)).status_code == 200
++    a3 = _create_list(client, anna, "A3")
++    assert client.post(f"/api/lists/{a2['id']}/join", headers=_auth(bob)).status_code == 200
++    # У Анны: A1, A2, A3 — в порядке создания.
++    anna_lists = client.get("/api/lists", headers=_auth(anna))
++    assert anna_lists.status_code == 200
++    assert [item["title"] for item in anna_lists.json()] == ["A1", "A2", "A3"]
++    # У Боба: A1, B1, A2 — ровно его списки в порядке создания.
++    bob_lists = client.get("/api/lists", headers=_auth(bob))
++    assert bob_lists.status_code == 200
++    assert [item["id"] for item in bob_lists.json()] == [a1["id"], b1["id"], a2["id"]]
++
++
++def test_my_lists_excludes_unjoined_foreign_lists(client: TestClient):
++    anna = _register(client, "Анна")
++    bob = _register(client, "Боб")
++    carol = _register(client, "Кара")
++    _create_list(client, anna, "Список Анны")
++    _create_list(client, bob, "Список Боба")
++    # Кара не присоединялась — чужих списков в её ответе нет.
++    r = client.get("/api/lists", headers=_auth(carol))
++    assert r.status_code == 200
++    assert r.json() == []
++
++
++def test_my_lists_empty_no_errors(client: TestClient):
++    r = client.get("/api/lists", headers=_auth(_register(client, "Новичок")))
++    assert r.status_code == 200, r.text
++    assert r.json() == []
+\ No newline at end of file

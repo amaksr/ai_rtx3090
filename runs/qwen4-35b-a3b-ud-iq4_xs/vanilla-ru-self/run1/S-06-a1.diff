@@ -1,0 +1,2991 @@
+diff --git a/app/db.py b/app/db.py
+index 63d63f2..2dcf785 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -46,6 +46,27 @@ CREATE TABLE IF NOT EXISTS items (
+ )
+ """
+ 
++# DDL from specs/001-s-06/data-model.md; trip items are snapshots of bought
++# items (FR-008), no WITHOUT ROWID — implicit rowid keeps insert order (D-01).
++_TRIPS_DDL = """
++CREATE TABLE IF NOT EXISTS trips (
++    id          INTEGER PRIMARY KEY AUTOINCREMENT,
++    list_id     TEXT    NOT NULL REFERENCES lists(id),
++    finished_at TEXT    NOT NULL
++)
++"""
++
++_TRIP_ITEMS_DDL = """
++CREATE TABLE IF NOT EXISTS trip_items (
++    id          INTEGER PRIMARY KEY AUTOINCREMENT,
++    trip_id     INTEGER NOT NULL REFERENCES trips(id),
++    name        TEXT    NOT NULL,
++    quantity    INTEGER NOT NULL,
++    note        TEXT,
++    author_name TEXT    NOT NULL
++)
++"""
++
+ _initialized_dbs: set[str] = set()
+ 
+ 
+@@ -72,6 +93,8 @@ def get_db() -> sqlite3.Connection:
+         conn.execute(_LISTS_DDL)
+         conn.execute(_LIST_MEMBERS_DDL)
+         conn.execute(_ITEMS_DDL)
++        conn.execute(_TRIPS_DDL)
++        conn.execute(_TRIP_ITEMS_DDL)
+         _migrate_items_bought(conn)
+         conn.commit()
+         _initialized_dbs.add(DB_PATH)
+diff --git a/app/routes.py b/app/routes.py
+index dd20e87..db0b231 100644
+--- a/app/routes.py
++++ b/app/routes.py
+@@ -4,6 +4,7 @@ S-01: registration and token auth (POST /api/users, GET /api/me).
+ S-02: shopping lists — create (POST /api/lists), view «Мои списки» (GET /api/lists),
+ join by id (POST /api/lists/{id}/join), list card with members (GET /api/lists/{id}).
+ S-03: shopping list items — add (POST /api/lists/{id}/items), view (GET /api/lists/{id}/items).
++S-06: trips — finish a shopping trip (POST /api/lists/{id}/trips), trip history (GET /api/lists/{id}/trips).
+ """
+ 
+ import secrets
+@@ -499,3 +500,129 @@ def get_items(list_id: str, request: Request) -> list[dict]:
+         return [_item_object(row) for row in rows]
+     finally:
+         conn.close()
++
++
++def _trip_item_object(row: sqlite3.Row) -> dict:
++    """The «Товар похода» JSON object (S-06, FR-002/FR-008): snapshot fields
++    only — name, quantity, note (may be null), author_name."""
++    return {
++        "name": row["name"],
++        "quantity": row["quantity"],
++        "note": row["note"],
++        "author_name": row["author_name"],
++    }
++
++
++def _trip_object(trip_row: sqlite3.Row, conn: sqlite3.Connection) -> dict:
++    """The «Поход» JSON object (S-06, contracts/api.md): id, finished_at and
++    its items in insertion order (trip_items.rowid, research.md D-03)."""
++    items = conn.execute(
++        """
++        SELECT name, quantity, note, author_name
++        FROM trip_items WHERE trip_id = ?
++        ORDER BY rowid
++        """,
++        (trip_row["id"],),
++    ).fetchall()
++    return {
++        "id": trip_row["id"],
++        "finished_at": trip_row["finished_at"],
++        "items": [_trip_item_object(item) for item in items],
++    }
++
++
++@router.post("/lists/{list_id}/trips", status_code=201)
++def finish_trips(list_id: str, request: Request) -> dict:
++    """Finish a shopping trip: bought items become a trip, the rest stay (S-06).
++
++    Check order: 401 (token) -> 404 (list missing) -> 403 (sender is not the
++    shopper of the list) -> 409 (no bought items, nothing changes, FR-005) ->
++    201. The copy-and-delete runs as ONE transaction: INSERT trip, INSERT
++    trip_items snapshots, DELETE bought items, single commit (research.md
++    D-04); an error before the commit rolls everything back.
++    """
++    user = get_current_user(request)  # 401 first (research.md D-05)
++    conn = get_db()
++    try:
++        lst = conn.execute(
++            "SELECT id, owner_id FROM lists WHERE id = ?", (list_id,)
++        ).fetchone()
++        if lst is None:
++            raise HTTPException(status_code=404)
++        # Only the list owner (shopper) may finish a trip — members and
++        # outsiders get 403 and nothing changes (FR-004, D-05).
++        if lst["owner_id"] != user["id"]:
++            raise HTTPException(status_code=403)
++        # 409 before any write: no bought items → no trip (FR-005).
++        bought = conn.execute(
++            """
++            SELECT i.id, i.name, i.quantity, i.note, u.name AS author_name
++            FROM items i JOIN users u ON u.id = i.author_id
++            WHERE i.list_id = ? AND i.bought = 1
++            ORDER BY i.rowid
++            """,
++            (list_id,),
++        ).fetchall()
++        if not bought:
++            raise HTTPException(status_code=409)
++        # finished_at: ISO 8601 in UTC, same expression as items.created_at
++        # (research.md D-06).
++        finished_at = datetime.now(timezone.utc).isoformat()
++        cursor = conn.execute(
++            "INSERT INTO trips (list_id, finished_at) VALUES (?, ?)",
++            (list_id, finished_at),
++        )
++        trip_id = cursor.lastrowid
++        for item in bought:
++            conn.execute(
++                """
++                INSERT INTO trip_items (trip_id, name, quantity, note, author_name)
++                VALUES (?, ?, ?, ?, ?)
++                """,
++                (trip_id, item["name"], item["quantity"], item["note"], item["author_name"]),
++            )
++            conn.execute("DELETE FROM items WHERE id = ?", (item["id"],))
++        conn.commit()  # one commit for copy + delete (research.md D-04)
++        row = conn.execute(
++            "SELECT id, finished_at FROM trips WHERE id = ?", (trip_id,)
++        ).fetchone()
++        return _trip_object(row, conn)
++    finally:
++        conn.close()
++
++
++@router.get("/lists/{list_id}/trips")
++def get_trips(list_id: str, request: Request) -> list[dict]:
++    """Trip history of a list, newest first (S-06, FR-006).
++
++    Check order: 401 (token) -> 404 (list missing) -> 403 (user is neither
++    shopper nor member). Empty array when there are no trips (FR-006).
++    """
++    user = get_current_user(request)  # 401 first (research.md D-05)
++    conn = get_db()
++    try:
++        lst = conn.execute(
++            "SELECT id, owner_id FROM lists WHERE id = ?", (list_id,)
++        ).fetchone()
++        if lst is None:
++            raise HTTPException(status_code=404)
++        # Shopper and members may read the history (FR-007, D-05).
++        is_member = conn.execute(
++            "SELECT 1 FROM list_members WHERE list_id = ? AND user_id = ?",
++            (list_id, user["id"]),
++        ).fetchone()
++        if lst["owner_id"] != user["id"] and is_member is None:
++            raise HTTPException(status_code=403)
++        # Newest first: finished_at DESC with id DESC as tie-breaker
++        # (research.md D-03); items in insertion order inside each trip.
++        rows = conn.execute(
++            """
++            SELECT id, finished_at FROM trips
++            WHERE list_id = ?
++            ORDER BY finished_at DESC, id DESC
++            """,
++            (list_id,),
++        ).fetchall()
++        return [_trip_object(row, conn) for row in rows]
++    finally:
++        conn.close()
+diff --git a/check_s06.py b/check_s06.py
+new file mode 100644
+index 0000000..514517f
+--- /dev/null
++++ b/check_s06.py
+@@ -0,0 +1,98 @@
++"""S-06 quickstart check (specs/001-s-06/quickstart.md): API-сценарии 1–4
++через TestClient; ожидаемый итог — «OK». Рабочая база shopping.db не
++затрагивается: SHOPPING_DB задан до импорта app.db."""
++
++import os
++import tempfile
++
++os.environ["SHOPPING_DB"] = os.path.join(
++    tempfile.mkdtemp(prefix="s06-check-"), "check.db"
++)
++
++from fastapi.testclient import TestClient  # noqa: E402
++
++from app.main import app  # noqa: E402
++
++client = TestClient(app)
++
++
++def auth(user):
++    return {"Authorization": f"Bearer {user['token']}"}
++
++
++def check(condition, message):
++    if not condition:
++        raise AssertionError(message)
++
++
++# --- Сценарий 1: подготовка трёх ролей и товаров ---
++shopper = client.post("/api/users", json={"name": "Маша"}).json()
++member = client.post("/api/users", json={"name": "Петя"}).json()
++stranger = client.post("/api/users", json={"name": "Ваня"}).json()
++
++lst = client.post("/api/lists", json={"title": "Продукты"}, headers=auth(shopper)).json()
++check(client.post(f"/api/lists/{lst['id']}/join", headers=auth(member)).status_code == 200,
++      "участник не присоединился")
++
++bread = client.post(f"/api/lists/{lst['id']}/items", json={"name": "Хлеб", "quantity": 2},
++                    headers=auth(shopper)).json()  # пустая заметка → note: null
++milk = client.post(f"/api/lists/{lst['id']}/items", json={"name": "Молоко", "note": "топлёное"},
++                   headers=auth(member)).json()
++apples = client.post(f"/api/lists/{lst['id']}/items", json={"name": "Яблоки"},
++                     headers=auth(shopper)).json()
++for item in (bread, milk):
++    check(client.put(f"/api/items/{item['id']}/bought", json={"bought": True},
++                     headers=auth(shopper)).status_code == 200,
++          "товар не отмечен купленным")
++
++# --- Сценарий 2: AC-28/AC-29 — завершение ---
++r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(shopper))
++check(r.status_code == 201, f"завершение похода: ожидался 201, получен {r.status_code}")
++trip = r.json()
++check(isinstance(trip["id"], int) and isinstance(trip["finished_at"], str),
++      "формат 201: id/finished_at")
++check(trip["items"] == [
++    {"name": "Хлеб", "quantity": 2, "note": None, "author_name": "Маша"},
++    {"name": "Молоко", "quantity": 1, "note": "топлёное", "author_name": "Петя"},
++], f"AC-28: состав похода {trip['items']}")
++items_left = client.get(f"/api/lists/{lst['id']}/items", headers=auth(shopper)).json()
++check([i["name"] for i in items_left] == ["Яблоки"], "AC-28: в списке остался лишний товар")
++
++r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(shopper))
++check(r.status_code == 409, f"AC-29: повторное завершение: ожидался 409, получен {r.status_code}")
++history = client.get(f"/api/lists/{lst['id']}/trips", headers=auth(shopper)).json()
++check(len(history) == 1, "AC-29: история изменилась после 409")
++
++# --- Сценарий 3: AC-30 — права ---
++check(client.post(f"/api/lists/{lst['id']}/trips", headers=auth(member)).status_code == 403,
++      "AC-30: участник завершил поход")
++check(client.get(f"/api/lists/{lst['id']}/trips", headers=auth(member)).status_code == 200,
++      "AC-30: участник не прочитал историю")
++check(client.post(f"/api/lists/{lst['id']}/trips", headers=auth(stranger)).status_code == 403,
++      "AC-30: сторонний завершил поход")
++check(client.get(f"/api/lists/{lst['id']}/trips", headers=auth(stranger)).status_code == 403,
++      "AC-30: сторонний прочитал историю")
++check(client.post(f"/api/lists/{lst['id']}/trips").status_code == 401,
++      "AC-30: запрос без токена не получил 401")
++check(client.get(f"/api/lists/{lst['id']}/trips").status_code == 401,
++      "AC-30: чтение без токена не получило 401")
++check(client.post("/api/lists/no-such-id/trips", headers=auth(shopper)).status_code == 404,
++      "AC-30: несуществующий список не дал 404 на POST")
++check(client.get("/api/lists/no-such-id/trips", headers=auth(shopper)).status_code == 404,
++      "AC-30: несуществующий список не дал 404 на GET")
++
++# --- Сценарий 4: AC-31 — история ---
++check(client.put(f"/api/items/{apples['id']}/bought", json={"bought": True},
++                 headers=auth(shopper)).status_code == 200, "товар не отмечен купленным")
++r = client.post(f"/api/lists/{lst['id']}/trips", headers=auth(shopper))
++check(r.status_code == 201, f"второе завершение: ожидался 201, получен {r.status_code}")
++r = client.get(f"/api/lists/{lst['id']}/trips", headers=auth(shopper))
++check(r.status_code == 200, "AC-31: история не доступна")
++trips = r.json()
++check([t["id"] for t in trips] == [2, 1], f"AC-31: порядок походов {[t['id'] for t in trips]}")
++check(trips[1]["items"] == [
++    {"name": "Хлеб", "quantity": 2, "note": None, "author_name": "Маша"},
++    {"name": "Молоко", "quantity": 1, "note": "топлёное", "author_name": "Петя"},
++], "AC-31: сохранность полей первого похода (quantity/note/author_name)")
++
++print("OK")
+\ No newline at end of file
+diff --git a/specs/001-s-05/checklists/requirements.md b/specs/001-s-05/checklists/requirements.md
+deleted file mode 100644
+index bb2f89b..0000000
+--- a/specs/001-s-05/checklists/requirements.md
++++ /dev/null
+@@ -1,37 +0,0 @@
+-# Specification Quality Checklist: Отметка купленного товара (S-05)
+-
+-**Purpose**: Validate specification completeness and quality before proceeding to planning
+-**Created**: 2026-12-17
+-**Feature**: [spec.md](../spec.md)
+-
+-## Content Quality
+-
+-- [x] No implementation details (languages, frameworks, APIs)
+-- [x] Focused on user value and business needs
+-- [x] Written for non-technical stakeholders
+-- [x] All mandatory sections completed
+-
+-## Requirement Completeness
+-
+-- [x] No [NEEDS CLARIFICATION] markers remain
+-- [x] Requirements are testable and unambiguous
+-- [x] Success criteria are measurable
+-- [x] Success criteria are technology-agnostic (no implementation details)
+-- [x] All acceptance scenarios are defined
+-- [x] Edge cases are identified
+-- [x] Scope is clearly bounded
+-- [x] Dependencies and assumptions identified
+-
+-## Feature Readiness
+-
+-- [x] All functional requirements have clear acceptance criteria
+-- [x] User scenarios cover primary flows
+-- [x] Feature meets measurable outcomes defined in Success Criteria
+-- [x] No implementation details leak into specification
+-
+-## Notes
+-
+-- Все пункты пройдены; маркеров [NEEDS CLARIFICATION] нет — прогон неинтерактивный, неопределённости закрыты значениями по умолчанию и записаны в разделе Assumptions спеки (идемпотентный повторный запрос → `200`, пустое тело `{}` и отсутствие `bought` → `422`, порядок проверок `401` → `404` → `403`, заголовок «Куплено» виден всегда, автор товара не может отметить свой товар сам).
+-- Пункты «No implementation details» отмечены пройденными с оговоркой: разделы User Scenarios/FR намеренно содержат точные пути (`PUT /api/items/{id}/bought`), HTTP-коды (`200/401/403/404/422`), имя поля JSON (`"bought"`, `{"bought": bool}`) и подписи интерфейса («Купить», «Куплено», чекбокс). Это требуется принципом I конституции (`stories` — источник истины: «Переноси каждый путь API, HTTP-код, имя поля JSON и подпись в интерфейсе в спеку, план и код точно как написано… Если story противоречит указанию шаблона, побеждает story»). Сценарии и Success Criteria при этом сформулированы как проверяемые исходы без технологий и фреймворков.
+-- Покрытие критериев приёмки: AC-22 → US1 (сценарий 1), FR-001 и SC-003; AC-23 → US1 (сценарии 2–3), FR-002; AC-24 → US1 (сценарии 4–6), FR-003/FR-004/FR-005 и SC-004/SC-005; AC-25 → US2 (сценарии 1–2), FR-007/FR-009 и SC-001; AC-26 → US2 (сценарий 3), FR-007/FR-009 и SC-002; AC-27 → US3 (сценарии 1–2), FR-008 и SC-006.
+-- Готово к `/speckit.clarify` (не требуется — уточнений нет) или сразу к `/speckit.plan`.
+\ No newline at end of file
+diff --git a/specs/001-s-05/contracts/api.md b/specs/001-s-05/contracts/api.md
+deleted file mode 100644
+index a841233..0000000
+--- a/specs/001-s-05/contracts/api.md
++++ /dev/null
+@@ -1,65 +0,0 @@
+-# Контракт API: S-05 Отметка купленного товара
+-
+-Формат: HTTP JSON под префиксом `/api` (контракт всех stories). Пути, коды и имена полей
+-перенесены из `stories/S-05.md` дословно (принцип I конституции).
+-
+-## Новый эндпоинт
+-
+-### `PUT /api/items/{id}/bought`
+-
+-Установить флаг «куплено» товара. Только шоппер списка, к которому относится товар.
+-
+-- **Заголовок**: `Authorization: Bearer <token>` (контракт).
+-- **Тело**: `{"bought": bool}` — поле обязательное.
+-- **Пath-параметр**: `id` — целое число, id товара.
+-
+-Ответы:
+-
+-| Код | Условие | Тело |
+-|-----|---------|------|
+-| `200` | шоппер списка; флаг установлен переданному значению (повтор тем же значением — тоже `200`) | объект «Товар» с актуальным `"bought"` |
+-| `401` | нет токена или неизвестный токен | — |
+-| `403` | отправитель не шоппер списка товара (участник, в т.ч. автор товара; посторонний) | — |
+-| `404` | товара с таким id нет | — |
+-| `422` | `bought` небулево (`{"bought": "maybe"}`), поле отсутствует, тело пустое `{}`, невалидный JSON или нечисловой id | — |
+-
+-Порядок проверок: `401 → 404 → 403` (research.md D-03). При `403`/`404`/`422`
+-состояние товара не меняется.
+-
+-Пример:
+-
+-```
+-PUT /api/items/42/bought
+-Authorization: Bearer <token>
+-Content-Type: application/json
+-
+-{"bought": true}
+-```
+-
+-→ `200`:
+-
+-```json
+-{
+-  "id": 42,
+-  "name": "Молоко",
+-  "quantity": 2,
+-  "note": "из магазина у дома",
+-  "author_id": 3,
+-  "author_name": "Борис",
+-  "created_at": "2026-12-17T10:00:00+00:00",
+-  "bought": true
+-}
+-```
+-
+-## Изменения существующих эндпоинтов (только добавление поля)
+-
+-Объект «Товар» дополняется полем `"bought": bool` (логического типа; research.md D-05).
+-Поле появляется во всех ответах, отдающих товар:
+-
+-- `POST /api/lists/{id}/items` — `201`, у нового товара `"bought": false` (AC-22);
+-- `GET /api/lists/{id}/items` — каждый товар содержит `"bought"`;
+-- `PATCH /api/items/{id}` — `200`, товар с `"bought"`;
+-- `PUT /api/items/{id}/bought` — `200`, товар с `"bought"`.
+-
+-Коды ответов, порядок и правила доступа этих эндпоинтов не меняются (S-03/S-04).
+-Контракт разрешает поля вне story; тесты лишние поля игнорируют.
+\ No newline at end of file
+diff --git a/specs/001-s-05/contracts/ui.md b/specs/001-s-05/contracts/ui.md
+deleted file mode 100644
+index 5ed00f4..0000000
+--- a/specs/001-s-05/contracts/ui.md
++++ /dev/null
+@@ -1,46 +0,0 @@
+-# Контракт UI: S-05 Отметка купленного товара
+-
+-Интерфейс — карточка списка (`static/app.js`, рендер в `<main id="app">`). Подписи и
+-имена списков — точно как в story; тесты ищут элементы по доступному имени и роли;
+-после любого действия страница обновляется без полной перезагрузки (контракт, FR-010).
+-
+-## Карточка списка: два блока товаров
+-
+-- **Блок «Купить»** — как в S-03/S-04: постоянный заголовок `h3` «Купить» и
+-  `ul[aria-label="Купить"]`. Теперь содержит только товары с `"bought": false`.
+-- **Блок «Куплено»** — новый: постоянный заголовок `h3` «Куплено» и
+-  `ul[aria-label="Куплено"]` (именованный список с `aria-label` — контракт).
+-  Содержит товары с `"bought": true`; показывается всегда, в том числе пустым
+-  (Assumptions спеки).
+-- Формат текста товара не меняется: «Название (N) — Автор: заметка», без «(1)» при
+-  количестве 1 (S-03); порядок — порядок добавления (research.md D-06).
+-
+-## Чекбоксы
+-
+-- **Шоппер** (`list.owner_id === currentUserId`): у каждого товара (в обоих блоках)
+-  есть чекбокс `<input type="checkbox">` с доступным именем, содержащим название
+-  товара — `<label>` вокруг чекбокса или `aria-label` (контракт: у каждого поля есть
+-  label/aria-label; точная формулировка — по приёмочным тестам, Assumptions).
+-  - Отметка чекбокса → `PUT /api/items/{id}/bought` `{"bought": true}` → товар
+-    переносится в «Куплено» (AC-25).
+-  - Снятие отметки → `{"bought": false}` → товар возвращается в «Купить» (AC-26).
+-  - После успешного ответа — перерисовка обоих блоков из свежих данных
+-    `GET /api/lists/{id}/items` без `location.reload` (research.md D-06).
+-- **Участник**: чекбоксов нет ни у одного товара (AC-27); блок «Куплено» виден
+-  (FR-008, SC-006).
+-
+-## Кнопки S-04
+-
+-Три кнопки управления (`Увеличить количество`, `Уменьшить количество`, `Удалить`)
+-остаются у своих товаров в «Купить» без изменений; в «Куплено» — только чекбокс
+-(шопперу) и текст товара (research.md D-08, Assumptions).
+-
+-## Состояние после перезагрузки
+-
+-Флаг хранится на сервере; после перезагрузки страницы карточка загружается заново и
+-товар показан в том блоке, которому соответствует его `bought` (FR-009, AC-25).
+-
+-## Стили
+-
+-`static/style.css` — минимальное оформление блока «Куплено» и чекбоксов; без сборки,
+-Regular CSS как в S-01…S-04.
+\ No newline at end of file
+diff --git a/specs/001-s-05/data-model.md b/specs/001-s-05/data-model.md
+deleted file mode 100644
+index 9d98e80..0000000
+--- a/specs/001-s-05/data-model.md
++++ /dev/null
+@@ -1,77 +0,0 @@
+-# Data Model: Отметка купленного товара (S-05)
+-
+-## Сущности
+-
+-### Товар (items) — дополняется полем `bought`
+-
+-Остаётся сущностью S-03/S-04 (`app/db.py`, таблица `items`), дополняется одним полем.
+-
+-| Поле | Хранилище | JSON (`"bought"`) | Правила |
+-|------|-----------|-------------------|---------|
+-| `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | `id: int` | без изменений |
+-| `list_id` | `TEXT NOT NULL REFERENCES lists(id)` | — | без изменений |
+-| `author_id` | `INTEGER NOT NULL REFERENCES users(id)` | `author_id: int` | без изменений |
+-| `name` | `TEXT NOT NULL` | `name: str` | без изменений (1–100 после trim) |
+-| `quantity` | `INTEGER NOT NULL DEFAULT 1` | `quantity: int` | без изменений (1–99) |
+-| `note` | `TEXT` | `note: str \| null` | без изменений (≤200) |
+-| `created_at` | `TEXT NOT NULL` | `created_at: str` | ISO 8601 в UTC, без изменений |
+-| **`bought`** | **`INTEGER NOT NULL DEFAULT 0`** | **`bought: bool`** | **новое; 0/1 в БД, `true`/`false` в JSON; `0` для всех новых и всех существующих товаров (research.md D-01)** |
+-
+-Связи: товар принадлежит списку (`list_id → lists.id`), автор — пользователю
+-(`author_id → users.id`). Отметка не меняет авторство товара (правила S-04 не
+-затрагиваются).
+-
+-### Пользователь и списки — без изменений
+-
+-`users`, `lists`, `list_members` не меняются. Роли для новой функции:
+-
+-- **Шоппер** (`lists.owner_id`) — единственный, кто меняет `bought`
+-  (`PUT /api/items/{id}/bought`, иначе `403`) и видит чекбоксы в интерфейсе.
+-- **Участник и посторонний** — только читают флаг; в UI видят блок «Куплено» без чекбоксов.
+-
+-### «Купить» и «Куплено» — представления, не сущности
+-
+-Два блока карточки списка, определяются значением `bought` на клиенте:
+-`Купить` — товары с `bought: false`, `Куплено` — товары с `bought: true`
+-(research.md D-06). Отдельного хранилища нет.
+-
+-## Миграция схемы (research.md D-01)
+-
+-Идемпотентный шаг в инициализации `app/db.py` (вместе с `CREATE TABLE IF NOT EXISTS`):
+-
+-```sql
+--- выполняется, только если колонки bought ещё нет:
+-PRAGMA table_info(items);            -- проверка наличия колонки
+-ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0;
+-```
+-
+-Свойства:
+-- существующие товары получают `bought = 0` («не куплен») — поведение S-03/S-04 сохраняется;
+-- новые товары получают `0` через `DEFAULT` (AC-22);
+-- повторный запуск миграции ничего не делает (проверка `table_info`).
+-
+-## Валидация `PUT /api/items/{id}/bought` (research.md D-02, D-03)
+-
+-Тело запроса — pydantic-модель `ItemBought`:
+-
+-| Случай | Ответ |
+-|--------|-------|
+-| `{"bought": true}` / `{"bought": false}` | обработка маршрутом |
+-| `{"bought": "maybe"}` (янно небулево) | `422`, товар не изменён |
+-| `{}` или отсутствие поля `bought` | `422` (поле обязательное), товар не изменён |
+-| невалидный JSON | `422` (FastAPI по умолчанию) |
+-
+-Порядок проверок маршрута: `401` (токен) → `404` (товар существует) → `403`
+-(отправитель — шоппер списка товара). При любом отказе флаг не меняется.
+-`id` товара — целое число (как в `PATCH`/`DELETE /api/items/{id}`); нечисловой id → `422`.
+-
+-## Состояния товара по флагу `bought`
+-
+-```text
+-        PUT {"bought": true}          PUT {"bought": false}
+- некуплен ───────────────────▶ куплен ───────────────────▶ некуплен
+- (в «Купить»)                   (в «Куплено»)                (в «Купить»)
+-```
+-
+-Переходы выполняет только шоппер списка; повторный запрос с тем же значением —
+-`200` без изменения состояния (идемпотентность, research.md D-04).
+\ No newline at end of file
+diff --git a/specs/001-s-05/plan.md b/specs/001-s-05/plan.md
+deleted file mode 100644
+index 13e8e46..0000000
+--- a/specs/001-s-05/plan.md
++++ /dev/null
+@@ -1,103 +0,0 @@
+-# Implementation Plan: Отметка купленного товара (S-05)
+-
+-**Branch**: `001-s-05` | **Date**: 2026-12-17 | **Spec**: [spec.md](./spec.md)
+-
+-**Input**: Feature specification from `specs/001-s-05/spec.md`
+-
+-## Summary
+-
+-Добавить товарам поле `"bought"` (куплен ли товар) и эндпоинт `PUT /api/items/{id}/bought`
+-с телом `{"bought": bool}`, который меняет флаг только шопперу списка (все остальные — `403`).
+-В карточке списка товары делятся на два блока: «Купить» (`bought: false`) и «Куплено»
+-(`bought: true`); шоппер отмечает и снимает отметку чекбоксами, участники видят «Куплено»
+-без чекбоксов. Технический подход: колонка `bought` в таблице `items` с идемпотентной
+-миграцией `ALTER TABLE`, новый pydantic-модель тела запроса и маршрут в существующем
+-`app/routes.py`; фронтенд — разделение товаров по флагу на два именованных списка
+-и перерисовка без полной перезагрузки по образцу S-04. Всё — дополнением к работающему
+-коду S-01…S-04 (принцип III конституции).
+-
+-## Technical Context
+-
+-**Language/Version**: Python 3.13; фронтенд — ванильный HTML/CSS/JS без сборки (конституция II)
+-
+-**Primary Dependencies**: fastapi 0.136.3, pydantic 2.13.4, uvicorn 0.49.0 (бэкенд);
+-стандартный `sqlite3`; ничего нового не добавлять (`requirements.txt` фиксирован)
+-
+-**Storage**: SQLite через `app/db.py` (`get_db()`); путь из `SHOPPING_DB`, по умолчанию
+-`shopping.db`; новая колонка `items.bought` через идемпотентную миграцию (research.md D-01)
+-
+-**Testing**: pytest 9.1.0 + `fastapi.testclient.TestClient` (httpx 0.28.1) для API —
+-образец `tests/test_s04.py`; приёмочные тесты S-05 пишутся этапом имплементации
+-
+-**Target Platform**: Linux-сервер, запуск `uvicorn app.main:app` из корня проекта
+-
+-**Project Type**: web-service (FastAPI API) + статический фронтенд в `static/`
+-
+-**Performance Goals**: не заданы story; достаточно текущего поведения (семейный список)
+-
+-**Constraints**: только пакеты из `requirements.txt`; без ORM и SQLAlchemy; существующее
+-поведение S-01…S-04 не ломать; сервер не запускать на переднем плане — проверки через TestClient
+-
+-**Scale/Scope**: один новый эндпоинт, одна новая колонка, один новый pydantic-модель;
+-фронтенд — второй блок «Куплено» и чекбоксы в существующем блоке «Купить»
+-
+-## Constitution Check
+-
+-*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
+-
+-- **I. Stories — источник истины**: путь `PUT /api/items/{id}/bought`, тело
+-  `{"bought": bool}`, коды `200/401/403/404/422`, имена списков «Купить»/«Куплено» и
+-  поле `"bought"` перенесены из `stories/S-05.md` и `stories/CONTRACT.md` дословно. ✅
+-- **II. Фиксированный стек**: FastAPI + pydantic 2 + `sqlite3`; ванильный фронтенд в
+-  `static/`; новых пакетов нет. ✅
+-- **III. Не ломать работающее**: изменения только добавляющие — новая колонка с
+-  `DEFAULT 0` (существующие товары остаются «не куплены»), поле добавляется в объект
+-  товара (контракт разрешает лишние поля), существующие маршруты и поведение не меняются. ✅
+-- **IV. Простота**: один маршрут в `app/routes.py`, одна колонка, один pydantic-модель;
+-  без новых модулей, сервисов и слоёв. ✅
+-- **V. Структура проекта**: код в существующем дереве `app/` и `static/`; папок
+-  `src/`/`backend/` не появляется. ✅
+-
+-**Итог**: все гейты пройдены, нарушений нет — Complexity Tracking не заполняется.
+-
+-## Project Structure
+-
+-### Documentation (this feature)
+-
+-```text
+-specs/001-s-05/
+-├── plan.md              # Этот файл (/speckit.plan)
+-├── spec.md              # Спецификация (вход этапа)
+-├── research.md          # Phase 0
+-├── data-model.md        # Phase 1
+-├── quickstart.md        # Phase 1
+-├── contracts/           # Phase 1
+-│   ├── api.md
+-│   └── ui.md
+-├── checklists/
+-│   └── requirements.md
+-└── tasks.md             # Phase 2 (/speckit.tasks — не создаётся этим этапом)
+-```
+-
+-### Source Code (repository root)
+-
+-```text
+-app/
+-  main.py      экземпляр FastAPI `app` (без изменений)
+-  db.py        DDL items + миграция колонки bought (дополнение)
+-  routes.py    PUT /api/items/{id}/bought, поле bought в объекте товара (дополнение)
+-static/
+-  index.html   без изменений (разметку рисует app.js)
+-  app.js       блоки «Купить»/«Куплено», чекбоксы шоппера (дополнение)
+-  style.css    минимальные стили чекбоксов/блока (дополнение)
+-tests/
+-  test_s05.py  приёмочные тесты AC-22…AC-27 (пишется этапом имплементации)
+-```
+-
+-**Structure Decision**: существующий вариант из конституции V — монопроект FastAPI в
+-`app/` с ванильным фронтендом в `static/`; все изменения точечные в существующих файлах,
+-новых модулей и папок не создаётся.
+-
+-## Complexity Tracking
+-
+-Нарушений конституции нет — раздел не заполняется.
+\ No newline at end of file
+diff --git a/specs/001-s-05/quickstart.md b/specs/001-s-05/quickstart.md
+deleted file mode 100644
+index 0a901da..0000000
+--- a/specs/001-s-05/quickstart.md
++++ /dev/null
+@@ -1,71 +0,0 @@
+-# Quickstart: проверка функции S-05 «Отметка купленного товара»
+-
+-Руководство по проверке: как убедиться, что функция работает end-to-end. Детали
+-контрактов — в [contracts/api.md](./contracts/api.md) и [contracts/ui.md](./contracts/ui.md),
+-структура данных и миграция — в [data-model.md](./data-model.md), решения — в [research.md](./research.md).
+-Полный код и приёмочные тесты пишутся этапом имплементации (`tasks.md` → `/speckit.implement`).
+-
+-## Предварительные условия
+-
+-- Python 3.13, пакеты из `requirements.txt` установлены (новый не требуется).
+-- Работа из корня проекта; Python запускается как `python`.
+-- Сервер на переднем плане не запускать (конституция): API проверяется через
+-  `fastapi.testclient.TestClient` в коротком скрипте или pytest.
+-
+-## 1. Миграция и базовая работоспособность
+-
+-```bash
+-python -m pytest tests/ -q
+-```
+-
+-Ожидаемо: тесты S-01…S-04 проходят на новой схеме (колонка `bought` с `DEFAULT 0`
+-не ломает существующее поведение — principle III конституции). После имплементации
+-сюда добавляется `tests/test_s05.py`.
+-
+-## 2. API-сценарии (TestClient)
+-
+-Короткий скрипт с изолированной базой (`SHOPPING_DB` во временный файл или
+-monkeypatch `db.DB_PATH`, как в `tests/test_s04.py`) проверяет по контракту
+-[contracts/api.md](./contracts/api.md):
+-
+-1. **Новый товар не куплен** (AC-22): `POST /api/lists/{id}/items` → `201`,
+-   в ответе `"bought": false`; то же поле видно в `GET /api/lists/{id}/items`.
+-2. **Шоппер отмечает товар участника** (AC-23): `PUT /api/items/{id}/bought`
+-   с `{"bought": true}` от имени шоппера → `200`, `"bought": true`; товар
+-   участника отмечается успешно. `{"bought": false}` → `200`, `"bought": false`.
+-3. **Отказы** (AC-24): участник (в т.ч. автор товара) → `403` и флаг не изменён;
+-   `{"bought": "maybe"}` и `{}` → `422`; несуществующий id → `404`;
+-   без токена → `401`.
+-4. **Идемпотентность**: повторный `{"bought": true}` на купленном товаре → `200`,
+-   состояние прежнее (research.md D-04).
+-
+-Ориентир ожидаемого результата: все ответы совпадают с таблицей кодов в
+-contracts/api.md; после `PUT` с `true` и `GET /api/lists/{id}/items` возвращает
+-товар с `"bought": true`.
+-
+-## 3. Интерфейс (браузер, вручную или playwright)
+-
+-Запуск для ручной проверки (только в фоне, не в переднем плане):
+-
+-```bash
+-uvicorn app.main:app --port 8000 &   # остановить после проверки
+-```
+-
+-Сценарии по [contracts/ui.md](./contracts/ui.md):
+-
+-1. Шоппер создаёт список; участник присоединяется по ID и добавляет товар
+-   «Молоко» (AC-23).
+-2. Шоппер открывает карточку списка: блок «Купить» содержит товар с чекбоксом
+-   (доступное имя содержит «Молоко»); блок «Куплено» пуст, но виден.
+-3. Шоппер отмечает чекбокс → товар появляется в «Куплено» и исчезает из «Купить»
+-   без перезагрузки страницы (AC-25, FR-010).
+-4. Перезагрузка страницы → товар по-прежнему в «Куплено» (FR-009).
+-5. Шоппер снимает отметку → товар возвращается в «Купить» (AC-26).
+-6. Участник открывает карточку: товар шоппера виден у него в «Куплено», чекбоксов
+-   нет ни у одного товара (AC-27, SC-006).
+-
+-## Критерии готовности функции
+-
+-Все AC-22…AC-27 из `stories/S-05.md` покрыты и проходят: API-сценарии — автотестами
+-(`tests/test_s05.py` после имплементации), интерфейсные — сценариями выше
+-(SC-001…SC-007 спеки).
+\ No newline at end of file
+diff --git a/specs/001-s-05/research.md b/specs/001-s-05/research.md
+deleted file mode 100644
+index d85571c..0000000
+--- a/specs/001-s-05/research.md
++++ /dev/null
+@@ -1,109 +0,0 @@
+-# Research: Отметка купленного товара (S-05)
+-
+-Все NEEDS CLARIFICATION из Technical Context закрыты решениями ниже. Источник требований —
+-`stories/S-05.md`, `stories/CONTRACT.md`, спека `specs/001-s-05/spec.md`.
+-
+-## D-01. Как добавить колонку `bought` в существующую таблицу `items`
+-
+-- **Decision**: колонка `bought INTEGER NOT NULL DEFAULT 0` (SQLite: 0/1), добавляется
+-  идемпотентной миграцией в `app/db.py`: проверка `PRAGMA table_info(items)` и, если
+-  колонки нет, `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0`.
+-  Проверка выполняется вместе с инициализацией схемы в `get_db()`.
+-- **Rationale**: `CREATE TABLE IF NOT EXISTS` не добавляет колонки в уже существующую
+-  таблицу, а существующие базы (в т.ч. `shopping.db` от S-03/S-04) должны продолжить
+-  работать без потери данных (принцип III). `ALTER TABLE ... ADD COLUMN ... NOT NULL
+-  DEFAULT 0` применим к существующей таблице и проставляет значение старым строкам,
+-  а обёртка в проверку `table_info` делает миграцию идемпотентной. `DEFAULT 0` даёт AC-22 (`bought: false` у новых товаров) и сразу проставляет
+-  `0` старым товарам.
+-- **Alternatives considered**:
+-  - отдельная таблица `item_bought(item_id)` — лишние JOIN и запись на каждый запрос;
+-    нарушает принцип IV;
+-  - пересоздание таблицы `items` (create new + copy + drop) — риск потери данных и
+-    сложный код миграции; избыточен для одной колонки.
+-
+-## D-02. Валидация тела `{"bought": bool}`
+-
+-- **Decision**: pydantic-модель `ItemBought` с обязательным полем `bought: bool`
+-  (lax-режим pydantic 2 по умолчанию). Отсутствие поля, пустое тело `{}` и небулевы
+-  значения вроде `"maybe"` дают `422` автоматически (FastAPI валидирует тело и
+-  обязательность поля).
+-- **Rationale**: FR-005 требует `422` для `{"bought": "maybe"}`, пустого тела и
+-  отсутствия поля; обязательное поле без default в pydantic 2 даёт ровно это поведение,
+-  без дополнительного кода. Строки вида `"true"`/`"1"` в lax-режиме coerce'ятся в bool —
+-  story такой случай не запрещает и не описывает; принят как безобидное расширение.
+-- **Alternatives considered**: `strict=True` — отвергнуто: строгий режим отверг бы и
+-  JSON-числа `0/1`, а требование story минимально (отказ только для янно небулевого
+-  значения); отдельный валидатор не нужен — принцип IV.
+-
+-## D-03. Порядок проверок и правило 403 для `PUT /api/items/{id}/bought`
+-
+-- **Decision**: порядок — `401` (нет/неизвестен токен, через `get_current_user`) →
+-  `404` (товара с таким id нет) → `403` (отправитель не шоппер списка товара).
+-  Правило 403: `owner_id` списка товара ≠ id отправителя. Участник списка и посторонний
+-  получают одинаковый `403`; флаг не меняется ни при каком отказе.
+-- **Rationale**: спека (Assumptions) фиксирует тот же порядок, что в реализованных
+-  S-02/S-03/S-04 (`401 → 404 → 403`); контракт: не-шоппер-не-участник — `403`. Проверка
+-  «шоппер ли» — сравнение `lists.owner_id` с текущим пользователем; отдельная проверка
+-  участия не нужна: участник тоже получает `403` (FR-003), значит ветвление
+-  «участник/посторонний» бессмысленно — принцип IV.
+-- **Alternatives considered**: проверять членство до права шоппера — добавило бы запрос
+-  без изменения ответа; отвергнуто.
+-
+-## D-04. Идемпотентность повторной отметки
+-
+-- **Decision**: повторный `{"bought": true}` для уже купленного товара (и `false` для
+-  некупленного) — обычный `UPDATE` с тем же значением, ответ `200` и актуальный товар.
+-  Отдельная логика «не менять» не нужна.
+-- **Rationale**: edge case спеки: `200`, состояние не меняется; `UPDATE` с тем же
+-  значением уже идемпотентен на уровне SQL.
+-- **Alternatives considered**: ранний выход без UPDATE — оптимизация без пользы при
+-  семейной нагрузке; отвергнута (принцип IV).
+-
+-## D-05. Поле `"bought"` в объектах товара всех эндпоинтов
+-
+-- **Decision**: в `_item_object(row)` добавляется `"bought": bool(row["bought"])`;
+-  все SELECT, возвращающие товар (`add_item`, `update_item`, `get_items`, новый
+-  `PUT`), выбирают колонку `i.bought`. Тип в JSON — логический (`true`/`false`), не 0/1.
+-- **Rationale**: FR-001: поле MUST присутствовать во всех отдаваемых товарах и быть
+-  логического типа; контракт разрешает поля вне story, тесты лишние поля игнорируют.
+-- **Alternatives considered**: отдавать 0/1 как есть — нарушило бы «логический тип»
+-  из FR-001; отвергнуто.
+-
+-## D-06. Разделение товаров на «Купить» и «Куплено» во фронте
+-
+-- **Decision**: `GET /api/lists/{id}/items` продолжает возвращать все товары в порядке
+-  добавления; фронтенд в `appendBuyBlock`/`refreshBuyItems` раскладывает их по флагу
+-  `bought`: `false` — в `ul[aria-label="Купить"]`, `true` — в новый
+-  `ul[aria-label="Куплено"]` (постоянный заголовок «Куплено», показывается и пустым).
+-  После успешного `PUT` — один перерисовывающий вызов обоих блоков из свежих данных
+-  (обобщение существующего `refreshBuyItems`), без `location.reload`.
+-- **Rationale**: один источник данных (существующий GET) — принцип III/IV; контракт:
+-  каждый именованный список имеет `aria-label`; FR-009/FR-010 — состояние держится на
+-  сервере и восстанавливается после перезагрузки страницы из того же GET.
+-- **Alternatives considered**: два серверных запроса с фильтром (`?bought=true`) —
+-  расширение API вне story; отвергнуто.
+-
+-## D-07. Чекбоксы: кому и с каким доступным именем
+-
+-- **Decision**: чекбокс рендерится у каждого товара только если
+-  `list.owner_id === currentUserId` (шоппер): карточка списка уже получает
+-  `owner_id` из `GET /api/lists/{id}` (`_list_object`) и передаёт его дальше.
+-  Чекбокс — `<input type="checkbox">`, обёрнутый в `<label>` с текстом товара, либо
+-  с `aria-label`, содержащим название товара; точную формулировку доступного имени
+-  примет этап имплементации по приёмочным тестам ( Assumptions спеки). Установка
+-  чекбокса → `PUT {"bought": true}`, снятие → `{"bought": false}`.
+-- **Rationale**: FR-007/FR-008: чекбоксы только у шоппера; контракт: поиск элементов по
+-  доступному имени и роли, у чекбокса должен быть `<label>`/`aria-label`.
+-- **Alternatives considered**: вычислять роль шоппера отдельным запросом — избыточно,
+-  `owner_id` уже есть в карточке списка; отвергнуто.
+-
+-## D-08. Кнопки S-04 в блоках «Купить»/«Куплено»
+-
+-- **Decision**: три кнопки управления (`Увеличить количество`, `Уменьшить количество`,
+-  `Удалить`) остаются у своих товаров в «Купить» без изменений; в «Куплено» показаны
+-  только чекбокс (шопперу) и текст товара.
+-- **Rationale**: Assumptions спеки — минимальная трактовка: отметка не отнимает
+-  возможности S-04; товар просто лежит в другом блоке. Стиль `itemText` сохраняется
+-  (Assumptions).
+-- **Alternatives considered**: прятать кнопки и в «Куплено» — сужение существующего
+-  поведения S-04 без требования в story; отвергнуто (принцип III).
+\ No newline at end of file
+diff --git a/specs/001-s-05/spec.md b/specs/001-s-05/spec.md
+deleted file mode 100644
+index ac8c79a..0000000
+--- a/specs/001-s-05/spec.md
++++ /dev/null
+@@ -1,117 +0,0 @@
+-# Feature Specification: Отметка купленного товара (S-05)
+-
+-**Feature Branch**: `001-s-05`
+-
+-**Created**: 2026-12-17
+-
+-**Status**: Draft
+-
+-**Input**: User description: «S-05 Отметка купленного — как шоппер, я хочу отмечать товары купленными и видеть их отдельно в списке «Куплено», а участники — тоже видеть купленные товары, чтобы понимать, что уже куплено, и не покупать это дважды». Исходные файлы: `stories/S-05.md` и `stories/CONTRACT.md`.
+-
+-## User Scenarios & Testing *(mandatory)*
+-
+-### User Story 1 - Шоппер отмечает товар купленным (Priority: P1)
+-
+-Шоппер купил товар и отмечает его купленным: он отправляет `PUT /api/items/{id}/bought` с телом `{"bought": true}` для любого товара своего списка — в том числе товара, добавленного участником. Система возвращает `200` и товар с `"bought": true`; отправив `{"bought": false}`, шоппер снимает отметку. Каждый новый товар в списке изначально не куплен: `"bought": false`.
+-
+-**Why this priority**: это ядро story — запись состояния «куплено» с проверкой прав; срез работает самостоятельно через API даже без интерфейса.
+-
+-**Independent Test**: отправив от имени шоппера `PUT /api/items/{id}/bought` с `{"bought": true}` и `{"bought": false}`, можно проверить ответ `200` с изменённым полем `"bought"`, наличие этого поля у нового товара и коды отказов `403`/`404`/`422`.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** только что добавлен новый товар, **When** он возвращается системой, **Then** у него `"bought": false` (AC-22).
+-2. **Given** участник добавил товар «Молоко», **When** шоппер отправляет `PUT /api/items/{id}/bought` с `{"bought": true}`, **Then** ответ `200`, `"bought": true`, и в списке товаров этот же товар возвращается с `"bought": true` (AC-23).
+-3. **Given** товар отмечен купленным, **When** шоппер отправляет `{"bought": false}`, **Then** ответ `200`, `"bought": false` — товар как был (AC-23).
+-4. **Given** участник списка пытается отметить любым товаром списка (в том числе товар, который добавил сам), **When** отправляется `PUT /api/items/{id}/bought`, **Then** ответ `403`, флаг не изменён (AC-24).
+-5. **Given** тело запроса `{"bought": "maybe"}`, **When** отправляется `PUT /api/items/{id}/bought`, **Then** ответ `422` (AC-24).
+-6. **Given** id товара не существует, **When** отправляется `PUT /api/items/{id}/bought`, **Then** ответ `404` (AC-24).
+-
+----
+-
+-### User Story 2 - Шоппер переносит товар между «Купить» и «Куплено» (Priority: P2)
+-
+-Шоппер открывает карточку списка: товары разделены на два списка — «Купить» (некупленные) и «Куплено» (купленные). У каждого товара есть чекбокс. Отметка чекбокса сразу переносит товар из «Купить» в «Куплено»; снятие отметки в «Куплено» возвращает товар в «Купить». Состояние сохраняется после перезагрузки страницы.
+-
+-**Why this priority**: интерфейс делает отметку доступной без ручных запросов; опирается на US1, но проверяется независимо через карточку списка.
+-
+-**Independent Test**: открыв список шоппером, можно отметить и снять чекбокс товара и проверить, что он показан в «Куплено» либо в «Купить», и что это сохраняется после перезагрузки страницы.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** открыт список с некупленным товаром в «Купить», **When** шоппер отмечает чекбокс товара, **Then** товар показан в «Куплено» и его больше нет в «Купить» (AC-25).
+-2. **Given** товар отмечен купленным, **When** страница перезагружена, **Then** товар по-прежнему в «Куплено» (AC-25).
+-3. **Given** товар в «Куплено», **When** шоппер снимает отметку с чекбокса, **Then** товар возвращается в «Купить» (AC-26).
+-
+----
+-
+-### User Story 3 - Участник видит купленные товары (Priority: P3)
+-
+-Участник открывает карточку списка и видит, что шоппер уже купил: купленные товары в списке «Куплено», чтобы не покупать их дважды. Чекбоксов у него нет — изменить состояние «куплено» участник не может.
+-
+-**Why this priority**: информационный срез для второго роли пользователя; опирается на отметки, поставленные шоппером (US1/US2).
+-
+-**Independent Test**: отметив товар шоппером и открыв список участником, можно проверить, что товар виден в «Куплено» и что ни у одного товара нет чекбокса.
+-
+-**Acceptance Scenarios**:
+-
+-1. **Given** шоппер отметил товар купленным, **When** участник открывает список, **Then** товар виден у него в «Куплено» (AC-27).
+-2. **Given** участник открыл список, **Then** ни у одного товара нет чекбокса (AC-27).
+-
+-### Edge Cases
+-
+-- Повторная отметка тем же значением (товар уже куплен, приходит `{"bought": true}`): `200`, состояние не меняется.
+-- Пустое тело `{}` или отсутствие поля `bought`: `422` (допущение, см. Assumptions).
+-- Пользователь, не состоящий в списке: `403` (контракт); запрос без токена или с неизвестным токеном: `401` (контракт).
+-- Порядок проверок: `401` (токен) → `404` (товар существует) → `403` (права шоппера) — как в реализованных S-02/S-03/S-04.
+-- Отметка не меняет авторство товара: товар остаётся товаром участника, и правила S-04 (менять и удалять свои товары может автор) не затрагиваются.
+-- Пустой список «Куплено»: блок всё равно показан как именованный список «Куплено» (допущение, см. Assumptions).
+-- После любого действия (отметка, снятие отметки) страница обновляется без полной перезагрузки (контракт).
+-
+-## Requirements *(mandatory)*
+-
+-### Functional Requirements
+-
+-- **FR-001**: У каждого товара Система MUST возвращать поле `"bought"` логического типа; у каждого нового товара `"bought"` MUST равняться `false`. Поле MUST присутствовать в товарах, которые Система отдаёт (добавление товара, список товаров, карточка списка).
+-- **FR-002**: Система MUST принимать `PUT /api/items/{id}/bought` с телом `{"bought": bool}`, устанавливать флаг товара переданному значению и возвращать `200` и товар с новым `"bought"`.
+-- **FR-003**: Менять флаг MUST имеет только шоппер списка, к которому относится товар, — для любого товара в этом списке, включая добавленный им самим. Все остальные (участник списка, в том числе автор товара, и пользователь вне списка) MUST получать `403`, а флаг MUST оставаться прежним.
+-- **FR-004**: `PUT /api/items/{id}/bought` с несуществующим id товара MUST возвращать `404`.
+-- **FR-005**: Тело `{"bought": "maybe"}` (не логическое значение) MUST получать `422`; товар не изменён. Пустое тело `{}` и отсутствие поля `bought` MUST также получать `422` (допущение, см. Assumptions).
+-- **FR-006**: Запрос без токена или с неизвестным токеном MUST получать `401` (контракт).
+-- **FR-007**: У каждого товара открытого списка Система MUST показывать шопперу чекбокс с доступным именем, содержащим название товара; установка чекбокса MUST отмечать товар купленным и переносить его из «Купить» в «Куплено», снятие — возвращать товар в «Купить».
+-- **FR-008**: Список «Куплено» Система MUST показывать и участникам; чекбоксы Система MUST не показывать никому, кроме шоппера.
+-- **FR-009**: Флаг `"bought"` MUST сохраняться: после перезагрузки страницы товар MUST быть показан в том списке, которому соответствует его флаг («Куплено» — куплен, «Купить» — не куплен).
+-- **FR-010**: После отметки или снятия отметки Система MUST обновлять показ товаров без полной перезагрузки страницы (контракт).
+-
+-### Key Entities *(include if feature involves data)*
+-
+-- **Товар**: позиция списка покупок (реализована в S-03/S-04). Атрибуты: `id`, `name`, `quantity`, `note`, `author_id` и `author_name`, `created_at`, плюс новое поле `"bought"` (куплен ли товар). Флаг меняет только шоппер списка — независимо от того, кто добавил товар.
+-- **Пользователь**: зарегистрирован по имени, определяется токеном (S-01). Шоппер — создатель списка: меняет флаг и видит чекбоксы. Участники видят состояние «куплено», но не меняют его.
+-- **«Купить» и «Куплено»**: два блока товаров в карточке списка (S-02/S-03): в «Купить» — товары с `"bought": false`, в «Куплено» — товары с `"bought": true`.
+-
+-## Success Criteria *(mandatory)*
+-
+-### Measurable Outcomes
+-
+-- **SC-001**: Шоппер отмечает товар купленным одним действием: товар сразу переносится в «Куплено» и остаётся там после перезагрузки страницы (AC-25).
+-- **SC-002**: Шоппер снимает отметку с купленного товара одним действием: товар сразу возвращается в «Купить», и состояние сохраняется после перезагрузки страницы (AC-26).
+-- **SC-003**: 100% новых товаров в списке изначально не куплены (`"bought": false`) (AC-22).
+-- **SC-004**: 100% попыток отметить товар, отправленных не шоппером списка (участником, пользователем вне списка), отклоняются с `403`, и флаг остаётся прежним (AC-24).
+-- **SC-005**: 100% запросов с небулевым `bought` получают `422`, а запросы с несуществующим id товара — `404` (AC-24).
+-- **SC-006**: Участник всегда видит купленные шоппером товары в «Куплено» и не видит ни одного чекбокса (AC-27).
+-- **SC-007**: Все критерии приёмки AC-22…AC-27 покрыты приёмочными тестами и проходят.
+-
+-## Assumptions
+-
+-- Предыдущие функции уже реализованы и используются как есть: регистрация и вход по токену (S-01), создание списков, присоединение по ID и карточка списка (S-02), добавление и просмотр товаров в блоке «Купить» (S-03), изменение и удаление своих товаров автором (S-04). Настоящая функция дополняет их, не меняя существующее поведение (принцип III конституции).
+-- Точный путь `PUT /api/items/{id}/bought`, тело `{"bought": bool}` и коды `200/401/403/404/422` перенесены из story дословно (принцип I конституции).
+-- Изменение флага — исключительное право шоппера: даже автор товара не может отметить свой товар сам, участник получает `403` (story: «Это может делать только шоппер списка… все остальные получают `403`»). Это сужение относительно S-04, где автор менял свои товары.
+-- Повторный запрос с тем же значением (купленный товар и `{"bought": true}`) возвращает `200` без изменения — отметка идемпотентна.
+-- Пустое тело `{}` и отсутствие поля `bought` дают `422`: поле обязательно (тихое значение по умолчанию для обязательного поля; в story такой случай не описан).
+-- Порядок проверок `PUT`: `401` (токен) → `404` (существование товара) → `403` (шоппер ли отправитель) — согласованно с реализованными S-02/S-03/S-04.
+-- Поле `"bought"` добавляется во объекты товара всех эндпоинтов, которые их отдают; контракт разрешает объектам содержать поля вне story, а тесты лишние поля игнорируют.
+-- Блок «Куплено» в карточке списка показан всегда — как постоянный заголовок «Купить» из S-03 — и является именованным списком с `aria-label="Куплено"` (контракт: у каждого именованного списка есть `aria-label`), даже когда пуст.
+-- Доступное имя чекбокса товара содержит название товара (контракт: тесты ищут элементы по доступному имени и роли); точную формулировку задаст этап имплементации по приёмочным тестам.
+-- Товары в «Куплено» сохраняют формат отображения из S-03 (`Название (N) — Автор: заметка`, без «(1)» при количестве 1); их порядок совпадает с порядком добавления товаров.
+-- Три кнопки управления из S-04 («Увеличить количество», «Уменьшить количество», «Удалить») остаются у некупленных товаров в «Купить»; в «Куплено» показаны только чекбокс и текст товара. В story это не описано — принята минимальная трактовка: отметка не отнимает у шоппера и участника возможности S-04, просто товар лежит в другом блоке.
+-- Прогон неинтерактивный: все детали, не указанные в story, закрыты обоснованными значениями по умолчанию и записаны в этом разделе.
+\ No newline at end of file
+diff --git a/specs/001-s-05/tasks.md b/specs/001-s-05/tasks.md
+deleted file mode 100644
+index c6997f9..0000000
+--- a/specs/001-s-05/tasks.md
++++ /dev/null
+@@ -1,221 +0,0 @@
+-# Tasks: Отметка купленного товара (S-05)
+-
+-**Branch**: `001-s-05` | **Date**: 2026-12-17 | **Plan**: [plan.md](./plan.md) | **Spec**: [spec.md](./spec.md)
+-
+-**Input**: Design documents from `specs/001-s-05/` — plan.md, spec.md, research.md, data-model.md, contracts/ (api.md, ui.md), quickstart.md.
+-
+-**Prerequisites**: plan.md (стек и структура), spec.md (пользовательские истории P1–P3), research.md (решения D-01…D-08), data-model.md (колонка `bought`), contracts/ (эндпоинт и разметка), quickstart.md (сценарии проверки).
+-
+-**Tests**: приёмочные тесты обязательны — SC-007 спеки требует покрытия всех AC-22…AC-27. API-тесты — `tests/test_s05.py` (pytest + `fastapi.testclient.TestClient`, образец `tests/test_s04.py`); UI-тесты — `tests/test_s05_ui.py` (pytest-playwright, пакеты уже в `requirements.txt`). Тесты пишутся в этапе имплементации (`/speckit.implement`), не этим этапом.
+-
+-## Format: `[ID] [P?] [Story] Description`
+-
+-- **[P]**: можно выполнять параллельно (разные файлы, нет зависимости от незавершённых задач)
+-- **[Story]**: какому пользовательской истории принадлежит задача (US1, US2, US3)
+-- В описании указан точный путь к файлу
+-
+-## Path Conventions
+-
+-- **Бэкенд**: `app/db.py` (схема и миграция), `app/routes.py` (маршруты и pydantic-модели)
+-- **Фронтенд**: `static/app.js` (рендер), `static/style.css` (стили) — ванильный JS/CSS, без сборки
+-- **Тесты**: `tests/`
+-- Папок `src/` и `backend/` нет (конституция V); все изменения — дополнение к существующим файлам S-01…S-04 (принцип III).
+-
+----
+-
+-## Phase 1: Setup (Shared Infrastructure)
+-
+-**Purpose**: подтвердить рабочую отправную точку перед добавлениями S-05.
+-
+-- [X] T001 Проверить базовую работоспособность: запустить `python -m pytest tests/ -q` из корня проекта — тесты S-01…S-04 проходят на текущей схеме (quickstart.md §1); новых пакетов не требуется (`requirements.txt` фиксирован, plan.md Technical Context).
+-
+----
+-
+-## Phase 2: Foundational (Blocking Prerequisites)
+-
+-**Purpose**: слой данных, который ДОЛЖЕН быть готов до любой пользовательской истории — колонка `bought` и её отображение в JSON товаров.
+-
+-**⚠️ CRITICAL**: работа пользовательских историй не начинается, пока этот этап не завершён.
+-
+-- [X] T002 Добавить идемпотентную миграцию колонки `bought` в `app/db.py` (research.md D-01, data-model.md «Миграция схемы»): в инициализации `get_db()` вместе с существующим DDL проверять `PRAGMA table_info(items)` и, если колонки нет, выполнять `ALTER TABLE items ADD COLUMN bought INTEGER NOT NULL DEFAULT 0`. Свойства: существующие товары получают `bought = 0` (поведение S-03/S-04 сохранено), новые — `0` через `DEFAULT` (AC-22), повторный запуск — no-op.
+-- [X] T003 Открыть поле `"bought"` в сериализации товара в `app/routes.py` (research.md D-05, FR-001): добавить `"bought": bool(row["bought"])` в `_item_object` и выбрать колонку `i.bought` во всех SELECT, возвращающих товар (`add_item`, `update_item`, `get_items`). Тип в JSON — логический (`true`/`false`), не 0/1. Зависит от T002 (колонка должна существовать).
+-
+-**Checkpoint**: фундамент готов — данные и API-объекты знают про флаг `bought`; можно приступать к пользовательским историям.
+-
+----
+-
+-## Phase 3: User Story 1 - Шоппер отмечает товар купленным (Priority: P1) 🎯 MVP
+-
+-**Goal**: запись состояния «куплено» через API с проверкой прав — шоппер отправляет `PUT /api/items/{id}/bought` с `{"bought": true/false}`, система возвращает `200` и товар с изменённым полем `"bought"`; новые товары изначально не куплены; все отказы (`401/403/404/422`) корректны.
+-
+-**Independent Test**: отправив от имени шоппера `PUT /api/items/{id}/bought` с `{"bought": true}` и `{"bought": false}`, проверить ответ `200` с изменённым полем `"bought"`, наличие поля у нового товара и коды отказов `403`/`404`/`422` (spec.md US1).
+-
+-### Tests for User Story 1 (написать ПЕРЕД имплементацией, должны упасть)
+-
+-- [X] T004 [P] [US1] Написать API приёмочные тесты в `tests/test_s05.py` (образец `tests/test_s04.py`: фикстура `client` через `TestClient`, изолированная база через `monkeypatch` на `db.DB_PATH`, хелперы регистрации/создания списка/присоединения/добавления товара):
+-  - AC-22: новый товар возвращает `"bought": false` и в ответе `POST /api/lists/{id}/items`, и в `GET /api/lists/{id}/items`;
+-  - AC-23: шоппер отправляет `PUT /api/items/{id}/bought` `{"bought": true}` для товара участника → `200`, `"bought": true`, и `GET /api/lists/{id}/items` отдаёт тот же товар с `"bought": true`; `{"bought": false}` → `200`, `"bought": false`;
+-  - AC-24: участник (в т.ч. автор товара) → `403`, флаг не изменён; `{"bought": "maybe"}` и `{}` → `422`; несуществующий id → `404`; без токена и с неизвестным токеном → `401`;
+-  - идемпотентность: повторный `{"bought": true}` на купленном товаре → `200`, состояние прежнее (research.md D-04);
+-  - поле `"bought"` присутствует во всех ответах с товаром (`POST`, `GET`, `PATCH`) и логического типа (FR-001).
+-
+-### Implementation for User Story 1
+-
+-- [X] T005 [P] [US1] Добавить pydantic-модель `ItemBought` в `app/routes.py` (research.md D-02): обязательное поле `bought: bool` без значения по умолчанию (lax-режим pydantic 2) — отсутствие поля, пустое тело `{}` и небулевы значения (`"maybe"`) дают `422` автоматически, без дополнительного кода (FR-005).
+-- [X] T006 [US1] Добавить маршрут `PUT /api/items/{id}/bought` в `app/routes.py` (contracts/api.md, research.md D-03/D-04; зависит от T002, T003, T005): порядок проверок `401` (`get_current_user`) → `404` (товар существует) → `403` (отправитель не шоппер списка товара: `lists.owner_id != user["id"]`); при успехе `UPDATE items SET bought = ?` и возврат товара через `_item_object` с актуальным флагом; повтор того же значения — обычный `UPDATE`, ответ `200`. При любом отказе флаг не меняется.
+-
+-**Checkpoint**: User Story 1 полностью функциональна и проверяема независимо через API.
+-
+----
+-
+-## Phase 4: User Story 2 - Шоппер переносит товар между «Купить» и «Куплено» (Priority: P2)
+-
+-**Goal**: интерфейс делает отметку доступной шопперу без ручных запросов — товары в карточке списка делятся на два блока («Купить» — `bought: false`, «Куплено» — `bought: true`), чекбокс шоппера переносит товар между блоками без полной перезагрузки, состояние сохраняется после перезагрузки страницы.
+-
+-**Independent Test**: открыв список шоппером, отметить и снять чекбокс товара и проверить, что он показан в «Куплено» либо в «Купить», и что это сохраняется после перезагрузки страницы (spec.md US2).
+-
+-### Tests for User Story 2 (UI, написать ПЕРЕД имплементацией, должны упасть)
+-
+-- [X] T007 [P] [US2] Написать UI приёмочные тесты в `tests/test_s05_ui.py` (pytest-playwright; тестовая фикстура поднимает сервер `uvicorn app.main:app` на свободном порту в фоне и останавливает после — сервер на переднем плане не запускать, конституция):
+-  - AC-25: шоппер отмечает чекбокс товара в «Купить» → товар показан в `ul[aria-label="Куплено"]` и исчез из `ul[aria-label="Купить"]` без полной перезагрузки страницы (FR-010); после перезагрузки страницы товар по-прежнему в «Куплено» (FR-009);
+-  - AC-26: шоппер снимает отметку с товара в «Куплено» → товар возвращается в «Купить»;
+-  - элементы ищутся по доступному имени и роли (contracts/ui.md): у чекбокса есть `<label>`/`aria-label` с названием товара, у каждого именованного списка — `aria-label`.
+-
+-### Implementation for User Story 2
+-
+-- [X] T008 [US2] Разделить товары на два блока в `static/app.js` (research.md D-06, contracts/ui.md, FR-011): в `appendBuyBlock`/`refreshBuyItems` раскладывать товары из `GET /api/lists/{id}/items` по флагу `bought` — `false` в `ul[aria-label="Купить"]`, `true` в новый `ul[aria-label="Куплено"]` с постоянным заголовком `h3` «Куплено» (блок виден всегда, даже пустым); текст товара — через существующую `itemText` (формат S-03 не меняется), порядок — порядок добавления; три кнопки S-04 остаются у некупленных товаров в «Купить» (research.md D-08). Зависит от T003 (поле `bought` в ответах GET).
+-- [X] T009 [US2] Добавить чекбоксы шоппера в `static/app.js` (research.md D-07, contracts/ui.md, FR-007; зависит от T006, T008): передавать `list.owner_id` из `renderListCard` в `appendBuyBlock`/`buyItemLi` (карточка уже получает `owner_id` из `GET /api/lists/{id}`); в `buyItemLi` у каждого товара, если `list.owner_id === currentUserId`, рендерить `<input type="checkbox">` в `<label>` с доступным именем, содержащим название товара; установка чекбокса → `PUT /api/items/{id}/bought` `{"bought": true}`, снятие → `{"bought": false}`; после успешного ответа — одна перерисовка обоих блоков из свежих данных `GET /api/lists/{id}/items` без `location.reload` (обобщение `refreshBuyItems`).
+-- [X] T010 [P] [US2] Добавить минимальные стили в `static/style.css` (contracts/ui.md «Стили»): оформление блока «Куплено» и чекбоксов по образцу существующего `ul[aria-label="Купить"]` — regular CSS без сборки; селекторы `#app ul[aria-label="Куплено"]` и чекбокса товара. Разный файл с T008/T009 — можно выполнять параллельно.
+-
+-**Checkpoint**: User Stories 1 и 2 работают независимо — отметка доступна через API и через интерфейс шоппера.
+-
+----
+-
+-## Phase 5: User Story 3 - Участник видит купленные товары (Priority: P3)
+-
+-**Goal**: информационный срез для второго роли — участник открывает карточку списка и видит купленные шоппером товары в блоке «Куплено», чтобы не покупать их дважды; чекбоксов у участника нет.
+-
+-**Independent Test**: отметив товар шоппером и открыв список участником, проверить, что товар виден в «Куплено» и что ни у одного товара нет чекбокса (spec.md US3).
+-
+-### Tests for User Story 3 (UI, написать ПЕРЕД имплементацией, должны упасть)
+-
+-- [X] T011 [P] [US3] Добавить UI приёмочный тест в `tests/test_s05_ui.py` (pytest-playwright, дописывается к файлу из T007): AC-27 — после того как шоппер отметил товар купленным, участник открывает список → товар виден у него в `ul[aria-label="Куплено"]`; ни у одного товара участника нет чекбокса (FR-008, SC-006).
+-
+-### Implementation for User Story 3
+-
+-- [X] T012 [US3] Проверить и дополнить представление участника в `static/app.js` (research.md D-07/D-08, contracts/ui.md, FR-008; зависит от T006, T009): блок «Куплено» виден участнику (постоянный, из T008); чекбоксы рендерятся только шопперу (`list.owner_id === currentUserId`), поэтому участник не видит ни чекбоксов, ни кнопок управления S-04 у купленных товаров; убедиться, что отметка не затрагивает правила S-04 и формат текста товара из S-03 сохранён. Большая часть логики уже покрыта T008/T009 — задача: проверить ветку участника и при необходимости дополнить.
+-
+-**Checkpoint**: все пользовательские истории независимо функциональны.
+-
+----
+-
+-## Phase 6: Polish & Cross-Cutting Concerns
+-
+-**Purpose**: сквозная проверка всей функции S-05 и сохранение работающего кода S-01…S-04.
+-
+-- [X] T013 [P] Регрессия: запустить `python -m pytest tests/ -q` — все тесты S-01…S-05 проходят; поведение S-01…S-04 не изменено (принцип III конституции; новая колонка с `DEFAULT 0` и добавочное поле `"bought"` не ломают существующие эндпоинты).
+-- [X] T014 [P] Сквозная проверка по quickstart.md: §1 (миграция и базовая работоспособность), §2 (API-сценарии через `TestClient`), §3 (интерфейсные сценарии в браузере/playwright) — подтверждены все AC-22…AC-27 и Success Criteria SC-001…SC-007.
+-
+----
+-
+-## Dependencies & Execution Order
+-
+-### Phase Dependencies
+-
+-- **Setup (Phase 1)**: без зависимостей — можно начинать сразу (проверка базового состояния).
+-- **Foundational (Phase 2)**: зависит от Setup; БЛОКИРУЕТ все пользовательские истории (колонка `bought` и её отображение нужны каждой истории).
+-- **User Stories (Phase 3+)**: все зависят от завершения Foundational (Phase 2).
+-  - **US1 (P1)**: после Foundational — не зависит от других историй (чистый бэкенд).
+-  - **US2 (P2)**: после Foundational и US1 — интерфейс опирается на `PUT /api/items/{id}/bought` (T006) и поле `"bought"` в GET-ответах (T003).
+-  - **US3 (P3)**: после Foundational, US1 и US2 — использует разметку и роль-логику из US2 (T008/T009), проверяет ветку участника.
+-  - Истории образуют цепочку US1 → US2 → US3 (не полностью параллельны: US2/US3 опираются на API и рендер US1/US2).
+-- **Polish (Phase 6)**: зависит от завершения всех желаемых историй.
+-
+-### User Story Dependencies
+-
+-- **US1 (P1)**: стартует после Foundational (Phase 2) — зависимостей от других историй нет.
+-- **US2 (P2)**: стартует после Foundational и US1 — интегрируется с API US1, но проверяется независимо через карточку списка шоппера.
+-- **US3 (P3)**: стартует после Foundational, US1 и US2 — интегрируется с рендером US2, проверяется независимо через карточку списка участника.
+-
+-### Within Each User Story
+-
+-- Тесты пишутся ПЕРЕД имплементацией и должны упасть (TDD, шаблон задач).
+-- Бэкенд: миграция/сериализация (Foundational) → pydantic-модель → маршрут.
+-- Фронтенд: разделение на блоки → чекбоксы/роль-логика → стили.
+-- История завершена, прежде чем переходить к следующей по приоритету.
+-
+-### Parallel Opportunities
+-
+-- В Phase 2 T002 и T003 — разные файлы, но T003 зависит от T002 (колонка), поэтому последовательно.
+-- В Phase 3 T004 (тест, `tests/test_s05.py`) и T005 (модель, `app/routes.py`) — разные файлы, можно параллельно; T006 зависит от T005 (тот же файл).
+-- В Phase 4 T007 (тест, `tests/test_s05_ui.py`) можно писать параллельно с T005/T006; T010 (стили, `static/style.css`) — параллельно с T008/T009 (`static/app.js`), но T008→T009 последовательно (тот же файл).
+-- В Phase 5 T011 дописывается в `tests/test_s05_ui.py` (тот же файл, что T007) — выполнять после T007.
+-- В Phase 6 T013 и T014 — разные виды проверок, можно параллельно.
+-
+----
+-
+-## Parallel Example: User Story 1
+-
+-```bash
+-# Написать API-тесты и pydantic-модель параллельно (разные файлы):
+-Task: "API приёмочные тесты в tests/test_s05.py"          # T004
+-Task: "pydantic-модель ItemBought в app/routes.py"        # T005
+-# Затем последовательно (зависимость и тот же файл):
+-Task: "маршрут PUT /api/items/{id}/bought в app/routes.py" # T006 (зависит от T005)
+-```
+-
+----
+-
+-## Parallel Example: User Story 2
+-
+-```bash
+-# UI-тесты и стили можно писать параллельно с бэкенд-задачей US1 (разные файлы):
+-Task: "UI приёмочные тесты в tests/test_s05_ui.py"        # T007
+-Task: "стили блока «Куплено» и чекбоксов в static/style.css" # T010
+-# Реализация в app.js — последовательно (тот же файл):
+-Task: "разделение на блоки «Купить»/«Куплено» в static/app.js"      # T008
+-Task: "чекбоксы шоппера в static/app.js"                           # T009 (зависит от T008, T006)
+-```
+-
+----
+-
+-## Implementation Strategy
+-
+-### MVP First (User Story 1 Only)
+-
+-1. Complete Phase 1: Setup (T001 — базовые тесты зелёные).
+-2. Complete Phase 2: Foundational (T002, T003 — колонка `bought` и поле в JSON) — CRITICAL, блокирует все истории.
+-3. Complete Phase 3: User Story 1 (T004 тесты, T005 модель, T006 маршрут).
+-4. **STOP and VALIDATE**: проверить US1 независимо через API (`tests/test_s05.py`, сценарии quickstart.md §2).
+-5. Deploy/demo if ready — отметка купленного работает через API без интерфейса.
+-
+-### Incremental Delivery
+-
+-1. Setup + Foundational → фундамент готов (данные и API знают про `bought`).
+-2. Add User Story 1 → API-отметка купленного → Test independently → Deploy/Demo (MVP).
+-3. Add User Story 2 → интерфейс шоппера (блоки + чекбоксы) → Test independently → Deploy/Demo.
+-4. Add User Story 3 → представление участника («Куплено» без чекбоксов) → Test independently → Deploy/Demo.
+-5. Каждая история добавляет ценность, не ломая предыдущие (принцип III конституции).
+-
+-### Parallel Team Strategy
+-
+-При нескольких разработчиках:
+-
+-1. Команда вместе выполняет Setup + Foundational.
+-2. После Foundational:
+-   - Developer A: User Story 1 (бэкенд `app/routes.py`, `tests/test_s05.py`).
+-   - Developer B: User Story 2 (фронтенд `static/app.js`, `static/style.css`, `tests/test_s05_ui.py`) — после US1.
+-   - Developer C: User Story 3 (ветка участника в `static/app.js`, добор `tests/test_s05_ui.py`) — после US2.
+-3. Истории завершаются и интегрируются независимо.
+-
+----
+-
+-## Notes
+-
+-- [P] задачи = разные файлы, нет зависимости от незавершённых задач.
+-- Метка [Story] привязывает задачу к пользовательской истории для трассируемости (US1/US2/US3 из spec.md).
+-- Каждая пользовательская история завершима и проверяема независимо.
+-- Тесты пишутся и падают до имплементации (TDD); приёмочные тесты обязательны по SC-007.
+-- Пути и коды (`PUT /api/items/{id}/bought`, `{"bought": bool}`, `200/401/403/404/422`, подписи «Купить»/«Куплено», поле `"bought"`) перенесены из `stories/S-05.md` и `stories/CONTRACT.md` дословно (принцип I конституции).
+-- Commit after each task or logical group; останавливаться на любом checkpoint для независимой проверки истории.
+-- Избегать: размытых задач, конфликтов в одном файле, межисторических зависимостей, ломающих независимость.
+\ No newline at end of file
+diff --git a/specs/001-s-06/checklists/requirements.md b/specs/001-s-06/checklists/requirements.md
+new file mode 100644
+index 0000000..48d6449
+--- /dev/null
++++ b/specs/001-s-06/checklists/requirements.md
+@@ -0,0 +1,37 @@
++# Specification Quality Checklist: S-06 — Завершение похода и история
++
++**Purpose**: Validate specification completeness and quality before proceeding to planning
++**Created**: 2026-12-17
++**Feature**: [spec.md](../spec.md)
++
++## Content Quality
++
++- [x] No implementation details (languages, frameworks, APIs)
++- [x] Focused on user value and business needs
++- [x] Written for non-technical stakeholders
++- [x] All mandatory sections completed
++
++## Requirement Completeness
++
++- [x] No [NEEDS CLARIFICATION] markers remain
++- [x] Requirements are testable and unambiguous
++- [x] Success criteria are measurable
++- [x] Success criteria are technology-agnostic (no implementation details)
++- [x] All acceptance scenarios are defined
++- [x] Edge cases are identified
++- [x] Scope is clearly bounded
++- [x] Dependencies and assumptions identified
++
++## Feature Readiness
++
++- [x] All functional requirements have clear acceptance criteria
++- [x] User scenarios cover primary flows
++- [x] Feature meets measurable outcomes defined in Success Criteria
++- [x] No implementation details leak into specification
++
++## Notes
++
++- Пункт «No implementation details (languages, frameworks, APIs)»: в проекте действует конституция (принцип I, «Stories — источник истины») — пути API, HTTP-коды, имена полей JSON и подписи интерфейса из stories перенесены в спеку точно как написаны, и это осознанно, а не утечка реализации. Решений о технологиях, структуре кода и библиотеках спека не содержит; они относятся к этапу `/speckit.plan`.
++- Все FR (FR-001…FR-012) покрыты Acceptance Scenarios четырёх User Stories и критериями приёмки AC-28…AC-33 исходной story.
++- Маркеров [NEEDS CLARIFICATION] нет: поведение полностью задано `stories/S-06.md` и `stories/CONTRACT.md`; спорные мелочи (порядок двух походов, снятых в один момент; порядок товаров внутри похода; стабильность имени автора) закрыты обоснованными допущениями в разделе Assumptions — прогон неинтерактивный, вопросы не задаются.
++- Все пункты чек-листа пройдены: спецификация готова к `/speckit.plan`.
+\ No newline at end of file
+diff --git a/specs/001-s-06/contracts/api.md b/specs/001-s-06/contracts/api.md
+new file mode 100644
+index 0000000..66cb7ba
+--- /dev/null
++++ b/specs/001-s-06/contracts/api.md
+@@ -0,0 +1,99 @@
++# Contracts: S-06 — Завершение похода и история
++
++Интерфейсы: HTTP API под префиксом `/api` (JSON). Пути, HTTP-коды и имена полей —
++точно как в `stories/S-06.md` и `stories/CONTRACT.md` (конституция, принцип I).
++
++Общее для обоих запросов:
++
++- Заголовок `Authorization: Bearer <token>` обязателен; без токена или с
++  неизвестным токеном — `401` (CONTRACT).
++- Список не существует — `404` (CONTRACT).
++- Пользователь не присоединён к списку — `403` на оба запроса (AC-30).
++- Время — строки ISO 8601 в UTC (CONTRACT).
++- Объекты могут содержать поля, не названные в story (CONTRACT); ответы ниже
++  перечисляют требуемые поля.
++
++---
++
++## `POST /api/lists/{list_id}/trips` — завершить поход
++
++Завершает поход: каждый купленный товар списка (`bought = true`) становится
++товаром нового похода и удаляется из списка; некупленные товары остаются.
++Выполнять может только шоппер (создатель списка). Тела запроса нет.
++
++### Ответы
++
++| Код | Когда | Тело |
++|-----|-------|------|
++| `201` | поход завершён | объект «Поход» (см. ниже) |
++| `401` | нет/неизвестен токен | — |
++| `404` | список не существует | — |
++| `403` | отправитель не шоппер списка (участник или посторонний); ничего не меняется | — |
++| `409` | у списка нет купленных товаров; ничего не меняется, поход не создаётся | — |
++
++### Порядок проверок
++
++`401` → `404` → `403` → `409` → `201` (research.md D-05, D-04).
++
++### Ответ `201` — объект «Поход»
++
++```json
++{
++  "id": 1,
++  "finished_at": "2026-12-17T12:34:56.789012+00:00",
++  "items": [
++    {"name": "Хлеб", "quantity": 2, "note": null, "author_name": "Маша"},
++    {"name": "Молоко", "quantity": 1, "note": "топлёное", "author_name": "Петя"}
++  ]
++}
++```
++
++- `id` — int, идентификатор нового похода.
++- `finished_at` — строка ISO 8601 UTC, момент завершения (FR-003).
++- `items` — все купленные товары списка независимо от автора, в порядке их
++  появления в списке (Assumptions спеки):
++  - `name` — string;
++  - `quantity` — int;
++  - `note` — string или `null` (пустая заметка остаётся `null`);
++  - `author_name` — string, имя автора на момент завершения.
++- После успеха список содержит только некупленные товары (AC-28, SC-001).
++- Атомарность: товары скопированы в поход и удалены из списка одной
++  транзакцией; при любой ошибке ничего не меняется (research.md D-04).
++
++---
++
++## `GET /api/lists/{list_id}/trips` — история походов
++
++Возвращает все походы списка, новые первыми. Читать могут шоппер и участники.
++
++### Ответы
++
++| Код | Когда | Тело |
++|-----|-------|------|
++| `200` | успех | массив походов (см. ниже), новые первыми; пустой массив, если походов нет |
++| `401` | нет/неизвестен токен | — |
++| `404` | список не существует | — |
++| `403` | пользователь не присоединён к списку | — |
++
++### Ответ `200` — массив походов
++
++```json
++[
++  {
++    "id": 2,
++    "finished_at": "2026-12-17T18:00:00+00:00",
++    "items": [{"name": "Сок", "quantity": 3, "note": "яблочный", "author_name": "Маша"}]
++  },
++  {
++    "id": 1,
++    "finished_at": "2026-12-16T09:15:00+00:00",
++    "items": [{"name": "Хлеб", "quantity": 2, "note": null, "author_name": "Маша"}]
++  }
++]
++```
++
++- Порядок: новые первыми — `finished_at DESC`, при одинаковом моменте выше
++  созданный позже (Assumptions спеки, research.md D-03).
++- Каждый поход — тот же объект «Поход», что и в ответе `201` (FR-002, AC-31).
++- Товары похода сохраняют `name`, `quantity`, `note` (возможно `null`) и
++  `author_name` (FR-008).
+\ No newline at end of file
+diff --git a/specs/001-s-06/data-model.md b/specs/001-s-06/data-model.md
+new file mode 100644
+index 0000000..bc8ea3a
+--- /dev/null
++++ b/specs/001-s-06/data-model.md
+@@ -0,0 +1,111 @@
++# Data Model: S-06 — Завершение похода и история
++
++Существующие сущности проекта (users, lists, list_members, items — S-01…S-05)
++не меняются. Фича добавляет две сущности: **Поход** и **Товар похода**.
++
++## Поход (trip)
++
++Завершённый поход покупок в рамках одного списка (FR-001…FR-003).
++
++### Таблица `trips`
++
++```sql
++CREATE TABLE IF NOT EXISTS trips (
++    id          INTEGER PRIMARY KEY AUTOINCREMENT,
++    list_id     TEXT    NOT NULL REFERENCES lists(id),
++    finished_at TEXT    NOT NULL
++)
++```
++
++| Поле          | Тип    | Ограничения                      | Смысл |
++|---------------|--------|----------------------------------|-------|
++| `id`          | int    | PK AUTOINCREMENT                 | идентификатор похода в JSON `{"id": int}` |
++| `list_id`     | text   | NOT NULL, FK → `lists.id`        | список, в котором завершён поход |
++| `finished_at` | text   | NOT NULL, ISO 8601 UTC           | момент завершения (FR-003) |
++
++- Implicit rowid = порядок создания (тай-брейкер «новые первыми», research.md D-03).
++- поход создаётся **только** успешным `POST /api/lists/{list_id}/trips`;
++  иного способа создания похода нет.
++
++### Поля и правила
++
++- `finished_at` — `datetime.now(timezone.utc).isoformat()` в момент завершения
++  (тот же формат, что `items.created_at`; FR-003, research.md D-06).
++- Принадлежность списку — обязательная (`list_id NOT NULL`); сторонний список
++  не читает и не создаёт походы (FR-007).
++
++## Товар похода (trip item)
++
++Снимок купленного товара списка на момент завершения похода (FR-002, FR-008).
++
++### Таблица `trip_items`
++
++```sql
++CREATE TABLE IF NOT EXISTS trip_items (
++    id          INTEGER PRIMARY KEY AUTOINCREMENT,
++    trip_id     INTEGER NOT NULL REFERENCES trips(id),
++    name        TEXT    NOT NULL,
++    quantity    INTEGER NOT NULL,
++    note        TEXT,
++    author_name TEXT    NOT NULL
++)
++```
++
++| Поле          | Тип    | Ограничения            | Смысл |
++|---------------|--------|------------------------|-------|
++| `id`          | int    | PK AUTOINCREMENT       | служебный; порядок вставки = rowid |
++| `trip_id`     | int    | NOT NULL, FK → `trips.id` | поход, которому принадлежит товар |
++| `name`        | text   | NOT NULL               | снимок `items.name` |
++| `quantity`    | int    | NOT NULL               | снимок `items.quantity` |
++| `note`        | text   | может быть NULL         | снимок `items.note` (пустая заметка → `null`, остаётся `null`) |
++| `author_name` | text   | NOT NULL               | имя автора на момент завершения (снимок, research.md D-02) |
++
++### Правила валидации (на момент создания, FR-001, FR-008)
++
++- Товары похода — это ровно те `items` списка с `bought = 1`, все авторы;
++  вставляются в порядке `items.rowid` (порядок появления в списке).
++- Поля копируются из `items` как есть: `name`, `quantity`, `note` (включая
++  `NULL`); `author_name` — имя автора из `users`.
++- Значения уже прошли валидацию при создании товара (S-03: name 1–100,
++  quantity 1–99, note ≤ 200); повторная валидация не нужна — поход создаётся
++  из данных списка, а не из тела запроса.
++
++## Связи
++
++```text
++lists 1 ──< trips 1 ──< trip_items
++  │
++  └──< items (bought = 1 → снимок в trip_items и DELETE из items)
++```
++
++- Один список → много походов; поход создаётся только шоппером списка (FR-004).
++- Один поход → много товаров похода; у похода нет товаров, только если… —
++  невозможно: завершение без купленных товаров запрещено (409, FR-005),
++  поэтому `trip_items` всегда непуст.
++
++## Состояния и переходы
++
++Товар списка:
++
++```text
++не куплен (bought = 0) ──PUT /api/items/{id}/bought──> куплен (bought = 1)
++куплен (bought = 1) ──POST /api/lists/{id}/trips──> [уходит в trip_items] + DELETE из items
++```
++
++Поход: создаётся в момент завершения (`201`), далее только чтение —
++отдельных маршрутов изменения/удаления похода нет (Assumptions спеки).
++
++Правильный переход `POST /api/lists/{id}/trips`:
++
++1. 401 — нет/неизвестен токен (CONTRACT);
++2. 404 — список не существует;
++3. 403 — отправитель не шоппер списка (участник или посторонний);
++4. 409 — у списка нет купленных товаров; ничего не меняется (FR-005);
++5. 201 — поход создан: купленные товары скопированы в `trip_items` и удалены
++   из `items`, некупленные остались (одна транзакция, research.md D-04).
++
++## Хранение времени
++
++Все моменты времени — строки ISO 8601 в UTC (CONTRACT): `trips.finished_at`
++рядом с существующими `items.created_at`. Сортировка `finished_at DESC, id DESC`
++лексикографична и хронологична для одного формата (research.md D-03).
+\ No newline at end of file
+diff --git a/specs/001-s-06/plan.md b/specs/001-s-06/plan.md
+new file mode 100644
+index 0000000..d359b59
+--- /dev/null
++++ b/specs/001-s-06/plan.md
+@@ -0,0 +1,99 @@
++# Implementation Plan: S-06 — Завершение похода и история
++
++**Branch**: `001-s-06` | **Date**: 2026-12-17 | **Spec**: [spec.md](spec.md)
++
++**Input**: Feature specification from `specs/001-s-06/spec.md`
++
++## Summary
++
++Шоппер (создатель списка) завершает поход: каждый купленный товар списка
++(`items.bought = 1`) становится товаром нового похода и удаляется из списка;
++некупленные товары остаются. Поход сохраняется в истории и доступен на чтение
++шопперу и всем участникам списка; походы отдаются новыми первыми.
++
++Технический подход: две новые таблицы SQLite (`trips`, `trip_items`) с
++созданием через `CREATE TABLE IF NOT EXISTS` в `app/db.py`; два маршрута
++`POST /api/lists/{id}/trips` и `GET /api/lists/{id}/trips` в `app/routes.py`
++в существующем стиле (проверки 401 → 404 → 403, `get_db()`, pydantic-модели не
++нужны — тела запросов нет). Завершение выполняется как одна транзакция:
++вставка похода и его товаров + удаление купленных товаров, единый
++`conn.commit()`; при отсутствии купленных товаров — `409` до любых записей.
++Фронтенд (`static/app.js`): кнопка «Завершить покупки» (только шоппер,
++неактивна при пустом «Куплено») и раздел «История» с датой `YYYY-MM-DD` (UTC)
++и числом товаров с русским окончанием; после завершения — перерисовка без
++полной перезагрузки страницы.
++
++## Technical Context
++
++**Language/Version**: Python 3.13; фронтенд — обычный HTML/CSS/JS без сборки (конституция, принцип II)
++
++**Primary Dependencies**: FastAPI, pydantic 2, стандартный модуль `sqlite3` — только пакеты из `requirements.txt`, ничего не устанавливать
++
++**Storage**: SQLite, файл из переменной окружения `SHOPPING_DB` (по умолчанию `shopping.db`); таблицы создаются при запуске, если их нет (CONTRACT)
++
++**Testing**: pytest + `fastapi.testclient.TestClient` в коротком скрипте/тесте; сервер на переднем плане не запускать (конституция)
++
++**Target Platform**: Linux, запуск из корня проекта: `uvicorn app.main:app`; интерфейс по `GET /`
++
++**Project Type**: web-service (FastAPI API) + статический фронтенд в `static/`
++
++**Performance Goals**: не заданы story; достаточно поведения существующего приложения (семейный список, десятки пользователей)
++
++**Constraints**: не ломать работающее (S-01…S-05); пути API, HTTP-коды и имена полей — точно как в `stories/S-06.md` и `stories/CONTRACT.md` (принцип I); время — строки ISO 8601 в UTC
++
++**Scale/Scope**: 2 новых маршрута API, 2 новые таблицы SQLite, небольшой правки `static/index.html`, `static/app.js`, `static/style.css`
++
++## Constitution Check
++
++*GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
++
++| Принцип | Проверка | Статус |
++|---------|----------|--------|
++| I. Stories — источник истины | Пути `POST/GET /api/lists/{id}/trips`, коды 200/201/401/403/404/409, поля `id`, `finished_at`, `items[{name, quantity, note, author_name}]`, подписи «Завершить покупки», «История», «Куплено» перенесены из stories дословно | OK |
++| II. Фиксированный стек | Только FastAPI, pydantic 2, `sqlite3`; фронтенд — vanilla HTML/CSS/JS в `static/`; новых пакетов нет | OK |
++| III. Не ломать работающее | Изменения additive: новые таблицы и маршруты; существующие маршруты, DDL и поведение S-01…S-05 не меняются; новая DDL через `CREATE TABLE IF NOT EXISTS` | OK |
++| IV. Простота | Две таблицы без ORM, два маршрута в `routes.py` в существующем стиле, без сервисов и абстракций; товары похода — снимок полей, без джойнов при чтении истории | OK |
++| V. Структура проекта | Код в существующем дереве `app/` + `static/`; папок `src/` и `backend/` нет | OK |
++
++Violations: нет. Complexity Tracking заполнять не нужно.
++
++## Project Structure
++
++### Documentation (this feature)
++
++```text
++specs/001-s-06/
++├── plan.md              # Этот файл (/speckit.plan)
++├── research.md          # Phase 0
++├── data-model.md        # Phase 1
++├── quickstart.md        # Phase 1
++├── contracts/
++│   └── api.md           # Phase 1 — контракты двух маршрутов
++└── tasks.md             # Phase 2 (/speckit.tasks — не создаётся этим этапом)
++```
++
++### Source Code (repository root)
++
++Дерево по конституции, принцип V (изменения — только additive):
++
++```text
++app/
++  main.py      # без изменений: app, include_router, раздача static/
++  db.py        # + DDL таблиц trips и trip_items (CREATE TABLE IF NOT EXISTS)
++  routes.py    # + маршруты POST/GET /api/lists/{list_id}/trips
++static/
++  index.html   # + разметка: кнопка «Завершить покупки», раздел «История»
++  app.js       # + состояния/отрисовка: кнопка, «История», перерисовка после завершения
++  style.css    # + стили кнопки и элементов «Истории»
++tests/         # тесты пишет /speckit.implement, не этот этап
++```
++
++**Structure Decision**: новая функциональность живёт в существующих модулях
++`app/db.py` (DDL) и `app/routes.py` (маршруты) — по конституции можно добавлять
++модули в `app/`, но для двух маршрутов дополнительный модуль не нужен
++(принцип IV). Фронтенд расширяет существующие `static/index.html`,
++`static/app.js`, `static/style.css` в карточке открытого списка.
++
++## Complexity Tracking
++
++Нарушений конституции нет — раздел не заполняется.
+\ No newline at end of file
+diff --git a/specs/001-s-06/quickstart.md b/specs/001-s-06/quickstart.md
+new file mode 100644
+index 0000000..82da5b9
+--- /dev/null
++++ b/specs/001-s-06/quickstart.md
+@@ -0,0 +1,77 @@
++# Quickstart: S-06 — Завершение похода и история
++
++Руководство по проверке фичи end-to-end. Покрытые сценарии — из spec.md
++(AC-28…AC-33, SC-001…SC-006). Реализацию проверяют тесты проекта и короткая
++проверка через `fastapi.testclient.TestClient` (сервер на переднем плане не
++запускать — конституция).
++
++## Prerequisites
++
++- Python 3.13, пакеты из `requirements.txt` установлены.
++- Рабочая папка — корень проекта; запуск Python как `python`.
++- Чистая база: тесты/скрипты задают `SHOPPING_DB` на временный файл
++  (например, `/tmp/opencode/s06-<run>.db`), чтобы не трогать рабочий `shopping.db`.
++- Данные контрактов: `contracts/api.md`; сущности: `data-model.md`;
++  решения: `research.md`.
++
++## Setup
++
++```bash
++export SHOPPING_DB=/tmp/opencode/s06-check.db
++```
++
++## API-сценарии (через TestClient)
++
++Короткий скрипт `python check_s06.py` (пишется на этапе implement), импортирует
++`from app.main import app`, создаёт `TestClient(app)` и повторяет шаги:
++
++1. **Подготовка** — зарегистрировать трёх пользователей (шоппер, участник,
++   сторонний) через `POST /api/users`; шоппер создаёт список
++   `POST /api/lists`; участник присоединяется `POST /api/lists/{id}/join`.
++   Шоппер добавляет 3 товара `POST /api/lists/{id}/items` (один с пустой
++   заметкой → `note: null`) и отмечает 2 купленными
++   `PUT /api/items/{id}/bought` (`{"bought": true}`).
++2. **AC-28/AC-29 — завершение**:
++   - `POST /api/lists/{id}/trips` от шоппера → `201`; объект похода содержит
++     ровно 2 купленных товара с `name/quantity/note/author_name`
++     (формат — в `contracts/api.md`); `GET /api/lists/{id}/items` → только
++     некупленный товар.
++   - Повторный `POST /api/lists/{id}/trips` (купленных больше нет) → `409`;
++     история не изменилась.
++3. **AC-30 — права**:
++   - участник: `POST .../trips` → `403`; `GET .../trips` → `200`;
++   - сторонний: оба запроса → `403`;
++   - любой запрос без заголовка `Authorization` → `401`;
++   - `POST`/`GET /api/lists/no-such-id/trips` → `404`.
++4. **AC-31 — история**: шоппер отмечает оставшийся товар купленным и завершает
++   второй поход; `GET /api/lists/{id}/trips` → `200`, массив из 2 походов,
++   новые первыми (`id` 2, затем 1); у товаров сохранены `quantity`, `note`
++   (в том числе `null`) и `author_name`.
++
++Ожидаемый итог прогона: все шаги совпали с кодами и телами из
++`contracts/api.md`; печатается `OK`.
++
++## Интерфейс (вручную или через тесты браузера)
++
++1. Запустить сервер из корня: `uvicorn app.main:app` в фоне
++   (`python -m uvicorn app.main:app --port 8000 &` — или проверить `GET /`).
++2. Открыть `http://127.0.0.1:8000/`, зарегистрироваться как шоппер, создать
++   список, добавить 2 товара, один отметить купленным.
++   - **AC-32**: кнопка «Завершить покупки» неактивна, пока «Куплено» пуст;
++     после отметки товара — активна. Зарегистрировать второго пользователя,
++     присоединить к списку — у него кнопки нет.
++   - **AC-33**: шоппер нажимает «Завершить покупки»: «Куплено» пустеет,
++     первый элемент «Истории» — новый поход: дата в виде `YYYY-MM-DD` и
++     надпись с правильным окончанием («2 товара»); полная перезагрузка
++     страницы не происходит, после ручного обновления страницы картина та же.
++3. Проверить окончания (FR-011, SC-006): завершить походы с 1, 2, 5, 11, 12,
++   21, 22 купленными товарами — «1 товар», «2 товара», «5 товаров»,
++   «11 товаров», «12 товаров», «21 товар», «22 товара».
++4. Разлогиниться (очистить `localStorage.shopping_token`) и зайти посторонним
++   пользователем: чужой список и его история недоступны (`403` на запросах).
++
++## Ожидаемый результат
++
++- API: сценарии 1–4 проходят без расхождений с `contracts/api.md`.
++- Интерфейс: AC-32 и AC-33 выполняются, окончания верны для всех форм из
++  SC-006, состояние «Истории» сохраняется после перезагрузки страницы.
+\ No newline at end of file
+diff --git a/specs/001-s-06/research.md b/specs/001-s-06/research.md
+new file mode 100644
+index 0000000..954ac0b
+--- /dev/null
++++ b/specs/001-s-06/research.md
+@@ -0,0 +1,128 @@
++# Research: S-06 — Завершение похода и история
++
++Все решения приняты до начала фазы 0: стек зафиксирован конституцией (принцип II),
++требуемое поведение задано `stories/S-06.md` и `stories/CONTRACT.md`, существующий
++код S-01…S-05 прочитан. NEEDS CLARIFICATION в Technical Context не осталось.
++
++## D-01. Схема таблиц для походов
++
++- **Decision**: две таблицы — `trips (id, list_id, finished_at)` и
++  `trip_items (id, trip_id, name, quantity, note, author_name)`, обе с implicit
++  rowid и `CREATE TABLE IF NOT EXISTS` в `app/db.py`.
++- **Rationale**: поход — отдельная сущность со снимками товаров (FR-008:
++  название, количество, заметка, имя автора). Implicit rowid сохраняет порядок
++  вставки — тот же приём, что в `items` (S-03, research.md D-02) и `list_members`
++  (S-02), поэтому порядок товаров внутри похода и походов сохраняется без
++  лишних колонок. `CREATE TABLE IF NOT EXISTS` — существующий паттерн инициализации.
++- **Alternatives considered**: JSON-колонка со списком товаров в `trips` —
++  отклонено: поиск/тестирование по товарам похода затрудняются, отходит от
++  нормализованного стиля проекта; таблица `trip_items.author_id` + JOIN `users` —
++  отклонено: имя нельзя изменить (S-01, Assumptions спеки), поэтому снимок
++  `author_name` на момент завершения проще и стабильнее.
++
++## D-02. Снимок `author_name` в товаре похода
++
++- **Decision**: `trip_items.author_name` хранит имя автора на момент завершения,
++  как обычную строку; FK на `users` не ставится.
++- **Rationale**: FR-008 требует сохранить имя автора; в системе нет способа
++  изменить имя (Assumptions спеки), значение стабильно. Снимок избавляет от JOIN
++  при чтении истории (простота, принцип IV) и корректно переживает любые
++  будущие изменения пользователей.
++- **Alternatives considered**: `author_id` + JOIN `users` — отклонено: лишний
++  JOIN, а снимок уже даёт точное имя на момент события.
++
++## D-03. Порядок походов: «новые первыми»
++
++- **Decision**: `GET /api/lists/{id}/trips` — `ORDER BY t.finished_at DESC, t.id DESC`.
++  Товары похода — `ORDER BY ti.rowid` (порядок появления в списке).
++- **Rationale**: FR-006 — новые первыми. Assumptions спеки: при одинаковом
++  моментах завершения выше стоит создан позже — `id DESC` как тай-брейкер это
++  обеспечивает. `finished_at` — текст ISO 8601 UTC одного формата
++  (`datetime.now(timezone.utc).isoformat()`), лексикографическая сортировка
++  эквивалентна хронологической.
++- **Alternatives considered**: только `ORDER BY id DESC` — отклонено как менее
++  явное: строковый `finished_at` — заявленный порядок-ключ, `id` лишь тай-брейкер.
++
++## D-04. Атомарность завершения и код 409
++
++- **Decision**: один маршрут `POST /api/lists/{list_id}/trips` делает всё в
++  одной транзакции соединения: 409 проверяется до первых записей; затем
++  `INSERT trips` → `INSERT trip_items` из купленных товаров → `DELETE` купленных
++  товаров → один `conn.commit()`. Исключение до commit — соединение закрывается
++  без commit, изменения откатываются (isolation level sqlite3 по умолчанию:
++  запись начинается в транзакции, пока не вызван commit).
++- **Rationale**: FR-001/FR-005: либо поход создаётся со всеми купленными
++  товарами и они исчезают из списка, либо (409) ничего не меняется. Единый
++  commit исключает промежуточное состояние «товары удалены, похода нет».
++  Повторный запрос после успеха законен: купленных товаров уже нет → 409.
++- **Alternatives considered**: явный `BEGIN IMMEDIATE` — отклонено как избыточное
++  для однопользовательского семейного сценария и текущего стиля кода (ни один
++  существующий маршрут не использует явные BEGIN).
++
++## D-05. Проверки прав: порядок 401 → 404 → 403
++
++- **Decision**: оба маршрута: `get_current_user(request)` (401) → список
++  существует? (404) → шоппер/участник? (403). Для POST дополнительно: шоппер
++  (создатель списка) — иначе 403; для GET достаточно шоппер или участник.
++- **Rationale**: существующий паттерн S-02/S-03/S-05 (404 раньше 403 —
++  routes.py `get_list`, `add_item`). AC-30: участник — 403 на завершение и 200
++  на чтение; неприсоединившийся — 403 на оба; нет токена — 401; списка нет — 404.
++- **Alternatives considered**: dependency-функция `require_member` — отклонено:
++  два маршрута не оправдывают новый слой (принцип IV), стиль проекта — явные
++  проверки в маршруте.
++
++## D-06. `finished_at` — формат строки
++
++- **Decision**: `datetime.now(timezone.utc).isoformat()` — тот же выражение,
++  что для `items.created_at` (S-03). Фронтенд отображает дату как UTC-часть
++  `YYYY-MM-DD` (первая часть строки / `slice(0, 10)` после нормализации).
++- **Rationale**: CONTRACT — время ISO 8601 в UTC; FR-003 и FR-011. Единый
++  формат со всем проектом, без новых утилит.
++- **Alternatives considered**: epoch-число — отклонено: CONTRACT требует строки
++  ISO 8601.
++
++## D-07. Кнопка «Завершить покупки»: состояние и видимость
++
++- **Decision**: в карточке открытого списка кнопка с текстом «Завершить покупки»;
++  рисуется только если текущий пользователь — `owner_id` списка;
++  `disabled`, пока в данных нет ни одного товара с `bought = true` (блок
++  «Куплено» пуст). По клику — `POST /api/lists/{id}/trips`, при 201 данные
++  списка и походов перерисовываются из ответа/повторного запроса без
++  `location.reload()`.
++- **Rationale**: FR-009, FR-012, AC-32, AC-33; CONTRACT: «после любого действия
++  страница обновляется без полной перезагрузки». Данные товаров с `bought` уже
++  приходят в `GET /api/lists/{id}/items`, так что состояние кнопки выводится из
++  существующих данных, без новых запросов.
++- **Alternatives considered**: отдельный счётчик купленных товаров на сервере —
++  отклонено: не нужно, состояние выводится на клиенте.
++
++## D-08. Раздел «История» и русские окончания
++
++- **Decision**: раздел «История» рендерится из `GET /api/lists/{id}/trips`:
++  один элемент на поход (новые первыми), текст — дата `YYYY-MM-DD` (UTC) и
++  число товаров с окончанием по правилу: `n % 10 == 1 && n % 100 != 11` →
++  «товар»; `n % 10 in 2..4 && n % 100 not in 12..14` → «товара»; иначе
++  «товаров». Одна маленькая функция-хелпер в `app.js`.
++- **Rationale**: FR-010, FR-011, AC-31, AC-33; проверка «1, 2, 5, 11, 12, 21, 22»
++  (SC-006) покрывается именно этим правилом («21 товар», «22 товара»,
++  «11 товаров», «12 товаров»).
++- **Alternatives considered**: библиотека интернационализации — отклонено:
++  constitution II запрещает новые пакеты, правило из трёх условий достаточно.
++
++## D-09. Товары в походе: авторы и порядок
++
++- **Decision**: в поход уходят все купленные товары списка независимо от автора;
++  порядок — `rowid` `items` (порядок добавления в список).
++- **Rationale**: Assumptions спеки; Edge Cases: товары добавлены разными
++  авторами — каждый сохраняет своё `author_name`.
++- **Alternatives considered**: группировка по авторам — отклонено: история —
++  плоский список товаров похода.
++
++## D-10. Миграция существующей базы
++
++- **Decision**: не нужна: только новые таблицы через `CREATE TABLE IF NOT EXISTS`
++  в уже существующем lazy-блоке инициализации `get_db()`. Колонки `items.bought`
++  (S-05) достаточны — новых колонок существующим таблицам не требуется.
++- **Rationale**: принцип III; паттерн `db.py` уже создаёт таблицы при первом
++  обращении к каждому файлу БД.
++- **Alternatives considered**: скрипт миграции — отклонено: нечего мигрировать.
+\ No newline at end of file
+diff --git a/specs/001-s-06/spec.md b/specs/001-s-06/spec.md
+new file mode 100644
+index 0000000..99e0eb9
+--- /dev/null
++++ b/specs/001-s-06/spec.md
+@@ -0,0 +1,140 @@
++# Feature Specification: S-06 — Завершение похода и история
++
++**Feature Branch**: не создавалась (хуки не настроены); каталог фичи — `specs/001-s-06`
++
++**Created**: 2026-12-17
++
++**Status**: Draft
++
++**Input**: Исходные файлы `stories/S-06.md` и `stories/CONTRACT.md`: «Как шоппер, я хочу завершать поход — уносить купленные товары в историю, чтобы список оставался коротким, а прошлые походы сохранялись для всех участников».
++
++## User Scenarios & Testing *(mandatory)*
++
++### User Story 1 — Шоппер завершает поход (Priority: P1)
++
++После того как покупки сделаны, шоппер завершает поход: все купленные товары из блока «Куплено» уходят в новый поход и исчезают из списка, некупленные остаются в списке. Список остаётся коротким, а поход сохраняется в истории для всех участников списка.
++
++**Why this priority**: это ядро фичи — без завершения похода нет истории, а список засоряется купленными товарами.
++
++**Independent Test**: шоппер завершает поход при наличии купленных и некупленных товаров; ответ содержит новый поход, а список — только некупленные товары (AC-28).
++
++**Acceptance Scenarios**:
++
++1. **Given** в списке два купленных товара и один некупленный, **When** шоппер завершает поход, **Then** ответ `201`, а поход содержит ровно эти два товара; в списке остаётся только некупленный товар (AC-28).
++2. **Given** у списка нет купленных товаров, **When** выполняется завершение, **Then** ответ `409`; поход не создаётся и список не меняется (AC-29).
++3. **Given** список существует, а завершение пытается выполнить участник (не шоппер), **Then** ответ `403` и ничего не меняется (AC-30).
++4. **Given** шоппер завершил поход, **Then** ответ содержит поход вида `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`.
++
++---
++
++### User Story 2 — Просмотр истории походов (Priority: P2)
++
++Все люди в списке видят все его походы: новые первыми. В каждом походе сохранены товары, которые были куплены: название, количество, заметка и имя автора — видно, что и кто покупал в каждом походе.
++
++**Why this priority**: чтение истории — вторая обязательная половина фичи, но её ценность появляется только после создания походов.
++
++**Independent Test**: завершить минимум два похода в разное время, затем запросить походы списка; проверить порядок (новые первыми) и сохранность данных товаров (AC-31).
++
++**Acceptance Scenarios**:
++
++1. **Given** в списке два завершённых похода, **When** шоппер или участник запрашивает походы, **Then** ответ `200`, и походы идут новыми первыми (AC-31).
++2. **Given** поход содержит товары с разным количеством, заметками (в том числе пустыми) и разными авторами, **When** читается история, **Then** каждый товар сохраняет название, количество, заметку и `author_name` (AC-31).
++3. **Given** в списке ещё нет ни одного похода, **When** читается история, **Then** ответ `200` и пустой список походов.
++
++---
++
++### User Story 3 — Права доступа к походам (Priority: P2)
++
++Завершать поход может только шоппер — создатель списка. Участники читают историю. Пользователь, который не присоединился к списку, получает отказ на оба запроса.
++
++**Why this priority**: без ограничений любой пользователь смог бы «унести» покупки шоппера или читать чужую историю.
++
++**Independent Test**: три роли (шоппер, участник, сторонний пользователь) отправляют оба запроса; проверяются коды ответа (AC-30).
++
++**Acceptance Scenarios**:
++
++1. **Given** участник списка, **When** он завершает поход, **Then** `403`; **When** он читает походы, **Then** `200` (AC-30).
++2. **Given** пользователь, не присоединившийся к списку, **When** он завершает поход, **Then** `403`; **When** он читает походы, **Then** `403` (AC-30).
++3. **Given** запрос без токена или с неизвестным токеном, **When** обращаются к любому из двух запросов, **Then** `401` (CONTRACT).
++4. **Given** список не существует, **When** обращаются к любому из двух запросов, **Then** `404` (CONTRACT).
++
++---
++
++### User Story 4 — Интерфейс: кнопка завершения и раздел «История» (Priority: P3)
++
++В интерфейсе шоппер видит кнопку «Завершить покупки»: пока «Куплено» пуста — она неактивна, после отметки товара — активна; участники её не видят. Все участники списка видят раздел «История»: по одному элементу на поход, новые первыми.
++
++**Why this priority**: интерфейс делает возможность доступной людям, но логику можно проверить и через API до готовности интерфейса.
++
++**Independent Test**: открыть список как шоппер и как участник; проверить видимость и состояние кнопки, отрисовку «Истории» и поведение после завершения без перезагрузки страницы (AC-32, AC-33).
++
++**Acceptance Scenarios**:
++
++1. **Given** шоппер и ни одного купленного товара, **Then** кнопка «Завершить покупки» неактивна; **When** товар отмечен купленным, **Then** кнопка активна (AC-32).
++2. **Given** участник списка, **Then** кнопка «Завершить покупки» ему не видна (AC-32).
++3. **Given** любой участник списка, **Then** он видит «Историю»: по одному элементу на поход, новые первыми; каждый элемент показывает дату `finished_at` по UTC в виде `YYYY-MM-DD` и число товаров с правильным окончанием: «1 товар», «2 товара», «5 товаров» (в том числе «21 товар», «22 товара», «11 товаров», «12 товаров»).
++4. **Given** шоппер нажал «Завершить покупки», **When** пришёл ответ, **Then** «Куплено» пуст, а новый поход первым стоит в «История» — без полной перезагрузки страницы; после перезагрузки страницы картина та же (AC-33).
++
++### Edge Cases
++
++- Нет купленных товаров: завершение возвращает `409`, ничего не меняется — поход не создаётся, товары остаются на месте (AC-29).
++- Списка не существует: оба запроса возвращают `404` (CONTRACT).
++- Нет токена или токен неизвестен: оба запроса возвращают `401` (CONTRACT).
++- Пользователь не присоединён к списку: оба запроса возвращают `403` (AC-30).
++- Несколько походов завершены в один день: «История» всё равно показывает по одному элементу на каждый поход, порядок — новые первыми.
++- Заметка товара пуста: у товара похода `note` равен `null`, и он остаётся `null` в истории.
++- Купленные товары добавлены разными авторами: в поход уходят все купленные товары независимо от автора, каждый сохраняет своё `author_name`.
++- Купленный товар удалён из списка до завершения: он просто исчезает из списка и в поход не попадает (товара в списке уже нет).
++
++## Requirements *(mandatory)*
++
++### Functional Requirements
++
++Согласно конституции проекта (принцип I), пути API, HTTP-коды, имена полей JSON и подписи интерфейса перенесены из stories точно как написаны.
++
++API:
++
++- **FR-001**: `POST /api/lists/{id}/trips` завершает поход: каждый купленный товар списка становится товаром нового похода и удаляется из списка; некупленные товары остаются в списке.
++- **FR-002**: При успешном завершении ответ — `201` и поход: `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`.
++- **FR-003**: `finished_at` — строка ISO 8601 в UTC (CONTRACT); время ставится в момент завершения.
++- **FR-004**: Завершить поход может только шоппер списка; участники получают `403`, ничего не меняется.
++- **FR-005**: Если купленных товаров нет, `POST /api/lists/{id}/trips` возвращает `409`, и ничего не меняется (поход не создаётся).
++- **FR-006**: `GET /api/lists/{id}/trips` возвращает `200` и все походы списка, новые первыми.
++- **FR-007**: Читать походы могут шоппер и участники; пользователь, не присоединившийся к списку, получает `403` на оба запроса; несуществующий список — `404`; без токена или с неизвестным токеном — `401` (CONTRACT).
++- **FR-008**: Товары похода сохраняют название, количество, заметку (возможно `null`) и имя автора.
++
++Интерфейс:
++
++- **FR-009**: Шоппер видит кнопку «Завершить покупки»: она неактивна, пока блок «Куплено» пуст, и активна после отметки товара. Участники кнопку не видят.
++- **FR-010**: Все участники списка видят раздел «История»: на каждый поход приходится один элемент, новые первыми.
++- **FR-011**: Элемент «Истории» показывает дату `finished_at` по UTC в виде `YYYY-MM-DD` и число товаров с правильным русским окончанием: «1 товар», «2 товара», «5 товаров» (в том числе «21 товар», «22 товара», «11 товаров», «12 товаров»).
++- **FR-012**: После нажатия «Завершить покупки» список «Куплено» пустеет, а новый поход оказывается первым в «История» — без полной перезагрузки страницы; состояние сохраняется после перезагрузки страницы.
++
++### Key Entities *(include if feature involves data)*
++
++- **Поход (trip)**: завершённый поход покупок в рамках одного списка. Атрибуты: `id`, `finished_at` (ISO 8601 UTC), принадлежность списку, товары похода. Поход создаётся только завершением и хранится для всех участников списка.
++- **Товар похода**: снимок купленного товара на момент завершения похода: `name`, `quantity`, `note` (возможно `null`), `author_name`.
++- **Список**: существующая сущность (S-02); источник походов и основа прав доступа (шоппер / участник / посторонний).
++- **Товар списка**: существующая сущность (S-03/S-05); товар с проставленным флагом покупки уходит в поход и удаляется из списка, некупленные остаются.
++
++## Success Criteria *(mandatory)*
++
++### Measurable Outcomes
++
++- **SC-001**: После завершения список содержит ровно некупленные товары и ни одного купленного; все купленные товары присутствуют в новом походе — проверено на сценарии «2 купленных + 1 некупленный» (AC-28, AC-33).
++- **SC-002**: Завершение при пустом «Куплено» во всех случаях возвращает `409` и не создаёт поход (AC-29).
++- **SC-003**: Права доступа соблюдаются на 100% проверенных сценариев: участник — `403` на завершение и `200` на чтение; неприсоединившийся — `403` на оба запроса (AC-30).
++- **SC-004**: История всегда отдаётся новыми первыми; у всех товаров походов название, количество и автор сохраняются без потерь (AC-31).
++- **SC-005**: После завершения состояние интерфейса совпадает с состоянием сервера и без перезагрузки, и после неё: «Куплено» пуст, первый элемент «Истории» — новый поход с датой в виде `YYYY-MM-DD` и надписью «2 товара» (AC-32, AC-33).
++- **SC-006**: Число товаров в «Истории» показывается с правильным окончанием для всех проверенных форм русского языка: 1, 2, 5, 11, 12, 21, 22.
++
++## Assumptions
++
++- Предыдущие stories S-01…S-05 уже реализованы и доступны: регистрация и токены, списки, товары, флаг покупки (блок «Куплено» — товары с проставленным флагом покупки). Фича дополняет существующую систему, ничего не ломая (конституция, принцип III).
++- `{id}` в путях API — идентификатор существующего списка (S-02); походы всегда привязаны к списку.
++- В поход уходят все купленные товары списка независимо от того, какой участник их добавил.
++- Товары внутри похода сохраняют порядок их появления в списке; походы упорядочены по времени завершения, новые первыми. Для двух походов, завершённых в один и тот же момент, выше стоит тот, который создан позже.
++- `finished_at` фиксируется в момент завершения; время — строка ISO 8601 в UTC (CONTRACT).
++- Имя автора в товаре похода — имя пользователя на момент завершения; в системе нет способа изменить имя (S-01), поэтому значение стабильно.
++- Поход нельзя получить или изменить по отдельности после создания: единственный способ увидеть историю — `GET /api/lists/{id}/trips`.
++- Разделы «История» и кнопка «Завершить покупки» показываются в карточке открытого списка — в рамках существующего интерфейса выбранного списка.
+\ No newline at end of file
+diff --git a/specs/001-s-06/tasks.md b/specs/001-s-06/tasks.md
+new file mode 100644
+index 0000000..850e2aa
+--- /dev/null
++++ b/specs/001-s-06/tasks.md
+@@ -0,0 +1,239 @@
++---
++
++description: "Task list for S-06 — Завершение похода и история"
++---
++
++# Tasks: S-06 — Завершение похода и история
++
++**Input**: Design documents from `specs/001-s-06/`
++
++**Prerequisites**: plan.md (required), spec.md (required), research.md, data-model.md, contracts/api.md, quickstart.md
++
++**Tests**: Включены: plan.md (Technical Context: «pytest + fastapi.testclient.TestClient») и quickstart.md прямо задают проверку реализации тестами; в проекте сложился паттерн `tests/test_s0X.py` на каждую story (+ UI-тесты по образцу `tests/test_s05_ui.py`).
++
++**Organization**: Задачи сгруппированы по user stories из spec.md, чтобы каждую можно было реализовать и проверить независимо.
++
++## Format: `[ID] [P?] [Story] Description`
++
++- **[P]**: можно выполнять параллельно (другие файлы, нет незавершённых зависимостей)
++- **[Story]**: задача относится к user story (US1, US2, US3, US4)
++- В описании указан точный путь к файлу
++
++## Path Conventions
++
++Дерево проекта — по конституции (принцип V), папок `src/` и `backend/` нет:
++
++```text
++app/
++  db.py        подключение к SQLite: get_db(); DDL таблиц
++  routes.py    маршруты API: APIRouter с префиксом /api
++static/
++  index.html, app.js, style.css
++tests/         pytest-тесты проекта: test_s0X.py, test_s0X_ui.py
++```
++
++Все пути ниже — от корня проекта. Python запускается как `python`; сервер на переднем плане не запускать (конституция).
++
++---
++
++## Phase 1: Setup (Shared Infrastructure)
++
++**Purpose**: проект создан в S-01…S-05, новых пакетов и структуры не требуется — проверить окружение
++
++- [X] T001 Проверить окружение из корня проекта: пакеты из requirements.txt установлены и не меняются (новых пакетов для S-06 нет — конституция II, plan.md Technical Context); Python 3.13 доступен как `python`; `python -c "import fastapi, pydantic, sqlite3"` завершается без ошибок; рабочая база `shopping.db` не затрагивается — для проверок используется изолированная БД через `SHOPPING_DB`
++
++**Checkpoint**: окружение готово, новые зависимости не нужны
++
++---
++
++## Phase 2: Foundational (Blocking Prerequisites)
++
++**Purpose**: таблицы `trips` и `trip_items` — общее хранилище для всех user stories; без них ни одна story не работает
++
++**⚠️ CRITICAL**: работа user stories начинается только после завершения этой фазы
++
++- [X] T002 Добавить в app/db.py DDL двух новых таблиц по specs/001-s-06/data-model.md: константы `_TRIPS_DDL` (`CREATE TABLE IF NOT EXISTS trips (id INTEGER PRIMARY KEY AUTOINCREMENT, list_id TEXT NOT NULL REFERENCES lists(id), finished_at TEXT NOT NULL)`) и `_TRIP_ITEMS_DDL` (`CREATE TABLE IF NOT EXISTS trip_items (id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL REFERENCES trips(id), name TEXT NOT NULL, quantity INTEGER NOT NULL, note TEXT, author_name TEXT NOT NULL)`) рядом с существующими DDL-константами, и выполнять их в lazy-блоке инициализации `get_db()` (после `_ITEMS_DDL`, до `conn.commit()` и `_initialized_dbs.add(DB_PATH)`); существующие таблицы и `_migrate_items_bought` не менять (additive, конституция III; research.md D-01, D-10)
++
++**Checkpoint**: таблицы `trips` и `trip_items` создаются при первом `get_db()` к любому файлу БД — можно приступать к user stories
++
++---
++
++## Phase 3: User Story 1 — Шоппер завершает поход (Priority: P1) 🎯 MVP
++
++**Goal**: `POST /api/lists/{list_id}/trips` переносит все купленные товары (`bought = 1`) в новый поход и удаляет их из списка; некупленные остаются; ответ `201` с объектом похода; при пустом «Куплено» — `409` и ничего не меняется; не шоппер — `403`
++
++**Independent Test**: шоппер завершает поход при 2 купленных и 1 некупленном товаре; ответ `201` содержит ровно эти 2 товара, а `GET /api/lists/{list_id}/items` — только некупленный (AC-28)
++
++### Tests for User Story 1
++
++- [X] T003 [US1] Создать tests/test_s06.py (pytest + `fastapi.testclient.TestClient`, фикстура с изолированной БД: `monkeypatch.setattr(db, "DB_PATH", ...)` на временный файл — паттерн tests/test_s05.py) с API-тестами `POST /api/lists/{list_id}/trips`: AC-28 — 2 купленных + 1 некупленный → `201`, поход содержит ровно эти 2 товара, в списке остаётся только некупленный; формат `201` — `{"id": int, "finished_at": string ISO 8601 UTC, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}` (FR-002, FR-003); пустая заметка остаётся `null` (FR-008); AC-29 — нет купленных товаров → `409`, поход не создан (проверить прямым запросом к таблице `trips` — счётчик 0), товары на месте; тесты должны сначала упасть (маршрута ещё нет)
++
++### Implementation for User Story 1
++
++- [X] T004 [US1] Реализовать в app/routes.py маршрут `POST /api/lists/{list_id}/trips` (тела запроса нет) в существующем стиле файла (`get_db()`, `try/finally: conn.close()`, `HTTPException`; порядок проверок — contracts/api.md и research.md D-05): `401` — `get_current_user(request)`; `404` — список не найден; `403` — отправитель не шоппер (`lists.owner_id != user["id"]`, включая участников и посторонних), ничего не меняется; `409` — у списка нет товаров с `bought = 1`, до любых записей, ничего не меняется (FR-005); иначе одна транзакция (research.md D-04): `INSERT INTO trips (list_id, finished_at)` с `finished_at = datetime.now(timezone.utc).isoformat()` (D-06) → `INSERT INTO trip_items` снимками всех купленных товаров списка независимо от автора (`name`, `quantity`, `note` как есть включая `NULL`, `author_name` через JOIN `users`) в порядке `items.rowid` (D-09) → `DELETE` этих товаров из `items` → единый `conn.commit()`; вернуть `201` и объект похода `{"id", "finished_at", "items": [...]}` по specs/001-s-06/contracts/api.md
++
++**Checkpoint**: User Story 1 работает — поход завершается через API и проверяется тестами T003 независимо (MVP)
++
++---
++
++## Phase 4: User Story 2 — Просмотр истории походов (Priority: P2)
++
++**Goal**: `GET /api/lists/{list_id}/trips` возвращает все походы списка новых первыми; товары походов сохраняют название, количество, заметку (возможно `null`) и имя автора
++
++**Independent Test**: завершить минимум два похода, запросить историю; проверить порядок (новые первыми: `id` 2, затем 1) и сохранность данных товаров (AC-31); без походов — `200` и пустой массив
++
++### Tests for User Story 2
++
++- [X] T005 [US2] Дополнить tests/test_s06.py тестами `GET /api/lists/{list_id}/trips` (походы создавать через `POST /api/lists/{list_id}/trips` из T004; для полной независимости от US1 допускается прямая посевка таблиц `trips`/`trip_items`): AC-31 — два завершённых похода → `200`, массив из 2 походов новых первыми; у товаров сохранены `name`, `quantity`, `note` (в том числе `null`) и `author_name` (FR-008); купленные товары разных авторов уходят в поход целиком (Edge Cases спеки); походов нет → `200` и `[]`; пустой `items` у похода невозможен; тесты должны сначала упасть
++
++### Implementation for User Story 2
++
++- [X] T006 [US2] Реализовать в app/routes.py маршрут `GET /api/lists/{list_id}/trips` в существующем стиле файла, порядок проверок (research.md D-05): `401` — `get_current_user(request)`; `404` — список не найден; `403` — пользователь не шоппер и не участник (`list_members`) — постороннему; `200` — массив походов: `SELECT ... FROM trips WHERE list_id = ? ORDER BY t.finished_at DESC, t.id DESC` (D-03: тай-брейкер `id DESC` при одинаковом моменте), товары каждого похода — `trip_items` в порядке `ti.rowid`; формат ответа — массив объектов `{"id", "finished_at", "items": [{"name", "quantity", "note", "author_name"}]}` по specs/001-s-06/contracts/api.md, пустой массив если походов нет (FR-006)
++
++**Checkpoint**: User Stories 1 и 2 работают независимо — история читается через API и проверяется тестами T005
++
++---
++
++## Phase 5: User Story 3 — Права доступа к походам (Priority: P2)
++
++**Goal**: матрица прав на оба маршрута: шоппер — завершение `201`/`200` и чтение `200`; участник — завершение `403`, чтение `200`; неприсоединившийся — `403` на оба; без/с неизвестным токеном — `401`; несуществующий список — `404`; после отказа ничего не меняется
++
++**Independent Test**: три роли (шоппер, участник, сторонний пользователь) отправляют оба запроса; проверяются коды ответа (AC-30)
++
++### Tests for User Story 3
++
++- [X] T007 [US3] Дополнить tests/test_s06.py тестами матрицы прав для обоих маршрутов `POST`/`GET /api/lists/{list_id}/trips` (AC-30, FR-004, FR-007, CONTRACT): участник — `POST` → `403` и `GET` → `200`; пользователь, не присоединившийся к списку, — оба → `403`; запрос без заголовка `Authorization` и с неизвестным токеном — оба → `401`; несуществующий `{list_id}` — оба → `404`; после `403`/`409` ничего не меняется (купленные товары остаются в списке, таблица `trips` не пополняется); тесты должны сначала упасть при расхождениях
++
++### Implementation for User Story 3
++
++- [X] T008 [US3] Проверить и при необходимости выправить в app/routes.py проверки прав обоих маршрутов `POST`/`GET /api/lists/{list_id}/trips` на точный порядок `401 → 404 → 403` (research.md D-05, стиль существующих `get_list`/`add_item`): `POST` дополнительно требует, чтобы отправитель был шоппером (`lists.owner_id`) — иначе `403` без изменений в БД; `GET` допускает шоппера и участника; исправить расхождения, найденные тестами T007; новых слоёв/dependency-функций не вводить (конституция IV)
++
++**Checkpoint**: User Story 3 проверена — права соблюдаются на всех ролях и оба маршрута
++
++---
++
++## Phase 6: User Story 4 — Интерфейс: кнопка завершения и раздел «История» (Priority: P3)
++
++**Goal**: шоппер видит кнопку «Завершить покупки» (неактивна при пустом «Куплено», активна после отметки товара; участникам не видна); все участники видят раздел «История» — по элементу на поход, новые первыми, дата `YYYY-MM-DD` (UTC) и число товаров с русским окончанием; после завершения — перерисовка без полной перезагрузки страницы
++
++**Independent Test**: открыть список как шоппер и как участник; проверить видимость и состояние кнопки, отрисовку «Истории» и поведение после завершения без перезагрузки (AC-32, AC-33)
++
++### Tests for User Story 4
++
++- [X] T009 [US4] Создать tests/test_s06_ui.py по образцу tests/test_s05_ui.py (сессионная фикстура: `uvicorn app.main:app` на свободном порту в фоне с изолированным `SHOPPING_DB`, сервер не на переднем плане — конституция; playwright + httpx) с UI-тестами: AC-32 — кнопка «Завершить покупки» неактивна, пока «Куплено» пуста, и активна после отметки товара купленным; участнику списка кнопка не видна; AC-33 — после нажатия «Куплено» пуст, новый поход первым в «История», полная перезагрузка страницы не происходит, после перезагрузки страницы картина та же; FR-011/SC-006 — окончание «товар/товара/товаров» для 1, 2, 5, 11, 12, 21, 22 («21 товар», «22 товара», «11 товаров», «12 товаров»); дата похода в виде `YYYY-MM-DD`; тесты должны сначала упасть
++
++### Implementation for User Story 4
++
++- [X] T010 [US4] Добавить в static/app.js в `renderListCard` кнопку «Завершить покупки» (элемент с `class="finish-trips"`, текст дословно): рисуется только если `currentUserId === list.owner_id` (иначе участника кнопка не видна); неактивна (`disabled`), пока среди товаров нет ни одного с `bought === true` — состояние выводится из данных `GET /api/lists/{list_id}/items` и обновляется при перерисовке блоков «Купить»/«Куплено» (`renderBuyLists`, `refreshBuyItems`, `setItemBought`); по клику — `POST /api/lists/{list_id}/trips` с `Authorization: Bearer <token>` и без тела; при `201` — перерисовать карточку списка (блоки «Купить»/«Куплено» и «Историю») из свежих данных без `location.reload()` (research.md D-07; FR-009, FR-012, AC-32)
++
++- [X] T011 [US4] Добавить в static/app.js в `renderListCard` раздел «История» (секция с `class="trip-history"`, заголовок «История» дословно) для всех участников: запрос `GET /api/lists/{list_id}/trips` с Bearer-токеном; по одному элементу на поход (`class="trip-item"`), новые первыми как в ответе API; элемент показывает дату `finished_at` в виде `YYYY-MM-DD` (UTC — первая часть ISO-строки, `slice(0, 10)`; элемент класса `trip-date`) и число товаров с русским окончанием (элемент класса `trip-count`) через одну маленькую функцию-хелпер: `n % 10 == 1 && n % 100 != 11` → «товар», `n % 10` в 2–4 и `n % 100` не в 12–14 → «товара», иначе «товаров» (research.md D-08; FR-010, FR-011, AC-33); если походов нет — раздел без элементов; после успешного завершения похода (T010) — перерисовать историю без перезагрузки страницы (FR-012)
++
++- [X] T012 [P] [US4] Добавить в static/style.css стили для элементов с классами `finish-trips` (кнопка, включая состояние `:disabled` — приглушённый вид и `cursor`), `trip-history` (раздел с заголовком), `trip-item` (элемент похода), `trip-date` (дата) и `trip-count` (число товаров с окончанием) в соответствии с существующим стилем static/style.css; классы зафиксированы в T010/T011, файл не пересекается (plan.md; FR-009…FR-012)
++
++- [X] T013 [US4] Проверить static/index.html: кнопка «Завершить покупки» и раздел «История» в существующем паттерне рисуются динамически в `renderListCard` (static/app.js), поэтому файл остаётся без изменений; если для этих элементов всё же потребуются статические контейнеры, добавить их внутрь `<main id="app">` синхронно с разметкой из T010/T011
++
++**Checkpoint**: все user stories работают — интерфейс показывает кнопку и «Историю», завершения отражаются без перезагрузки
++
++---
++
++## Phase 7: Polish & Cross-Cutting Concerns
++
++**Purpose**: сквозная проверка всей фичи и сохранность работающего (конституция III)
++
++- [X] T014 [P] Прогнать полную регрессию из корня проекта: `python -m pytest tests/` — все тесты S-01…S-06 проходят, включая новые tests/test_s06.py и tests/test_s06_ui.py; поведение существующих stories не сломано
++
++- [X] T015 [P] Создать в корне проекта короткий скрипт check_s06.py по specs/001-s-06/quickstart.md (`from app.main import app`, `TestClient(app)`, `SHOPPING_DB` на временный файл в `/tmp/opencode/`, API-сценарии 1–4: подготовка трёх ролей и товаров, AC-28/AC-29 завершение, AC-30 права, AC-31 история) и выполнить `python check_s06.py` — ожидаемый итог прогона: все шаги совпали с кодами и телами из specs/001-s-06/contracts/api.md, напечатано `OK`
++
++- [X] T016 [P] Вычитать итоговый diff app/db.py, app/routes.py, static/index.html, static/app.js, static/style.css: изменения только additive — существующие маршруты, DDL и поведение S-01…S-05 не тронуты; requirements.txt без новых записей; новый код в стиле существующего (комментарии со ссылками на FR/AC/research.md, как в S-03…S-05); временный check_s06.py оставить в корне проекта только если он нужен для повторных проверок, иначе удалить
++
++---
++
++## Dependencies & Execution Order
++
++### Phase Dependencies
++
++- **Setup (Phase 1)**: зависимостей нет — можно начинать сразу
++- **Foundational (Phase 2)**: зависит от Phase 1; **блокирует все user stories** (таблицы `trips`/`trip_items` нужны US1–US3)
++- **User Story 1 (Phase 3)**: после Phase 2 — это MVP
++- **User Story 2 (Phase 4)**: после Phase 2; тесты создают походы через `POST .../trips` (US1) либо сеют БД напрямую — на код US1 не завязан
++- **User Story 3 (Phase 5)**: после US1 и US2 — матрица прав проверяет оба маршрута; задачу T008 можно выполнять только как сверку
++- **User Story 4 (Phase 6)**: после US1 и US2 — фронтенд вызывает оба маршрута; от US3 не зависит (проверки прав уже внутри маршрутов)
++- **Polish (Phase 7)**: после всех желаемых user stories
++
++### User Story Dependencies
++
++- **US1 (P1)**: только Foundational — независима
++- **US2 (P2)**: Foundational; практически использует `POST .../trips` из US1 для создания походов, но тестируется независимо (посевка БД)
++- **US3 (P2)**: требует оба маршрута (US1 + US2) для полного матричного покрытия; сама по себе ничего не добавляет в код, кроме сверки проверок
++- **US4 (P3)**: требует оба маршрута API; с US3 не связана
++
++### Within Each User Story
++
++- Тесты писать ПЕРЕД реализацией и удостовериться, что они падают
++- Реализация маршрутов — только после DDL из T002
++- В US4: логика кнопки и «Истории» (app.js) до стилей не обязательна — T012 параллельна им по классам из T010/T011
++- Завершать story на её Checkpoint и проверять независимо
++
++### Parallel Opportunities
++
++- Все маршруты API живут в одном файле app/routes.py, поэтому US1→US2→US3 последовательны при одном исполнителе; при нескольких разработчиках US1 и US2 можно вести параллельно с аккуратным слиянием в app/routes.py
++- **US4**: T012 (static/style.css) параллелен T010/T011 (static/app.js) — разные файлы, классы зафиксированы в тексте задач
++- **Polish**: T014, T015, T016 независимы друг от друга — можно выполнять параллельно
++- Тестовые задачи T003/T005/T007 пишутся в один файл tests/test_s06.py — последовательны
++
++---
++
++## Parallel Example: User Story 4
++
++```bash
++# После T009 (UI-тесты) можно параллельно:
++Task: "Кнопка «Завершить покупки» в static/app.js"        # T010
++Task: "Раздел «История» в static/app.js"                  # T011 — после T010 (тот же файл)
++Task: "Стили кнопки и «Истории» в static/style.css"       # T012 [P] — параллельно T010/T011
++
++# В Polish-фазе все три задачи параллельны:
++Task: "python -m pytest tests/"                           # T014 [P]
++Task: "check_s06.py по quickstart.md"                    # T015 [P]
++Task: "Вычитка diff (additive-only)"                     # T016 [P]
++```
++
++---
++
++## Implementation Strategy
++
++### MVP First (User Story 1 Only)
++
++1. Complete Phase 1: Setup (T001)
++2. Complete Phase 2: Foundational (T002 — КРИТИЧНО, блокирует все stories)
++3. Complete Phase 3: User Story 1 (T003 → T004)
++4. **STOP and VALIDATE**: `python -m pytest tests/test_s06.py` — тесты US1 проходят
++5. Демо готово: поход завершается через API, история пока не читается через интерфейс
++
++### Incremental Delivery
++
++1. Setup + Foundational → Foundation ready
++2. + User Story 1 → завершение похода через API → Demo (MVP)
++3. + User Story 2 → чтение истории через API → Demo
++4. + User Story 3 → подтверждённая матрица прав → Demo
++5. + User Story 4 → интерфейс: кнопка и «История» → Demo
++6. Каждая story добавляет ценность, не ломая предыдущие (конституция III)
++
++### Parallel Team Strategy
++
++При нескольких разработчиках:
++
++1. Команда вместе выполняет Setup + Foundational (T001, T002)
++2. Далее: разработчик A — US1 (app/routes.py POST), разработчик B — после US1 берёт US2 (app/routes.py GET), разработчик C — US4 (static/) по готовности обоих маршрутов
++3. Story завершаются независимо и проверяются своими тестами
++
++---
++
++## Notes
++
++- [P] = другие файлы, нет зависимостей от незавершённых задач
++- [Story]-метка привязывает задачу к user story из spec.md (трассировка FR/AC)
++- Пути API, HTTP-коды, имена полей и подписи («Завершить покупки», «История», «Куплено») — точно как в stories/S-06.md и stories/CONTRACT.md (конституция I)
++- Тесты писать до реализации и удостоверяться, что они падают
++- Коммит после каждой задачи или логической группы
++- На каждом Checkpoint можно остановиться и проверить story независимо
++- Избегать: размытых задач, конфликтов в одном файле, кросс-story зависимостей, ломающих независимость
+\ No newline at end of file
+diff --git a/static/app.js b/static/app.js
+index 7d6196d..3bb5968 100644
+--- a/static/app.js
++++ b/static/app.js
+@@ -292,6 +292,108 @@ async function renderListCard(listId, currentUserId) {
+   app.append(title, id);
+   appendItemForm(app, listId, currentUserId, list.owner_id);
+   appendBuyBlock(app, listId, currentUserId, list.owner_id);
++  // S-06: кнопка «Завершить покупки» — только шопперу списка (FR-009, AC-32);
++  // раздел «История» — всем участникам списка (FR-010).
++  appendFinishTripsButton(app, listId, currentUserId, list.owner_id);
++  appendTripHistory(app, listId);
++}
++
++// S-06 (FR-009, AC-32, research.md D-07): кнопка «Завершить покупки» (текст
++// дословно, класс finish-trips) в карточке списка. Рисует только шоппер
++// (currentUserId === ownerId); disabled, пока «Куплено» пусто — состояние
++// обновляется в renderBuyLists из свежих данных GET /api/lists/{id}/items.
++// По клику — POST /api/lists/{id}/trips без тела; при 201 блоки «Купить»/
++// «Куплено» и «Историю» перерисовываются из свежих данных без location.reload
++// (FR-012, AC-33).
++function appendFinishTripsButton(app, listId, currentUserId, ownerId) {
++  if (ownerId !== currentUserId) return;
++
++  const button = document.createElement("button");
++  button.type = "button";
++  button.className = "finish-trips";
++  button.textContent = "Завершить покупки";
++  button.disabled = true; // пока «Куплено» пусто (AC-32)
++
++  button.addEventListener("click", async () => {
++    let response;
++    try {
++      response = await fetch(`/api/lists/${encodeURIComponent(listId)}/trips`, {
++        method: "POST",
++        headers: { Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY)}` },
++      });
++    } catch {
++      return;
++    }
++    if (response.status === 201) {
++      // Перерисовка без полной перезагрузки страницы (FR-012, AC-33).
++      await refreshBuyItems(listId, currentUserId, ownerId);
++      await refreshTripHistory(listId);
++    }
++  });
++
++  app.append(button);
++}
++
++// S-06 (FR-011, SC-006, research.md D-08): русское окончание «товар/товара/
++// товаров»: 1 → «товар», 2–4 (кроме 12–14) → «товара», иначе «товаров»
++// («21 товар», «22 товара», «11 товаров», «12 товаров»).
++function itemsPlural(n) {
++  if (n % 10 === 1 && n % 100 !== 11) return "товар";
++  if (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) return "товара";
++  return "товаров";
++}
++
++// S-06 (FR-010, FR-011, AC-33): раздел «История» (заголовок дословно,
++// секция class="trip-history") для всех участников списка: GET
++// /api/lists/{id}/trips с Bearer-токеном, по одному элементу на поход
++// (class="trip-item"), новые первыми как в ответе API.
++function appendTripHistory(app, listId) {
++  const section = document.createElement("section");
++  section.className = "trip-history";
++
++  const heading = document.createElement("h3");
++  heading.className = "trip-heading";
++  heading.textContent = "История";
++
++  section.append(heading);
++  app.append(section);
++  refreshTripHistory(listId);
++}
++
++// S-06 (FR-010, FR-012): отрисовка элементов .trip-history из GET
++// /api/lists/{id}/trips; вызывается и при открытии карточки, и после
++// завершения похода — без перезагрузки страницы.
++async function refreshTripHistory(listId) {
++  const section = document.querySelector(".trip-history");
++  if (!section) return;
++  let response;
++  try {
++    response = await fetch(`/api/lists/${encodeURIComponent(listId)}/trips`, {
++      headers: { Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY)}` },
++    });
++  } catch {
++    return;
++  }
++  if (response.status !== 200) return;
++
++  // Старые элементы убираем, заголовок «История» остаётся.
++  for (const child of [...section.children]) {
++    if (child !== section.querySelector("h3")) child.remove();
++  }
++
++  for (const trip of await response.json()) {
++    const item = document.createElement("div");
++    item.className = "trip-item";
++    // Дата похода — YYYY-MM-DD (UTC: первая часть ISO-строки, research.md D-06).
++    const date = document.createElement("span");
++    date.className = "trip-date";
++    date.textContent = trip.finished_at.slice(0, 10);
++    const count = document.createElement("span");
++    count.className = "trip-count";
++    count.textContent = `${trip.items.length} ${itemsPlural(trip.items.length)}`;
++    item.append(date, count);
++    section.append(item);
++  }
+ }
+ 
+ // S-03: текст товара в блоке «Купить»: «Молоко (3)» при количестве > 1 и
+@@ -449,6 +551,13 @@ function renderBuyLists(items, listId, currentUserId, ownerId) {
+       buyList.append(li);
+     }
+   }
++  // S-06 (AC-32, T010): состояние кнопки «Завершить покупки» — активна,
++  // только пока есть хотя бы один купленный товар; вызывается при каждой
++  // перерисовке блоков «Купить»/«Куплено» (setItemBought → refreshBuyItems).
++  const finishButton = document.querySelector(".finish-trips");
++  if (finishButton) {
++    finishButton.disabled = !items.some((item) => item.bought === true);
++  }
+ }
+ 
+ // S-04: <li> товара: текст (itemText не меняется).
+diff --git a/static/style.css b/static/style.css
+index c09d600..4817ca5 100644
+--- a/static/style.css
++++ b/static/style.css
+@@ -121,3 +121,35 @@ body {
+ #app ul[aria-label="Куплено"] li {
+   color: #555;
+ }
++
++/* S-06: кнопка «Завершить покупки» — отдельной строкой под блоками «Купить»/
++   «Куплено»; неактивное состояние приглушено (AC-32, T012). */
++#app .finish-trips {
++  display: block;
++  margin-top: 1rem;
++}
++
++#app .finish-trips:disabled {
++  background: #9bb8a8;
++  cursor: default;
++}
++
++/* S-06: раздел «История» — заголовок и элементы походов (FR-010, T012). */
++#app .trip-history {
++  margin-top: 1.5rem;
++}
++
++#app .trip-item {
++  display: flex;
++  gap: 0.75rem;
++  padding: 0.4rem 0;
++  border-bottom: 1px solid #eee;
++}
++
++#app .trip-date {
++  font-family: monospace;
++}
++
++#app .trip-count {
++  color: #555;
++}
+diff --git a/stories/S-05.md b/stories/S-05.md
+deleted file mode 100644
+index e5b621a..0000000
+--- a/stories/S-05.md
++++ /dev/null
+@@ -1,22 +0,0 @@
+-# S-05 Отметка купленного
+-
+-Как шоппер, я хочу отмечать товары купленными и видеть их отдельно в списке «Куплено», а участники — тоже видеть купленные товары, чтобы понимать, что уже куплено, и не покупать это дважды.
+-
+-## API
+-
+-- У товаров появляется поле `"bought": bool`, у новых товаров `false`.
+-- `PUT /api/items/{id}/bought` с телом `{"bought": bool}` устанавливает флаг и возвращает `200` и товар. Это может делать только шоппер списка, к которому относится товар, для любого товара в нём; все остальные получают `403`.
+-
+-## Интерфейс
+-
+-- У шоппера у каждого товара есть чекбокс. Отметка переносит товар из «Купить» во второй список «Куплено»; снятие отметки возвращает его обратно.
+-- Участники тоже видят список «Куплено», но чекбоксов у них нет.
+-
+-## Критерии приёмки
+-
+-- **AC-22** У нового товара `bought` равно `false`.
+-- **AC-23** Шоппер отмечает товар участника купленным: `200` и `bought` `true`, в списке тоже; `{"bought": false}` возвращает как было.
+-- **AC-24** Участник получает `403`; `{"bought": "maybe"}` — `422`; несуществующий id товара — `404`.
+-- **AC-25** Шоппер отмечает товар, и он переходит из «Купить» в «Куплено»; это сохраняется после перезагрузки страницы.
+-- **AC-26** Шоппер снимает отметку с товара в «Куплено», и он возвращается в «Купить».
+-- **AC-27** Участник не видит чекбоксов и видит купленный шоппером товар в «Куплено».
+\ No newline at end of file
+diff --git a/stories/S-06.md b/stories/S-06.md
+new file mode 100644
+index 0000000..561532c
+--- /dev/null
++++ b/stories/S-06.md
+@@ -0,0 +1,25 @@
++# S-06 Завершение похода и история
++
++Как шоппер, я хочу завершать поход — уносить купленные товары в историю, чтобы список оставался коротким, а прошлые походы сохранялись для всех участников.
++
++## API
++
++- `POST /api/lists/{id}/trips` завершает поход: каждый купленный товар списка становится товаром нового похода и удаляется из списка; некупленные остаются. Возвращает `201` и поход. Это может делать только шоппер; участники получают `403`.
++- Если купленных товаров нет, ответ — `409`, и ничего не меняется.
++- `GET /api/lists/{id}/trips` возвращает `200` и все походы списка, новые первыми. Читать могут шоппер и участники.
++- Поход: `{"id": int, "finished_at": string, "items": [{"name": string, "quantity": int, "note": string | null, "author_name": string}]}`.
++
++## Интерфейс
++
++- Шоппер видит кнопку «Завершить покупки», неактивную, пока «Куплено» пуст. Участники её не видят.
++- Все в списке видят список «История», где на каждый поход приходится один элемент, новые первыми. Он показывает дату `finished_at` по UTC в виде `YYYY-MM-DD` и число товаров с правильным окончанием: «1 товар», «2 товара», «5 товаров» (21 товар, 22 товара, 11 товаров, 12 товаров).
++- После «Завершить покупки» список «Куплено» пуст, а новый поход стоит первым в «История», без перезагрузки страницы.
++
++## Критерии приёмки
++
++- **AC-28** При двух купленных товарах и одном некупленном шоппер завершает поход: `201` с двумя товарами; в списке остаётся только некупленный.
++- **AC-29** Без купленных товаров завершение возвращает `409`, и поход не появляется.
++- **AC-30** Участник получает `403` при завершении, но может читать походы; пользователь, который не присоединился, получает `403` на оба запроса.
++- **AC-31** Походы возвращаются новыми первыми; товары похода сохраняют количество, заметку и имя автора.
++- **AC-32** У шоппера «Завершить покупки» неактивна, пока ничего не куплено, и активна после отметки товара; участник кнопку не видит.
++- **AC-33** После «Завершить покупки» список «Куплено» пуст, а первый элемент «История» показывает дату и «2 товара»; это сохраняется после перезагрузки страницы.
+\ No newline at end of file
+diff --git a/tests/test_s06.py b/tests/test_s06.py
+new file mode 100644
+index 0000000..73bb8f2
+--- /dev/null
++++ b/tests/test_s06.py
+@@ -0,0 +1,311 @@
++"""Tests for S-06: finishing a shopping trip and trip history.
++
++Covering acceptance criteria AC-28...AC-31 (API part), FR-001...FR-008 and
++the contracts in specs/001-s-06/contracts/api.md. Isolated database per test
++via monkeypatched db.DB_PATH (pattern of tests/test_s05.py).
++"""
++
++import pytest
++from fastapi.testclient import TestClient
++
++from app import db
++from app.main import app as fastapi_app
++
++
++@pytest.fixture()
++def client(tmp_path, monkeypatch) -> TestClient:
++    """TestClient against `app.main:app` with an isolated SQLite database."""
++    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
++    return TestClient(fastapi_app)
++
++
++def _register(client: TestClient, name: str) -> dict:
++    r = client.post("/api/users", json={"name": name})
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def _auth(user: dict) -> dict:
++    return {"Authorization": f"Bearer {user['token']}"}
++
++
++def _create_list(client: TestClient, owner: dict, title: str = "Продукты") -> dict:
++    r = client.post("/api/lists", json={"title": title}, headers=_auth(owner))
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def _join_list(client: TestClient, list_id: str, member: dict):
++    return client.post(f"/api/lists/{list_id}/join", headers=_auth(member))
++
++
++def _add_item(client: TestClient, list_id: str, author: dict, body: dict) -> dict:
++    r = client.post(
++        f"/api/lists/{list_id}/items", json=body, headers=_auth(author)
++    )
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def _mark_bought(client: TestClient, item: dict, shopper: dict):
++    r = client.put(
++        f"/api/items/{item['id']}/bought",
++        json={"bought": True},
++        headers=_auth(shopper),
++    )
++    assert r.status_code == 200, r.text
++
++
++def _post_trips(client: TestClient, list_id: str, actor: dict):
++    return client.post(f"/api/lists/{list_id}/trips", headers=_auth(actor))
++
++
++def _get_trips(client: TestClient, list_id: str, actor: dict):
++    return client.get(f"/api/lists/{list_id}/trips", headers=_auth(actor))
++
++
++def _count_trips(list_id: str) -> int:
++    """Direct count in the trips table — independence from the API (T003)."""
++    conn = db.get_db()
++    try:
++        row = conn.execute(
++            "SELECT COUNT(*) AS n FROM trips WHERE list_id = ?", (list_id,)
++        ).fetchone()
++        return row["n"]
++    finally:
++        conn.close()
++
++
++# --- User Story 1: finishing a trip (AC-28, FR-001...FR-005, FR-008) ---
++
++
++def test_finish_trip_moves_bought_items_only(client: TestClient):
++    """AC-28: 2 купленных + 1 некупленный → 201 с ровно этими 2 товарами;
++    в списке остаётся только некупленный."""
++    shopper = _register(client, "Маша")
++    lst = _create_list(client, shopper)
++    bread = _add_item(client, lst["id"], shopper, {"name": "Хлеб", "quantity": 2})
++    milk = _add_item(client, lst["id"], shopper, {"name": "Молоко", "note": "топлёное"})
++    apples = _add_item(client, lst["id"], shopper, {"name": "Яблоки"})
++    _mark_bought(client, bread, shopper)
++    _mark_bought(client, milk, shopper)
++
++    r = _post_trips(client, lst["id"], shopper)
++    assert r.status_code == 201, r.text
++    trip = r.json()
++    assert isinstance(trip["id"], int)
++    # finished_at — ISO 8601 строка (FR-003); формально проверяем парсингом.
++    from datetime import datetime
++
++    assert datetime.fromisoformat(trip["finished_at"]) is not None
++    # Ровно 2 купленных товара с полями контракта (FR-002, contracts/api.md).
++    assert [i["name"] for i in trip["items"]] == ["Хлеб", "Молоко"]
++    assert trip["items"][0] == {
++        "name": "Хлеб",
++        "quantity": 2,
++        "note": None,  # пустая заметка остаётся null (FR-008)
++        "author_name": "Маша",
++    }
++    assert trip["items"][1] == {
++        "name": "Молоко",
++        "quantity": 1,
++        "note": "топлёное",
++        "author_name": "Маша",
++    }
++    # В списке остался только некупленный товар (AC-28, SC-001).
++    items = client.get(f"/api/lists/{lst['id']}/items", headers=_auth(shopper)).json()
++    assert [i["id"] for i in items] == [apples["id"]]
++
++
++def test_finish_trip_without_bought_items_conflict(client: TestClient):
++    """AC-29: нет купленных товаров → 409; поход не создан, товары на месте."""
++    shopper = _register(client, "Маша")
++    lst = _create_list(client, shopper)
++    _add_item(client, lst["id"], shopper, {"name": "Хлеб"})
++    _add_item(client, lst["id"], shopper, {"name": "Молоко"})
++
++    r = _post_trips(client, lst["id"], shopper)
++    assert r.status_code == 409, r.text
++    # Поход не создан — прямой запрос к таблице trips (T003).
++    assert _count_trips(lst["id"]) == 0
++    # Товары на месте (FR-005: ничего не меняется).
++    items = client.get(f"/api/lists/{lst['id']}/items", headers=_auth(shopper)).json()
++    assert [i["name"] for i in items] == ["Хлеб", "Молоко"]
++
++
++def test_finish_trip_empty_list_conflict(client: TestClient):
++    """AC-29: пустой список (нет товаров вовсе) → 409, ничего не меняется."""
++    shopper = _register(client, "Маша")
++    lst = _create_list(client, shopper)
++
++    r = _post_trips(client, lst["id"], shopper)
++    assert r.status_code == 409, r.text
++    assert _count_trips(lst["id"]) == 0
++
++
++# --- User Story 2: trip history (AC-31, FR-006, FR-008) ---
++
++
++def test_history_returns_trips_newest_first(client: TestClient):
++    """AC-31: два завершённых похода → 200, массив из 2 походов новых первыми
++    (id 2, затем 1); товары сохраняют name/quantity/note/author_name."""
++    shopper = _register(client, "Маша")
++    lst = _create_list(client, shopper)
++    first = _add_item(client, lst["id"], shopper, {"name": "Хлеб", "quantity": 2})
++    _mark_bought(client, first, shopper)
++    assert _post_trips(client, lst["id"], shopper).status_code == 201
++
++    second = _add_item(client, lst["id"], shopper, {"name": "Сок", "note": "яблочный"})
++    _mark_bought(client, second, shopper)
++    r = _post_trips(client, lst["id"], shopper)
++    assert r.status_code == 201, r.text
++    second_trip_id = r.json()["id"]
++
++    r = _get_trips(client, lst["id"], shopper)
++    assert r.status_code == 200, r.text
++    trips = r.json()
++    assert [t["id"] for t in trips] == [second_trip_id, 1]  # новые первыми (FR-006)
++    assert trips[0]["items"] == [
++        {"name": "Сок", "quantity": 1, "note": "яблочный", "author_name": "Маша"}
++    ]
++    assert trips[1]["items"] == [
++        {"name": "Хлеб", "quantity": 2, "note": None, "author_name": "Маша"}
++    ]
++
++
++def test_history_empty_for_new_list(client: TestClient):
++    """FR-006: походов нет → 200 и пустой массив."""
++    shopper = _register(client, "Маша")
++    lst = _create_list(client, shopper)
++
++    r = _get_trips(client, lst["id"], shopper)
++    assert r.status_code == 200, r.text
++    assert r.json() == []
++
++
++def test_history_items_of_different_authors_kept(client: TestClient):
++    """Edge Cases: купленные товары разных авторов уходят в поход целиком,
++    каждый сохраняет своё author_name (FR-008)."""
++    shopper = _register(client, "Маша")
++    member = _register(client, "Петя")
++    lst = _create_list(client, shopper)
++    assert _join_list(client, lst["id"], member).status_code == 200
++    a = _add_item(client, lst["id"], shopper, {"name": "Хлеб"})
++    b = _add_item(client, lst["id"], member, {"name": "Молоко"})
++    _mark_bought(client, a, shopper)
++    _mark_bought(client, b, shopper)
++
++    r = _post_trips(client, lst["id"], shopper)
++    assert r.status_code == 201, r.text
++    assert r.json()["items"] == [
++        {"name": "Хлеб", "quantity": 1, "note": None, "author_name": "Маша"},
++        {"name": "Молоко", "quantity": 1, "note": None, "author_name": "Петя"},
++    ]
++
++
++def test_history_can_be_seeded_directly(client: TestClient):
++    """Полная независимость от US1: прямая посевка trips/trip_items читается
++    через GET; товар с note = NULL сохраняется как null (FR-008)."""
++    shopper = _register(client, "Маша")
++    lst = _create_list(client, shopper)
++    conn = db.get_db()
++    try:
++        cur = conn.execute(
++            "INSERT INTO trips (list_id, finished_at) VALUES (?, ?)",
++            (lst["id"], "2026-12-16T09:15:00+00:00"),
++        )
++        conn.execute(
++            """
++            INSERT INTO trip_items (trip_id, name, quantity, note, author_name)
++            VALUES (?, ?, ?, NULL, ?)
++            """,
++            (cur.lastrowid, "Хлеб", 2, "Маша"),
++        )
++        conn.commit()
++    finally:
++        conn.close()
++
++    r = _get_trips(client, lst["id"], shopper)
++    assert r.status_code == 200, r.text
++    trips = r.json()
++    assert len(trips) == 1
++    assert trips[0]["finished_at"] == "2026-12-16T09:15:00+00:00"
++    assert trips[0]["items"] == [
++        {"name": "Хлеб", "quantity": 2, "note": None, "author_name": "Маша"}
++    ]
++
++
++# --- User Story 3: access matrix (AC-30, FR-004, FR-007) ---
++
++
++def test_member_cannot_finish_but_can_read(client: TestClient):
++    """AC-30: участник — POST → 403 (ничего не меняется), GET → 200."""
++    shopper = _register(client, "Маша")
++    member = _register(client, "Петя")
++    lst = _create_list(client, shopper)
++    assert _join_list(client, lst["id"], member).status_code == 200
++    item = _add_item(client, lst["id"], member, {"name": "Молоко"})
++    _mark_bought(client, item, shopper)
++
++    r = _post_trips(client, lst["id"], member)
++    assert r.status_code == 403, r.text
++    # После 403 ничего не меняется (FR-004).
++    assert _count_trips(lst["id"]) == 0
++    items = client.get(f"/api/lists/{lst['id']}/items", headers=_auth(member)).json()
++    assert [i["name"] for i in items] == ["Молоко"]
++
++    assert _get_trips(client, lst["id"], member).status_code == 200
++
++
++def test_non_member_gets_403_on_both(client: TestClient):
++    """AC-30: пользователь, не присоединившийся к списку, — оба запроса 403."""
++    shopper = _register(client, "Маша")
++    stranger = _register(client, "Ваня")
++    lst = _create_list(client, shopper)
++    item = _add_item(client, lst["id"], shopper, {"name": "Молоко"})
++    _mark_bought(client, item, shopper)
++
++    assert _post_trips(client, lst["id"], stranger).status_code == 403
++    assert _get_trips(client, lst["id"], stranger).status_code == 403
++    assert _count_trips(lst["id"]) == 0
++
++
++def test_missing_or_unknown_token_gives_401(client: TestClient):
++    """CONTRACT: без заголовка Authorization и с неизвестным токеном — 401
++    на оба маршрута."""
++    shopper = _register(client, "Маша")
++    lst = _create_list(client, shopper)
++
++    assert client.post(f"/api/lists/{lst['id']}/trips").status_code == 401
++    assert client.get(f"/api/lists/{lst['id']}/trips").status_code == 401
++
++    bad = {"Authorization": "Bearer unknown-token"}
++    assert client.post(f"/api/lists/{lst['id']}/trips", headers=bad).status_code == 401
++    assert client.get(f"/api/lists/{lst['id']}/trips", headers=bad).status_code == 401
++
++
++def test_missing_list_gives_404(client: TestClient):
++    """CONTRACT: несуществующий {list_id} — 404 на оба маршрута."""
++    shopper = _register(client, "Маша")
++
++    r = _post_trips(client, "no-such-id", shopper)
++    assert r.status_code == 404, r.text
++    r = _get_trips(client, "no-such-id", shopper)
++    assert r.status_code == 404, r.text
++
++
++def test_member_bought_item_not_moved_on_403(client: TestClient):
++    """После 403 купленные товары остаются в списке, trips не пополняется
++    (FR-004, T007)."""
++    shopper = _register(client, "Маша")
++    member = _register(client, "Петя")
++    lst = _create_list(client, shopper)
++    assert _join_list(client, lst["id"], member).status_code == 200
++    item = _add_item(client, lst["id"], member, {"name": "Хлеб"})
++    _mark_bought(client, item, shopper)
++
++    assert _post_trips(client, lst["id"], member).status_code == 403
++    assert _count_trips(lst["id"]) == 0
++    items = client.get(f"/api/lists/{lst['id']}/items", headers=_auth(shopper)).json()
++    assert [i["name"] for i in items] == ["Хлеб"]
++    assert items[0]["bought"] is True
+\ No newline at end of file
+diff --git a/tests/test_s06_ui.py b/tests/test_s06_ui.py
+new file mode 100644
+index 0000000..907298e
+--- /dev/null
++++ b/tests/test_s06_ui.py
+@@ -0,0 +1,255 @@
++"""UI acceptance tests for S-06 (specs/001-s-06/spec.md, AC-32/AC-33, FR-011).
++
++The fixture starts `uvicorn app.main:app` on a free port in the background
++with an isolated database and stops it after the session (constitution: never
++run the server in the foreground).
++"""
++
++import os
++import re
++import socket
++import sqlite3
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++import httpx
++import pytest
++from playwright.sync_api import expect
++
++PROJECT_ROOT = Path(__file__).resolve().parent.parent
++
++
++def _free_port() -> int:
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++@pytest.fixture(scope="session")
++def server(tmp_path_factory):
++    """Background uvicorn on a free port with an isolated SQLite database.
++
++    Yields (base_url, db_path) — db_path is used to seed trip history rows
++    directly for the Russian plural forms test (FR-011, SC-006).
++    """
++    db_path = tmp_path_factory.mktemp("s06_ui") / "ui.db"
++    port = _free_port()
++    env = {**os.environ, "SHOPPING_DB": str(db_path)}
++    proc = subprocess.Popen(
++        [sys.executable, "-m", "uvicorn", "app.main:app", "--port", str(port)],
++        env=env,
++        cwd=str(PROJECT_ROOT),
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++    )
++    deadline = time.monotonic() + 30
++    while time.monotonic() < deadline:
++        try:
++            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
++                break
++        except OSError:
++            time.sleep(0.1)
++    else:
++        proc.terminate()
++        pytest.fail("uvicorn did not start in time")
++    try:
++        yield f"http://127.0.0.1:{port}", db_path
++    finally:
++        proc.terminate()
++        proc.wait(timeout=10)
++
++
++def _register(server: str, name: str) -> dict:
++    r = httpx.post(server + "/api/users", json={"name": name})
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def _auth(user: dict) -> dict:
++    return {"Authorization": f"Bearer {user['token']}"}
++
++
++def _create_list(server: str, owner: dict, title: str = "Продукты") -> dict:
++    r = httpx.post(server + "/api/lists", json={"title": title}, headers=_auth(owner))
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def _join_list(server: str, list_id: str, member: dict):
++    r = httpx.post(f"{server}/api/lists/{list_id}/join", headers=_auth(member))
++    assert r.status_code == 200, r.text
++
++
++def _add_item(server: str, list_id: str, author: dict, body: dict) -> dict:
++    r = httpx.post(
++        f"{server}/api/lists/{list_id}/items", json=body, headers=_auth(author)
++    )
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def _mark_bought(server: str, item: dict, shopper: dict) -> None:
++    r = httpx.put(
++        f"{server}/api/items/{item['id']}/bought",
++        json={"bought": True},
++        headers=_auth(shopper),
++    )
++    assert r.status_code == 200, r.text
++
++
++def _login_and_open_list(page, server: str, user: dict, list_id: str) -> None:
++    """Авторизация страницы токеном и открытие карточки списка кнопкой «Открыть»."""
++    page.goto(server + "/")
++    page.evaluate("t => localStorage.setItem('shopping_token', t)", user["token"])
++    page.reload()
++    page.get_by_role("button", name="Открыть").click()
++    page.wait_for_selector('ul[aria-label="Куплено"]', state="attached")
++
++
++def _seed_trip(db_path: str, list_id: str, finished_at: str, items: list[tuple]) -> None:
++    """Прямая посевка похода для проверки окончаний и порядка (FR-006, FR-011)."""
++    conn = sqlite3.connect(db_path)
++    try:
++        cur = conn.execute(
++            "INSERT INTO trips (list_id, finished_at) VALUES (?, ?)",
++            (list_id, finished_at),
++        )
++        for name, quantity, note, author_name in items:
++            conn.execute(
++                """
++                INSERT INTO trip_items (trip_id, name, quantity, note, author_name)
++                VALUES (?, ?, ?, ?, ?)
++                """,
++                (cur.lastrowid, name, quantity, note, author_name),
++            )
++        conn.commit()
++    finally:
++        conn.close()
++
++
++# --- User Story 4: finish button visibility and state (AC-32, FR-009) ---
++
++
++def test_finish_button_disabled_until_bought_enabled_after(server, page):
++    """AC-32: кнопка «Завершить покупки» неактивна при пустом «Куплено» и
++    активна после отметки товара купленным."""
++    base, _ = server
++    shopper = _register(base, "Шоппер")
++    lst = _create_list(base, shopper)
++    item = _add_item(base, lst["id"], shopper, {"name": "Молоко"})
++    _login_and_open_list(page, base, shopper, lst["id"])
++
++    button = page.get_by_role("button", name="Завершить покупки")
++    expect(button).to_have_count(1)
++    expect(button).to_be_disabled()  # «Куплено» пуста
++
++    checkbox = page.get_by_role("checkbox", name=re.compile("Молоко"))
++    checkbox.check()
++
++    expect(page.get_by_role("button", name="Завершить покупки")).to_be_enabled()
++
++
++def test_finish_button_not_visible_to_member(server, browser):
++    """AC-32: участнику списка кнопка «Завершить покупки» не видна."""
++    base, _ = server
++    shopper = _register(base, "Шоппер")
++    member = _register(base, "Участник")
++    lst = _create_list(base, shopper)
++    _join_list(base, lst["id"], member)
++
++    context = browser.new_context()
++    mpage = context.new_page()
++    try:
++        _login_and_open_list(mpage, base, member, lst["id"])
++        expect(mpage.get_by_role("button", name="Завершить покупки")).to_have_count(0)
++        # Раздел «История» виден всем участникам (FR-010).
++        expect(mpage.get_by_role("heading", name="История")).to_have_count(1)
++    finally:
++        context.close()
++
++
++# --- User Story 4: finishing without reload and history (AC-33, FR-012) ---
++
++
++def test_finish_trip_updates_history_without_reload(server, page):
++    """AC-33: после «Завершить покупки» — «Куплено» пуст, новый поход первым
++    в «История», полная перезагрузка не происходит; после перезагрузки
++    страницы картина та же."""
++    base, _ = server
++    shopper = _register(base, "Шоппер")
++    lst = _create_list(base, shopper)
++    item1 = _add_item(base, lst["id"], shopper, {"name": "Молоко"})
++    item2 = _add_item(base, lst["id"], shopper, {"name": "Хлеб"})
++    _mark_bought(base, item1, shopper)
++    _mark_bought(base, item2, shopper)
++    _login_and_open_list(page, base, shopper, lst["id"])
++
++    button = page.get_by_role("button", name="Завершить покупки")
++    expect(button).to_be_enabled()
++
++    page.evaluate("() => { window.__no_reload = true; }")
++    button.click()
++
++    # Marker на window жив — полной перезагрузки не было (FR-012).
++    assert page.evaluate("() => window.__no_reload === true")
++    # «Куплено» пуст, купленных товаров в списке нет.
++    expect(page.locator('ul[aria-label="Куплено"] li')).to_have_count(0)
++    # Новый поход первым в «История»: дата YYYY-MM-DD (UTC) и «2 товара».
++    first_trip = page.locator(".trip-history .trip-item").first
++    expect(first_trip).to_contain_text(re.compile(r"\d{4}-\d{2}-\d{2}"))
++    expect(first_trip.locator(".trip-count")).to_have_text("2 товара")
++
++    # После перезагрузки страницы картина та же (AC-33).
++    page.reload()
++    page.get_by_role("button", name="Открыть").click()
++    page.wait_for_selector(".trip-history", state="attached")
++    expect(page.locator(".trip-history .trip-item")).to_have_count(1)
++    expect(page.locator(".trip-history .trip-item").first.locator(".trip-count")).to_have_text(
++        "2 товара"
++    )
++    expect(page.locator('ul[aria-label="Куплено"] li')).to_have_count(0)
++
++
++# --- User Story 4: date and Russian plural forms (FR-010, FR-011, SC-006) ---
++
++
++def test_history_date_and_plural_forms(server, page):
++    """FR-010/FR-011/SC-006: дата YYYY-MM-DD и окончания «товар/товара/
++    товаров» для 1, 2, 5, 11, 12, 21, 22 товаров; новые первыми."""
++    base, db_path = server
++    shopper = _register(base, "Шоппер-окончания")
++    lst = _create_list(base, shopper, title="Окончания")
++
++    # Сеять походы напрямую; порядок «новые первыми» — по finished_at DESC.
++    forms = [
++        ("2026-01-01T10:00:00+00:00", 1, "1 товар"),
++        ("2026-01-02T10:00:00+00:00", 2, "2 товара"),
++        ("2026-01-03T10:00:00+00:00", 5, "5 товаров"),
++        ("2026-01-04T10:00:00+00:00", 11, "11 товаров"),
++        ("2026-01-05T10:00:00+00:00", 12, "12 товаров"),
++        ("2026-01-06T10:00:00+00:00", 21, "21 товар"),
++        ("2026-01-07T10:00:00+00:00", 22, "22 товара"),
++    ]
++    for finished_at, count, _ in forms:
++        # В trip_items похода — `count` записей: каждое считается товаром.
++        _seed_trip(
++            db_path,
++            lst["id"],
++            finished_at,
++            [(f"Товар-{i}", 1, None, "Шоппер") for i in range(count)],
++        )
++
++    _login_and_open_list(page, base, shopper, lst["id"])
++
++    page.wait_for_selector(".trip-history .trip-item", state="attached")
++    trips = page.locator(".trip-history .trip-item")
++    expect(trips).to_have_count(7)
++    # Новые первыми: самый свежий finished_at — первый элемент.
++    expected_counts = [text for _, _, text in reversed(forms)]
++    expected_dates = [date[:10] for date, _, _ in reversed(forms)]
++    for i, (count_text, date) in enumerate(zip(expected_counts, expected_dates)):
++        trip = trips.nth(i)
++        expect(trip.locator(".trip-count")).to_have_text(count_text)
++        expect(trip.locator(".trip-date")).to_have_text(date)
+\ No newline at end of file
