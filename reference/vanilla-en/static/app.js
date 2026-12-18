@@ -11,12 +11,25 @@ const T = {
   listId: "List ID",
   joinList: "Join list",
   myLists: "My lists",
+  archivedLists: "Archived lists",
   open: "Open",
   shareId: "Share this ID with your family:",
   itemName: "Item name",
   quantity: "Quantity",
   note: "Note",
+  category: "Category",
+  price: "Price",
   add: "Add",
+  showCategory: "Show category",
+  allCategories: "All categories",
+  categories: {
+    Produce: "Produce",
+    Dairy: "Dairy",
+    Bakery: "Bakery",
+    Meat: "Meat",
+    Household: "Household",
+    Other: "Other",
+  },
   toBuy: "To buy",
   bought: "Bought",
   increase: "Increase quantity",
@@ -26,16 +39,37 @@ const T = {
   history: "History",
   addAllAgain: "Add all again",
   itemsCount: (n) => (n === 1 ? "1 item" : `${n} items`),
+  total: "Total:",
+  budget: "Budget",
+  saveBudget: "Save budget",
+  overBudget: "Over budget",
+  members: "Members",
+  shopperMark: "(shopper)",
+  remove: "Remove",
+  makeShopper: "Make shopper",
+  leaveList: "Leave list",
+  newTitle: "New title",
+  rename: "Rename",
+  oftenBought: "Often bought",
+  tripsCount: (n) => (n === 1 ? "1 trip" : `${n} trips`),
+  addToList: "Add to list",
+  archiveList: "Archive list",
+  restoreList: "Restore list",
+  archivedNote: "This list is archived.",
 };
 
+const CATEGORIES = ["Produce", "Dairy", "Bakery", "Meat", "Household", "Other"];
 const TOKEN_KEY = "shopping_token";
 
 const state = {
   me: null,
   lists: [],
-  current: null, // the open list
+  current: null, // the open list, with members
   items: [],
   trips: [],
+  summary: null,
+  frequent: [],
+  filter: "", // category shown in "To buy"; "" is all
   error: "",
 };
 
@@ -92,12 +126,21 @@ async function loadAccount() {
 }
 
 async function refreshList() {
-  const id = state.current.id;
-  [state.items, state.trips] = await Promise.all([
-    api(`/api/lists/${id}/items`),
-    api(`/api/lists/${id}/trips`),
-  ]);
+  const id = encodeURIComponent(state.current.id);
+  [state.current, state.items, state.trips, state.summary, state.frequent, state.lists] =
+    await Promise.all([
+      api(`/api/lists/${id}`),
+      api(`/api/lists/${id}/items`),
+      api(`/api/lists/${id}/trips`),
+      api(`/api/lists/${id}/summary`),
+      api(`/api/lists/${id}/frequent`),
+      api("/api/lists"),
+    ]);
 }
+
+// Money: the API keeps cents, the UI shows and reads units with two decimals.
+const money = (cents) => (cents / 100).toFixed(2);
+const toCents = (text) => (text.trim() === "" ? null : Math.round(Number(text) * 100));
 
 // Actions
 
@@ -122,7 +165,8 @@ const joinList = (id) =>
 
 const openList = (id) =>
   run(async () => {
-    state.current = await api(`/api/lists/${encodeURIComponent(id)}`);
+    state.current = { id };
+    state.filter = "";
     await refreshList();
   });
 
@@ -132,13 +176,18 @@ const inList = (action) =>
     await refreshList();
   });
 
-const addItem = (name, quantity, note) =>
+const listPath = () => `/api/lists/${encodeURIComponent(state.current.id)}`;
+
+const addItem = (name, quantity, note, category, price) =>
   inList(() =>
-    api(`/api/lists/${state.current.id}/items`, {
+    api(`${listPath()}/items`, {
       method: "POST",
-      body: { name, quantity: Number(quantity) || 1, note: note.trim() ? note : null },
+      body: { name, quantity: Number(quantity) || 1, note: note.trim() ? note : null, category,
+        price: toCents(price) },
     }),
   );
+
+const addOne = (name) => inList(() => api(`${listPath()}/items`, { method: "POST", body: { name } }));
 
 const changeQuantity = (item, delta) =>
   inList(() => api(`/api/items/${item.id}`, { method: "PATCH", body: { quantity: item.quantity + delta } }));
@@ -148,9 +197,24 @@ const deleteItem = (item) => inList(() => api(`/api/items/${item.id}`, { method:
 const setBought = (item, bought) =>
   inList(() => api(`/api/items/${item.id}/bought`, { method: "PUT", body: { bought } }));
 
-const finishTrip = () => inList(() => api(`/api/lists/${state.current.id}/trips`, { method: "POST" }));
+const finishTrip = () => inList(() => api(`${listPath()}/trips`, { method: "POST" }));
 
 const readdTrip = (trip) => inList(() => api(`/api/trips/${trip.id}/readd`, { method: "POST" }));
+
+const updateList = (changes) => inList(() => api(listPath(), { method: "PATCH", body: changes }));
+
+const removeMember = (member) =>
+  inList(() => api(`${listPath()}/members/${member.id}`, { method: "DELETE" }));
+
+const makeShopper = (member) =>
+  inList(() => api(`${listPath()}/owner`, { method: "PUT", body: { user_id: member.id } }));
+
+const leaveList = () =>
+  run(async () => {
+    await api(`${listPath()}/leave`, { method: "POST" });
+    state.current = null;
+    state.lists = await api("/api/lists");
+  });
 
 // Rendering
 
@@ -176,6 +240,12 @@ function form(onSubmit, ...children) {
   return el("form", { onsubmit: (event) => { event.preventDefault(); onSubmit(); } }, ...children);
 }
 
+function select(options, value) {
+  const node = el("select", {}, options.map(([v, text]) => el("option", { value: v }, text)));
+  node.value = value;
+  return node;
+}
+
 function itemLabel(item) {
   return item.quantity > 1 ? `${item.name} (${item.quantity})` : item.name;
 }
@@ -187,9 +257,17 @@ function signUpView() {
     el("button", { type: "submit" }, T.start));
 }
 
+function listLinks(lists) {
+  return lists.map((lst) =>
+    el("li", {}, `${lst.title} `,
+      el("button", { type: "button", onclick: () => openList(lst.id) }, T.open)));
+}
+
 function listsView() {
   const title = el("input", { type: "text" });
   const listId = el("input", { type: "text" });
+  const active = state.lists.filter((lst) => !lst.archived);
+  const archived = state.lists.filter((lst) => lst.archived);
   return [
     el("p", {}, `${T.signedInAs} `, el("strong", {}, state.me.name)),
     form(() => createList(title.value),
@@ -199,25 +277,26 @@ function listsView() {
       labeled("list-id", T.listId, listId),
       el("button", { type: "submit" }, T.joinList)),
     el("h2", {}, T.myLists),
-    el("ul", { "aria-label": T.myLists },
-      state.lists.map((lst) =>
-        el("li", {}, `${lst.title} `,
-          el("button", { type: "button", onclick: () => openList(lst.id) }, T.open)))),
+    el("ul", { "aria-label": T.myLists }, listLinks(active)),
+    el("h2", {}, T.archivedLists),
+    el("ul", { "aria-label": T.archivedLists }, listLinks(archived)),
   ];
 }
 
-function itemRow(item, isShopper) {
+function itemRow(item, isShopper, editable) {
   const mine = item.author_id === state.me.id;
   return el("li", {},
-    isShopper
+    isShopper && editable
       ? el("input", { type: "checkbox", checked: item.bought, "aria-label": item.name,
           onchange: () => setBought(item, !item.bought) })
       : null,
     " ",
     el("span", { class: "name" }, itemLabel(item)),
+    item.price !== null ? el("span", { class: "price" }, ` @ ${money(item.price)}`) : null,
+    el("span", { class: "category" }, ` [${T.categories[item.category]}]`),
     el("span", { class: "author" }, ` · ${item.author_name}`),
     item.note ? el("span", { class: "note" }, ` — ${item.note}`) : null,
-    mine && !item.bought
+    mine && !item.bought && editable
       ? [
           " ",
           el("button", { type: "button", "aria-label": T.increase, title: T.increase,
@@ -229,39 +308,97 @@ function itemRow(item, isShopper) {
       : null);
 }
 
-function tripRow(trip) {
+function tripRow(trip, editable) {
   const what = trip.items.map(itemLabel).join(", ");
   return el("li", {},
     `${trip.finished_at.slice(0, 10)} — ${T.itemsCount(trip.items.length)}: ${what} `,
-    el("button", { type: "button", onclick: () => readdTrip(trip) }, T.addAllAgain));
+    editable ? el("button", { type: "button", onclick: () => readdTrip(trip) }, T.addAllAgain) : null);
+}
+
+function memberRow(member, lst, isShopper) {
+  const isOwner = member.id === lst.owner_id;
+  return el("li", {},
+    isOwner ? `${member.name} ${T.shopperMark}` : member.name,
+    isShopper && !isOwner
+      ? [
+          " ",
+          el("button", { type: "button", onclick: () => removeMember(member) }, T.remove),
+          el("button", { type: "button", onclick: () => makeShopper(member) }, T.makeShopper),
+        ]
+      : null);
+}
+
+function frequentRow(entry, editable) {
+  return el("li", {},
+    `${entry.name}: ${T.tripsCount(entry.trips)} `,
+    editable ? el("button", { type: "button", onclick: () => addOne(entry.name) }, T.addToList) : null);
+}
+
+function addForm() {
+  const name = el("input", { type: "text" });
+  const quantity = el("input", { type: "number", min: 1, max: 99, value: "1" });
+  const note = el("input", { type: "text" });
+  const category = select(CATEGORIES.map((c) => [c, T.categories[c]]), "Other");
+  const price = el("input", { type: "number", min: 0, step: "0.01" });
+  return form(() => addItem(name.value, quantity.value, note.value, category.value, price.value),
+    labeled("item-name", T.itemName, name),
+    labeled("item-quantity", T.quantity, quantity),
+    labeled("item-note", T.note, note),
+    labeled("item-category", T.category, category),
+    labeled("item-price", T.price, price),
+    el("button", { type: "submit" }, T.add));
+}
+
+function shopperTools(lst) {
+  const budget = el("input", { type: "number", min: 0, step: "0.01",
+    value: lst.budget === null ? "" : money(lst.budget) });
+  const title = el("input", { type: "text" });
+  return [
+    form(() => updateList({ budget: toCents(budget.value) }),
+      labeled("list-budget", T.budget, budget),
+      el("button", { type: "submit" }, T.saveBudget)),
+    form(() => updateList({ title: title.value }),
+      labeled("list-new-title", T.newTitle, title),
+      el("button", { type: "submit" }, T.rename)),
+  ];
 }
 
 function listView() {
   const lst = state.current;
   const isShopper = lst.owner_id === state.me.id;
-  const toBuy = state.items.filter((item) => !item.bought);
+  const editable = !lst.archived;
+  const toBuy = state.items.filter((item) => !item.bought && (!state.filter || item.category === state.filter));
   const bought = state.items.filter((item) => item.bought);
-  const name = el("input", { type: "text" });
-  const quantity = el("input", { type: "number", min: 1, max: 99, value: "1" });
-  const note = el("input", { type: "text" });
+  const filter = select([["", T.allCategories], ...CATEGORIES.map((c) => [c, T.categories[c]])], state.filter);
+  filter.addEventListener("change", () => { state.filter = filter.value; render(); });
+  const summary = state.summary;
 
   return el("section", { class: "list" },
     el("h2", {}, lst.title),
     el("p", {}, `${T.shareId} `, el("code", {}, lst.id)),
-    form(() => addItem(name.value, quantity.value, note.value),
-      labeled("item-name", T.itemName, name),
-      labeled("item-quantity", T.quantity, quantity),
-      labeled("item-note", T.note, note),
-      el("button", { type: "submit" }, T.add)),
-    el("h3", {}, T.toBuy),
-    el("ul", { "aria-label": T.toBuy }, toBuy.map((item) => itemRow(item, isShopper))),
-    el("h3", {}, T.bought),
-    el("ul", { "aria-label": T.bought }, bought.map((item) => itemRow(item, isShopper))),
+    lst.archived ? el("p", { class: "archived" }, T.archivedNote) : null,
     isShopper
+      ? el("button", { type: "button", onclick: () => updateList({ archived: !lst.archived }) },
+          lst.archived ? T.restoreList : T.archiveList)
+      : el("button", { type: "button", onclick: leaveList }, T.leaveList),
+    isShopper ? shopperTools(lst) : null,
+    el("p", { class: "total" }, `${T.total} ${money(summary.to_buy + summary.bought)}`),
+    summary.over_budget ? el("p", { class: "over-budget" }, T.overBudget) : null,
+    editable ? addForm() : null,
+    el("h3", {}, T.toBuy),
+    labeled("show-category", T.showCategory, filter),
+    el("ul", { "aria-label": T.toBuy }, toBuy.map((item) => itemRow(item, isShopper, editable))),
+    el("h3", {}, T.bought),
+    el("ul", { "aria-label": T.bought }, bought.map((item) => itemRow(item, isShopper, editable))),
+    isShopper && editable
       ? el("button", { type: "button", disabled: bought.length === 0, onclick: finishTrip }, T.finish)
       : null,
     el("h3", {}, T.history),
-    el("ul", { "aria-label": T.history }, state.trips.map(tripRow)));
+    el("ul", { "aria-label": T.history }, state.trips.map((trip) => tripRow(trip, editable))),
+    el("h3", {}, T.oftenBought),
+    el("ul", { "aria-label": T.oftenBought }, state.frequent.map((entry) => frequentRow(entry, editable))),
+    el("h3", {}, T.members),
+    el("ul", { "aria-label": T.members }, lst.members.map((m) => memberRow(m, lst, isShopper))));
 }
 
 function render() {
@@ -270,7 +407,7 @@ function render() {
   let body;
   if (!token) body = [signUpView()];
   else if (!state.me) body = [el("p", {}, T.loading)];
-  else body = [...listsView(), state.current ? listView() : null];
+  else body = [...listsView(), state.current && state.current.members ? listView() : null];
   root.replaceChildren(
     el("h1", {}, T.appTitle),
     state.error ? el("p", { role: "alert", class: "error" }, state.error) : null,

@@ -30,6 +30,33 @@ LABELS = {
         "Finish shopping": "Завершить покупки",
         "History": "История",
         "Add all again": "Добавить снова",
+        "Category": "Категория",
+        "Show category": "Показать категорию",
+        "All categories": "Все категории",
+        "Produce": "Овощи и фрукты",
+        "Dairy": "Молочное",
+        "Bakery": "Выпечка",
+        "Meat": "Мясо",
+        "Household": "Хозтовары",
+        "Other": "Другое",
+        "Price": "Цена",
+        "Total:": "Итого:",
+        "Budget": "Бюджет",
+        "Save budget": "Сохранить бюджет",
+        "Over budget": "Бюджет превышен",
+        "Members": "Участники",
+        "(shopper)": "(шоппер)",
+        "Remove": "Исключить",
+        "Make shopper": "Сделать шоппером",
+        "Leave list": "Выйти из списка",
+        "New title": "Новое название",
+        "Rename": "Переименовать",
+        "Often bought": "Часто покупаем",
+        "Add to list": "В список",
+        "Archived lists": "Архив списков",
+        "Archive list": "В архив",
+        "Restore list": "Вернуть из архива",
+        "This list is archived.": "Список в архиве.",
     },
 }
 
@@ -38,16 +65,24 @@ def t(label):
     return LABELS[LANG].get(label, label)
 
 
+def _ru_plural(n, one, few, many):
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return few
+    return many
+
+
 def items_count(n):
     if LANG == "ru":
-        if n % 10 == 1 and n % 100 != 11:
-            word = "товар"
-        elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
-            word = "товара"
-        else:
-            word = "товаров"
-        return f"{n} {word}"
+        return f"{n} {_ru_plural(n, 'товар', 'товара', 'товаров')}"
     return f"{n} item" if n == 1 else f"{n} items"
+
+
+def trips_count(n):
+    if LANG == "ru":
+        return f"{n} {_ru_plural(n, 'поход', 'похода', 'походов')}"
+    return f"{n} trip" if n == 1 else f"{n} trips"
 
 
 # API steps. `user` is a conftest.User.
@@ -100,6 +135,27 @@ def trips(user, list_id):
     return r.json()
 
 
+def get_list(user, list_id):
+    r = user.client.get(f"/api/lists/{list_id}")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def update_list(user, list_id, **fields):
+    r = user.client.patch(f"/api/lists/{list_id}", json=fields)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def shop(family, *names):
+    """Bob adds the items, Anna buys them and finishes a trip. A name may be a (name, quantity) pair."""
+    for entry in names:
+        name, quantity = entry if isinstance(entry, tuple) else (entry, 1)
+        item = add_item(family.bob, family.list_id, name, quantity=quantity)
+        set_bought(family.anna, item["id"])
+    return finish_trip(family.anna, family.list_id)
+
+
 def eventually(check, timeout=5.0):
     """Retry check() until it stops raising AssertionError: the UI may save after it renders."""
     deadline = time.time() + timeout
@@ -140,6 +196,27 @@ def bought_list(page):
 
 def history(page):
     return named_list(page, "History")
+
+
+def members_list(page):
+    return named_list(page, "Members")
+
+
+def often_bought(page):
+    return named_list(page, "Often bought")
+
+
+def archived_lists(page):
+    return named_list(page, "Archived lists")
+
+
+def page_text(page):
+    return page.locator("body")
+
+
+def selected_text(select):
+    """The visible text of the selected option of a <select>."""
+    return select.evaluate("s => s.options[s.selectedIndex].text")
 
 
 def row(list_locator, text):
