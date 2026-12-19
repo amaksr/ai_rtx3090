@@ -57,6 +57,32 @@ LABELS = {
         "Archive list": "В архив",
         "Restore list": "Вернуть из архива",
         "This list is archived.": "Список в архиве.",
+        "(helper)": "(помощник)",
+        "Make helper": "Сделать помощником",
+        "Make member": "Сделать участником",
+        "Unit": "Единица",
+        "pcs": "шт",
+        "kg": "кг",
+        "l": "л",
+        "pack": "уп",
+        "Not available": "Нет в наличии",
+        "Back to list": "Вернуть в список",
+        "Comments": "Комментарии",
+        "Comment": "Комментарий",
+        "Send": "Отправить",
+        "Recently deleted": "Недавно удалённые",
+        "Restore": "Восстановить",
+        "Templates": "Шаблоны",
+        "Template name": "Название шаблона",
+        "Save as template": "Сохранить как шаблон",
+        "Use": "Применить",
+        "Delete template": "Удалить шаблон",
+        "Urgent": "Срочно",
+        "Mark as urgent": "Отметить срочным",
+        "Not urgent": "Не срочно",
+        "Activity": "Журнал",
+        "added": "добавление",
+        "deleted": "удаление",
     },
 }
 
@@ -83,6 +109,12 @@ def trips_count(n):
     if LANG == "ru":
         return f"{n} {_ru_plural(n, 'поход', 'похода', 'походов')}"
     return f"{n} trip" if n == 1 else f"{n} trips"
+
+
+def comments_count(n):
+    if LANG == "ru":
+        return f"{n} {_ru_plural(n, 'комментарий', 'комментария', 'комментариев')}"
+    return f"{n} comment" if n == 1 else f"{n} comments"
 
 
 # API steps. `user` is a conftest.User.
@@ -119,6 +151,65 @@ def item_named(user, list_id, name):
 
 def set_bought(user, item_id, bought=True):
     r = user.client.put(f"/api/items/{item_id}/bought", json={"bought": bought})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def set_unavailable(user, item_id, unavailable=True):
+    r = user.client.put(f"/api/items/{item_id}/unavailable", json={"unavailable": unavailable})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def set_role(user, list_id, user_id, role):
+    r = user.client.put(f"/api/lists/{list_id}/members/{user_id}/role", json={"role": role})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def add_comment(user, item_id, text):
+    r = user.client.post(f"/api/items/{item_id}/comments", json={"text": text})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def delete_item(user, item_id):
+    r = user.client.delete(f"/api/items/{item_id}")
+    assert r.status_code == 204, r.text
+
+
+def deleted_items(user, list_id):
+    r = user.client.get(f"/api/lists/{list_id}/deleted")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def restore(user, item_id):
+    r = user.client.post(f"/api/items/{item_id}/restore")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def save_template(user, list_id, name):
+    r = user.client.post(f"/api/lists/{list_id}/templates", json={"name": name})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def use_template(user, list_id, template_id):
+    r = user.client.post(f"/api/lists/{list_id}/templates/{template_id}/use")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def readd(user, trip_id):
+    r = user.client.post(f"/api/trips/{trip_id}/readd")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def summary(user, list_id):
+    r = user.client.get(f"/api/lists/{list_id}/summary")
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -171,7 +262,10 @@ def eventually(check, timeout=5.0):
 # UI steps
 
 def field(scope, label):
-    return scope.get_by_label(t(label), exact=True)
+    """A form field by its label. A <select> inside its <label> is found by role: there
+    get_by_label sees the options as a part of the label text."""
+    return scope.get_by_label(t(label), exact=True).or_(
+        scope.get_by_role("combobox", name=t(label), exact=True))
 
 
 def button(scope, name):
@@ -208,6 +302,22 @@ def often_bought(page):
 
 def archived_lists(page):
     return named_list(page, "Archived lists")
+
+
+def not_available(page):
+    return named_list(page, "Not available")
+
+
+def recently_deleted(page):
+    return named_list(page, "Recently deleted")
+
+
+def templates_list(page):
+    return named_list(page, "Templates")
+
+
+def activity_list(page):
+    return named_list(page, "Activity")
 
 
 def page_text(page):
