@@ -2,7 +2,7 @@ import pytest
 from playwright.sync_api import expect
 
 from helpers import (add_item, button, create_list, eventually, field, get_list, items, join,
-                     members_list, my_lists, open_as, row)
+                     members_list, my_lists, open_as, row, show_my_lists)
 
 
 @pytest.mark.ac("US-09.1")
@@ -83,6 +83,7 @@ def test_leave_in_ui(page, server, family):
         assert family.bob.client.get(f"/api/lists/{family.list_id}").status_code == 403
     eventually(left)
     page.reload()
+    show_my_lists(page)
     expect(row(my_lists(page), "Bob's list")).to_have_count(1)
     expect(row(my_lists(page), "Family")).to_have_count(0)
 
@@ -93,9 +94,10 @@ def test_rename_in_ui(page, server, family):
     field(page, "New title").fill("Weekend")
     button(page, "Rename").click()
     expect(page.get_by_role("heading", name="Weekend", exact=True)).to_be_visible()
-    expect(row(my_lists(page), "Weekend")).to_have_count(1)
-    expect(row(my_lists(page), "Family")).to_have_count(0)
 
     def saved():
         assert get_list(family.anna, family.list_id)["title"] == "Weekend"
     eventually(saved)
+    show_my_lists(page)
+    expect(row(my_lists(page), "Weekend")).to_have_count(1)
+    expect(row(my_lists(page), "Family")).to_have_count(0)

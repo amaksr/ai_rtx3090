@@ -2,7 +2,7 @@ import httpx
 import pytest
 from playwright.sync_api import expect
 
-from helpers import button, create_list, field, join, my_lists, open_list, row, sign_in
+from helpers import button, create_list, field, join, my_lists, open_list, row, show_my_lists, sign_in
 
 
 @pytest.mark.ac("US-01.1")
@@ -93,6 +93,7 @@ def test_sign_up_and_create_list_in_ui(page, server):
     expect(page.get_by_text(lst["id"]).first).to_be_visible()
 
     page.reload()
+    show_my_lists(page)
     expect(row(my_lists(page), "Family")).to_have_count(1)
     expect(field(page, "Your name")).to_be_hidden()
 

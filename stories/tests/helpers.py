@@ -239,9 +239,43 @@ def open_as(page, server, user, title="Family"):
     open_list(page, title)
 
 
+def _my_lists_on_screen(page):
+    """By count, not visibility: an empty list has no height, so Playwright never
+    calls it visible. A list on a hidden screen has no role and is not counted."""
+    try:
+        expect(my_lists(page)).to_have_count(1, timeout=3000)
+        return True
+    except AssertionError:
+        return False
+
+
+def show_my_lists(page):
+    """Get "My lists" on screen. Call it after the action is saved on the server.
+
+    The stories do not say whether "My lists" stays next to the open list or is a
+    screen of its own, nor which screen a reload leads to; any of these is fine.
+    If "My lists" is on screen, the page stays as it is and must have updated itself.
+    Otherwise open the app as on a first visit: only the token is kept.
+    """
+    if _my_lists_on_screen(page):
+        return
+    origin = page.evaluate("""() => {
+        const token = localStorage.getItem('shopping_token');
+        localStorage.clear();
+        sessionStorage.clear();
+        if (token) localStorage.setItem('shopping_token', token);
+        return location.origin;
+    }""")
+    page.goto(origin)
+
+
 def reload_list(page, title="Family"):
+    """Reload the page and get to the open list: some UIs open it again themselves."""
     page.reload()
-    open_list(page, title)
+    if _my_lists_on_screen(page):
+        open_list(page, title)
+    else:
+        expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
 
 
 def add_via_form(page, name, quantity=None, note=None):

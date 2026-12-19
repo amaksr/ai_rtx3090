@@ -2,8 +2,8 @@ import pytest
 from playwright.sync_api import expect
 
 from helpers import (add_item, archived_lists, button, eventually, field, get_list, items, my_lists,
-                     open_list, page_text, row, set_bought, shop, sign_in, t, to_buy, trips,
-                     update_list)
+                     open_list, page_text, row, set_bought, shop, show_my_lists, sign_in, t,
+                     to_buy, trips, update_list)
 
 
 @pytest.mark.ac("US-12.1")
@@ -59,12 +59,13 @@ def test_archive_in_ui(page, server, family):
     sign_in(page, server, family.anna)
     open_list(page, "Family")
     button(page, "Archive list").click()
-    expect(row(archived_lists(page), "Family")).to_have_count(1)
-    expect(row(my_lists(page), "Family")).to_have_count(0)
 
     def archived():
         assert get_list(family.anna, family.list_id)["archived"] is True
     eventually(archived)
+    show_my_lists(page)
+    expect(row(archived_lists(page), "Family")).to_have_count(1)
+    expect(row(my_lists(page), "Family")).to_have_count(0)
 
 
 @pytest.mark.ac("US-12.5")
@@ -80,9 +81,10 @@ def test_open_archived_list(page, server, family):
     expect(button(row(to_buy(page), "Milk"), "Increase quantity")).to_have_count(0)
 
     button(page, "Restore list").click()
-    expect(row(my_lists(page), "Family")).to_have_count(1)
-    expect(row(archived_lists(page), "Family")).to_have_count(0)
 
     def restored():
         assert get_list(family.anna, family.list_id)["archived"] is False
     eventually(restored)
+    show_my_lists(page)
+    expect(row(my_lists(page), "Family")).to_have_count(1)
+    expect(row(archived_lists(page), "Family")).to_have_count(0)
