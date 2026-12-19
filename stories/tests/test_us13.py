@@ -1,8 +1,8 @@
 import pytest
 from playwright.sync_api import expect
 
-from helpers import (add_item, bought_list, button, eventually, field, get_list, history, join,
-                     members_list, open_as, row, set_bought, set_role, t, to_buy, trips)
+from helpers import (add_item, bought_list, button, eventually, field, get_list, history,
+                     items_count, join, members_list, open_as, row, set_bought, set_role, t, to_buy, trips)
 
 
 def roles(user, list_id):
@@ -110,4 +110,5 @@ def test_helper_shops_in_ui(page, server, family):
     expect(row(to_buy(page), "Milk")).to_have_count(0)
     expect(field(page, "Budget")).to_have_count(0)
     button(page, "Finish shopping").click()
-    expect(row(history(page), "Milk")).to_have_count(1)
+    # US-05 asks for the date and the number of items in "History", not for the names.
+    expect(history(page).get_by_role("listitem").first).to_contain_text(items_count(1))

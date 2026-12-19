@@ -2,6 +2,7 @@
 // It checks that the acceptance tests demand only what the stories say.
 // - "My lists" and the open list are two screens; a reload opens the same list again.
 // - Comments open inside the line of the item, and labels wrap their inputs.
+// - "History" shows only the date and the number of items.
 // - The sections of the open list stand in another order.
 
 const T = {
@@ -468,9 +469,8 @@ function activityRow(entry) {
 }
 
 function tripRow(trip, editable) {
-  const what = trip.items.map(itemLabel).join(", ");
   return el("li", {},
-    `${trip.finished_at.slice(0, 10)} — ${T.itemsCount(trip.items.length)}: ${what} `,
+    `${trip.finished_at.slice(0, 10)} — ${T.itemsCount(trip.items.length)} `,
     editable ? el("button", { type: "button", onclick: () => readdTrip(trip) }, T.addAllAgain) : null);
 }
 
